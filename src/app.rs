@@ -14,6 +14,11 @@ use crate::model::{
     ViewMode, MM_PER_INCH,
 };
 use crate::stl::{to_ascii_stl, to_binary_stl};
+use crate::theme::{
+    build_egui_visuals, draw_hue_bar, hue_swatch_color, shift_color32, UiTheme,
+    DEFAULT_UI_HUE_DEG, DEFAULT_UI_SATURATION, UI_HUE_PRESETS, UI_HUE_STORAGE_KEY,
+    UI_SAT_STORAGE_KEY,
+};
 use crate::viewport::{OrbitCamera, RefPlaneQuad, WallGlRenderer};
 
 enum AsyncEvent {
@@ -60,6 +65,9 @@ pub struct DungeonWallsApp {
     dirty_heightmap: bool,
 
     show_export_zip_window: bool,
+    show_settings_window: bool,
+    ui_theme: UiTheme,
+    applied_ui_theme: Option<UiTheme>,
     export_selected_ids: HashSet<u64>,
     export_include_combined: bool,
     export_stl_format: StlFormat,
@@ -92,6 +100,22 @@ impl DungeonWallsApp {
             scene.wall.height_mm,
         );
         let gl_renderer = cc.gl.as_ref().map(|gl| WallGlRenderer::new(gl));
+        let hue_deg = cc
+            .storage
+            .and_then(|s| s.get_string(UI_HUE_STORAGE_KEY))
+            .and_then(|s| s.parse::<f32>().ok())
+            .map(|h| h.clamp(0.0, 360.0))
+            .unwrap_or(DEFAULT_UI_HUE_DEG);
+        let saturation = cc
+            .storage
+            .and_then(|s| s.get_string(UI_SAT_STORAGE_KEY))
+            .and_then(|s| s.parse::<f32>().ok())
+            .map(|v| v.clamp(0.0, 1.5))
+            .unwrap_or(DEFAULT_UI_SATURATION);
+        let ui_theme = UiTheme {
+            hue_deg,
+            saturation,
+        };
 
         Self {
             scene,
@@ -118,6 +142,9 @@ impl DungeonWallsApp {
             dirty_mesh: true,
             dirty_heightmap: true,
             show_export_zip_window: false,
+            show_settings_window: false,
+            ui_theme,
+            applied_ui_theme: None,
             export_selected_ids,
             export_include_combined: true,
             export_stl_format: StlFormat::Binary,
@@ -675,10 +702,89 @@ impl DungeonWallsApp {
             }
         });
     }
+
+    fn show_ui_hue_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("UI Theme:");
+            let (swatch_rect, _) =
+                ui.allocate_exact_size(egui::vec2(16.0, 14.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(swatch_rect, 3.0, hue_swatch_color(self.ui_theme));
+            ui.painter().rect_stroke(
+                swatch_rect,
+                3.0,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(170, 178, 190)),
+            );
+            ui.small(format!(
+                "{:.0}° / {:.0}%",
+                self.ui_theme.hue_deg,
+                self.ui_theme.saturation * 100.0
+            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let is_default = (self.ui_theme.hue_deg - DEFAULT_UI_HUE_DEG).abs() < 0.5
+                    && (self.ui_theme.saturation - DEFAULT_UI_SATURATION).abs() < 0.01;
+                if ui
+                    .add_enabled(!is_default, egui::Button::new("Reset").small())
+                    .on_hover_text("Restore default blue theme and 100% saturation")
+                    .clicked()
+                {
+                    self.ui_theme = UiTheme::default();
+                }
+            });
+        });
+
+        draw_hue_bar(ui, &mut self.ui_theme);
+        ui.add_space(4.0);
+        ui.add(
+            egui::Slider::new(&mut self.ui_theme.hue_deg, 0.0..=360.0)
+                .step_by(1.0)
+                .text("Hue")
+                .suffix("°"),
+        );
+
+        let mut sat_pct = (self.ui_theme.saturation * 100.0).round();
+        if ui
+            .add(
+                egui::Slider::new(&mut sat_pct, 0.0..=150.0)
+                    .step_by(5.0)
+                    .text("Saturation")
+                    .suffix("%"),
+            )
+            .on_hover_text("Lower to mute theme intensity down to grayscale (0%); default is 100%")
+            .changed()
+        {
+            self.ui_theme.saturation = (sat_pct / 100.0).clamp(0.0, 1.5);
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            for &(name, hue) in &UI_HUE_PRESETS {
+                let selected = (self.ui_theme.hue_deg - hue).abs() < 2.0;
+                if ui.selectable_label(selected, name).clicked() {
+                    self.ui_theme.hue_deg = hue;
+                }
+            }
+        });
+    }
 }
 
 impl eframe::App for DungeonWallsApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(UI_HUE_STORAGE_KEY, format!("{:.1}", self.ui_theme.hue_deg));
+        storage.set_string(
+            UI_SAT_STORAGE_KEY,
+            format!("{:.3}", self.ui_theme.saturation),
+        );
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.applied_ui_theme.map_or(true, |a| {
+            (a.hue_deg - self.ui_theme.hue_deg).abs() > 1e-3
+                || (a.saturation - self.ui_theme.saturation).abs() > 1e-3
+        }) {
+            ctx.set_visuals(build_egui_visuals(self.ui_theme));
+            self.applied_ui_theme = Some(self.ui_theme);
+            self.grid_generation += 1;
+        }
         self.poll_async_events();
         self.handle_shortcuts(ctx);
         self.rebuild_heightmap_if_needed(ctx);
@@ -692,7 +798,7 @@ impl eframe::App for DungeonWallsApp {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                draw_dungeonwalls_icon(ui, 52.0);
+                draw_dungeonwalls_icon(ui, 52.0, self.ui_theme);
                 ui.separator();
 
                 let mid_max_w = (ui.available_width() - 326.0).max(240.0);
@@ -871,6 +977,13 @@ impl eframe::App for DungeonWallsApp {
                         if self.view_mode == ViewMode::View3D {
                             ui.checkbox(&mut self.wireframe, "Wireframe");
                         }
+                        if ui
+                            .selectable_label(self.show_settings_window, "Settings…")
+                            .on_hover_text("Personalize UI background hue and theme color")
+                            .clicked()
+                        {
+                            self.show_settings_window = !self.show_settings_window;
+                        }
                     });
                 });
 
@@ -1005,6 +1118,26 @@ impl eframe::App for DungeonWallsApp {
             if do_export_zip {
                 self.trigger_export_selected_zip();
             }
+        }
+
+        // Settings Modal Window
+        if self.show_settings_window {
+            let mut open = self.show_settings_window;
+            egui::Window::new("Settings")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(300.0)
+                .show(ctx, |ui| {
+                    ui.heading("Personalization");
+                    ui.separator();
+                    self.show_ui_hue_controls(ui);
+                    ui.add_space(4.0);
+                    ui.small(
+                        "Shifts all dark-blue UI chrome, grids, and accents to the selected hue and saturation while preserving brightness and readability. Saved automatically.",
+                    );
+                });
+            self.show_settings_window = open;
         }
 
         // Bottom Status Bar
@@ -1491,6 +1624,8 @@ impl eframe::App for DungeonWallsApp {
                         ui.label("Top Color:");
                         ui.color_edit_button_rgb(&mut self.scene.top_color);
                     });
+                    ui.add_space(6.0);
+                    self.show_ui_hue_controls(ui);
 
                     if open_img_clicked {
                         self.trigger_open_image();
@@ -1510,10 +1645,13 @@ impl eframe::App for DungeonWallsApp {
                 ui.separator();
 
                 let list_frame = egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(20, 23, 30))
+                    .fill(shift_color32(
+                        egui::Color32::from_rgb(20, 23, 30),
+                        self.ui_theme,
+                    ))
                     .stroke(egui::Stroke::new(
                         1.0_f32,
-                        egui::Color32::from_rgb(72, 82, 102),
+                        shift_color32(egui::Color32::from_rgb(72, 82, 102), self.ui_theme),
                     ))
                     .rounding(egui::Rounding::same(4.0))
                     .inner_margin(egui::Margin::same(4.0));
@@ -1948,7 +2086,10 @@ impl eframe::App for DungeonWallsApp {
 
         // Central Panel: 2D Blueprint Canvas OR 3D Model Viewport
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(24, 27, 34)))
+            .frame(egui::Frame::none().fill(shift_color32(
+                egui::Color32::from_rgb(24, 27, 34),
+                self.ui_theme,
+            )))
             .show(ctx, |ui| match self.view_mode {
                 ViewMode::View2D => {
                     let mut pending_undo: Option<SceneConfig> = None;
@@ -1963,6 +2104,7 @@ impl eframe::App for DungeonWallsApp {
                         self.active_tool,
                         self.polygon_mode,
                         self.door_width_squares,
+                        self.ui_theme,
                         &mut sel,
                         ref_tex,
                         &mut |snap| {
@@ -2025,6 +2167,7 @@ impl eframe::App for DungeonWallsApp {
                     let grid_gen = self.grid_generation;
                     let wall_color = self.scene.wall_color;
                     let top_color = self.scene.top_color;
+                    let ui_theme = self.ui_theme;
                     let selected_ids = self.selected_ids.clone();
                     let wireframe = self.wireframe;
                     let ref_data = self.ref_image_data.clone();
@@ -2062,7 +2205,12 @@ impl eframe::App for DungeonWallsApp {
                                         ref_data.as_deref(),
                                         ref_gen,
                                     );
-                                    renderer.upload_grid_if_needed(gl, &grid, grid_gen);
+                                    renderer.upload_grid_if_needed(
+                                        gl,
+                                        &grid,
+                                        grid_gen,
+                                        ui_theme,
+                                    );
                                     renderer.upload_mesh_if_needed(gl, &mesh, mesh_gen);
                                     renderer.paint(
                                         gl,

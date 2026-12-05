@@ -4,6 +4,7 @@ use glam::{Mat4, Vec3};
 use crate::heightmap::ReferenceImageData;
 use crate::mesh_gen::{MeshVertex, WallMesh};
 use crate::model::GridConfig;
+use crate::theme::{shift_rgb_f32, UiTheme};
 
 #[derive(Debug, Clone, Copy)]
 pub struct RefPlaneQuad {
@@ -349,6 +350,7 @@ void main() {{
         gl: &glow::Context,
         grid: &GridConfig,
         generation: u64,
+        ui_theme: UiTheme,
     ) {
         if self.uploaded_grid_gen == generation {
             return;
@@ -358,9 +360,9 @@ void main() {{
         let h = grid.height_mm();
         let mut verts: Vec<GridVertex> = Vec::new();
 
-        let minor_col = [0.18, 0.21, 0.27];
-        let major_col = [0.30, 0.36, 0.46];
-        let border_col = [0.46, 0.65, 0.88];
+        let minor_col = shift_rgb_f32([0.18, 0.21, 0.27], ui_theme);
+        let major_col = shift_rgb_f32([0.30, 0.36, 0.46], ui_theme);
+        let border_col = shift_rgb_f32([0.46, 0.65, 0.88], ui_theme);
 
         let sub_x = grid.width_squares * 4;
         for i in 1..sub_x {

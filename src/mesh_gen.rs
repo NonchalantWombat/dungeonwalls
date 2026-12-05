@@ -7,7 +7,9 @@ use lyon_tessellation::{
     BuffersBuilder, FillOptions, FillRule, FillTessellator, FillVertex, VertexBuffers,
 };
 
-use crate::geometry_2d::{build_shape_footprint, dist_point_to_segment, point_in_polygon, Footprint2D};
+use crate::geometry_2d::{
+    build_shape_footprints, dist_point_to_segment, point_in_polygon, Footprint2D,
+};
 use crate::heightmap::Heightmap;
 use crate::model::{PresetTexture, SceneConfig, TopStyle, VectorObject};
 
@@ -16,9 +18,9 @@ use crate::model::{PresetTexture, SceneConfig, TopStyle, VectorObject};
 pub struct MeshVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
-    /// 0.0 = wall side, 1.0 = top/bottom cap, 2.0 = base plate
+    /// 0.0 = wall side, 1.0 = top/bottom cap
     pub material_id: f32,
-    /// 1-based object index or 0.0 for base plate
+    /// Object ID attribute
     pub object_id: f32,
 }
 
@@ -46,25 +48,11 @@ pub fn build_scene_mesh(scene: &SceneConfig, heightmap: Option<&Heightmap>) -> W
         heightmap
     };
 
-    let z_base = if scene.wall.base_plate_enabled {
-        let bp_h = scene.wall.base_plate_thickness_mm.max(0.5);
-        append_box_mesh(
-            &mut out,
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(scene.grid.width_mm(), scene.grid.height_mm(), bp_h),
-            2.0,
-            0.0,
-        );
-        bp_h
-    } else {
-        0.0
-    };
-
     for obj in &scene.objects {
         if !obj.visible {
             continue;
         }
-        append_object_mesh(&mut out, obj, scene, effective_hm, z_base);
+        append_object_mesh(&mut out, obj, scene, effective_hm);
     }
 
     out
@@ -83,7 +71,7 @@ pub fn build_single_object_mesh(
     } else {
         heightmap
     };
-    append_object_mesh(&mut out, obj, scene, effective_hm, 0.0);
+    append_object_mesh(&mut out, obj, scene, effective_hm);
     out
 }
 
@@ -92,15 +80,25 @@ fn append_object_mesh(
     obj: &VectorObject,
     scene: &SceneConfig,
     heightmap: Option<&Heightmap>,
-    z_base: f32,
 ) {
-    let Some(fp) = build_shape_footprint(obj, &scene.grid, &scene.wall) else {
-        return;
-    };
+    let footprints = build_shape_footprints(obj, &scene.grid, &scene.wall);
+    for fp in &footprints {
+        append_footprint_mesh(out, fp, obj, scene, heightmap);
+    }
+}
+
+fn append_footprint_mesh(
+    out: &mut WallMesh,
+    fp: &Footprint2D,
+    obj: &VectorObject,
+    scene: &SceneConfig,
+    heightmap: Option<&Heightmap>,
+) {
     if let Some(w) = &fp.warning {
         out.warnings.push(w.clone());
     }
 
+    let z_base = 0.0_f32;
     let height_mm = obj.custom_height_mm.unwrap_or(scene.wall.height_mm).max(1.0);
     let step_mm = scene.texture.mesh_step_mm.clamp(0.2, 4.0);
     let tile_mm = (scene.texture.tile_size_in * 25.4).max(2.0);
@@ -140,7 +138,7 @@ fn append_object_mesh(
     // Build watertight top and bottom caps
     emit_caps(
         out,
-        &fp,
+        fp,
         &sub_loops,
         z_base,
         height_mm,
@@ -1377,47 +1375,5 @@ fn restore_subdivided_edges(
         if !changed {
             break;
         }
-    }
-}
-
-fn append_box_mesh(
-    out: &mut WallMesh,
-    min: Vec3,
-    max: Vec3,
-    material_id: f32,
-    object_id: f32,
-) {
-    let corners = [
-        [min.x, min.y, min.z], // 0
-        [max.x, min.y, min.z], // 1
-        [max.x, max.y, min.z], // 2
-        [min.x, max.y, min.z], // 3
-        [min.x, min.y, max.z], // 4
-        [max.x, min.y, max.z], // 5
-        [max.x, max.y, max.z], // 6
-        [min.x, max.y, max.z], // 7
-    ];
-
-    let faces: [([usize; 4], [f32; 3]); 6] = [
-        ([0, 3, 2, 1], [0.0, 0.0, -1.0]), // bottom (-Z)
-        ([4, 5, 6, 7], [0.0, 0.0, 1.0]),  // top (+Z)
-        ([0, 1, 5, 4], [0.0, -1.0, 0.0]), // front (-Y)
-        ([1, 2, 6, 5], [1.0, 0.0, 0.0]),  // right (+X)
-        ([2, 3, 7, 6], [0.0, 1.0, 0.0]),  // back (+Y)
-        ([3, 0, 4, 7], [-1.0, 0.0, 0.0]), // left (-X)
-    ];
-
-    for (q, n) in faces {
-        let base = out.vertices.len() as u32;
-        for idx in q {
-            out.vertices.push(MeshVertex {
-                position: corners[idx],
-                normal: n,
-                material_id,
-                object_id,
-            });
-        }
-        out.indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 }

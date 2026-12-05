@@ -7,17 +7,19 @@ use lyon_tessellation::{
 };
 
 use crate::geometry_2d::{
-    build_shape_footprint, hit_test_object, object_bounds_grid, rdp_simplify,
-    shape_centerline_points_grid, snap_point, snap_scalar, translate_object,
+    build_shape_footprints, hit_test_object, object_bounds_grid, project_point_onto_centerline,
+    rdp_simplify, sample_centerline_at_t, shape_centerline_points_grid, snap_point,
+    snap_polygon_angle, snap_scalar, split_centerline_by_doors, translate_object,
 };
 use crate::model::{
-    DrawTool, PolygonToolMode, RegularPolyInfo, SceneConfig, ShapeKind, VectorObject,
+    DrawTool, PolygonToolMode, RegularPolyInfo, SceneConfig, ShapeKind, VectorObject, WallDoor,
 };
 
 #[derive(Debug, Clone)]
 pub enum Canvas2DAction {
     None,
     SelectionChanged,
+    Status(String),
     SceneModified { status: Option<String> },
 }
 
@@ -32,6 +34,11 @@ enum DragOperation {
     MoveVertex {
         obj_id: u64,
         vertex_idx: usize,
+        undo_pushed: bool,
+    },
+    MoveDoor {
+        obj_id: u64,
+        door_id: u64,
         undo_pushed: bool,
     },
     ResizeRectCorner {
@@ -122,6 +129,7 @@ impl Canvas2DState {
         scene: &mut SceneConfig,
         tool: DrawTool,
         polygon_mode: PolygonToolMode,
+        door_width_squares: f32,
         selected_ids: &mut Vec<u64>,
         ref_tex: Option<(&egui::TextureHandle, u32, u32)>,
         undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
@@ -280,6 +288,21 @@ impl Canvas2DState {
                         action = a;
                     }
                 }
+                DrawTool::Door => {
+                    let a = self.handle_door_tool(
+                        &response,
+                        rect,
+                        p_screen,
+                        w_raw,
+                        door_width_squares,
+                        scene,
+                        selected_ids,
+                        undo_snapshot_cb,
+                    );
+                    if !matches!(a, Canvas2DAction::None) {
+                        action = a;
+                    }
+                }
             }
         }
 
@@ -287,8 +310,16 @@ impl Canvas2DState {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::from_rgb(24, 27, 34));
         self.draw_grid(&painter, rect, scene, ref_tex);
-        self.draw_objects(&painter, rect, scene, selected_ids);
-        self.draw_draft_and_cursor(&painter, rect, scene, tool, world_snapped, world_raw);
+        self.draw_objects(&painter, rect, scene, tool, selected_ids);
+        self.draw_draft_and_cursor(
+            &painter,
+            rect,
+            scene,
+            tool,
+            door_width_squares,
+            world_snapped,
+            world_raw,
+        );
 
         action
     }
@@ -443,6 +474,35 @@ impl Canvas2DState {
                             };
                         }
                     }
+                    DragOperation::MoveDoor {
+                        obj_id,
+                        door_id,
+                        undo_pushed,
+                    } => {
+                        let snap_inc = scene.grid.snap_increment;
+                        let update = scene
+                            .objects
+                            .iter()
+                            .find(|o| o.id == *obj_id)
+                            .and_then(|obj| {
+                                let cur_t = obj.doors.iter().find(|d| d.id == *door_id)?.t;
+                                let (new_t, _, _, _) =
+                                    project_point_onto_centerline(w_raw, &obj.kind, snap_inc)?;
+                                ((cur_t - new_t).abs() > 1e-5).then_some(new_t)
+                            });
+                        if let Some(new_t) = update {
+                            if !*undo_pushed {
+                                undo_snapshot_cb(scene);
+                                *undo_pushed = true;
+                            }
+                            if let Some(obj) = scene.objects.iter_mut().find(|o| o.id == *obj_id) {
+                                if let Some(d) = obj.doors.iter_mut().find(|d| d.id == *door_id) {
+                                    d.t = new_t;
+                                }
+                            }
+                            action = Canvas2DAction::SceneModified { status: None };
+                        }
+                    }
                     DragOperation::ResizeRectCorner {
                         obj_id,
                         corner_idx,
@@ -554,6 +614,20 @@ impl Canvas2DState {
         rect: Rect,
     ) -> Option<DragOperation> {
         let hit_r = 9.0_f32;
+        if obj.supports_doors() && !obj.doors.is_empty() {
+            let (pts, closed, _) = shape_centerline_points_grid(&obj.kind);
+            for d in &obj.doors {
+                if let Some((pos, _)) = sample_centerline_at_t(&pts, closed, d.t) {
+                    if self.grid_to_screen(pos, rect).distance(p_screen) <= hit_r {
+                        return Some(DragOperation::MoveDoor {
+                            obj_id: obj.id,
+                            door_id: d.id,
+                            undo_pushed: false,
+                        });
+                    }
+                }
+            }
+        }
         match &obj.kind {
             ShapeKind::StraightPolyline { points, .. }
             | ShapeKind::FreehandSquiggle { points, .. }
@@ -907,13 +981,18 @@ impl Canvas2DState {
                 center,
                 radius,
                 rotation_rad,
-                ..
+                sides,
             } = &mut self.draft
             {
                 let d = w_raw - *center;
                 *radius = snap_scalar(d.length(), inc).max(inc);
                 if d.length_squared() > 1e-4 {
-                    *rotation_rad = d.y.atan2(d.x);
+                    let raw_ang = d.y.atan2(d.x);
+                    *rotation_rad = if scene.grid.snap_increment > 0.0 {
+                        snap_polygon_angle(raw_ang, *sides)
+                    } else {
+                        raw_ang
+                    };
                 }
             }
         } else if response.drag_stopped() {
@@ -950,6 +1029,104 @@ impl Canvas2DState {
                 }
             }
         }
+        Canvas2DAction::None
+    }
+
+    fn find_nearest_door_wall_hit(
+        &self,
+        w_raw: Vec2,
+        scene: &SceneConfig,
+    ) -> Option<(usize, f32, Vec2, Vec2)> {
+        let tol = (18.0 / self.px_per_sq).max(0.32);
+        let mut best: Option<(usize, f32, Vec2, Vec2, f32)> = None;
+        for (idx, obj) in scene.objects.iter().enumerate().rev() {
+            if !obj.visible || !obj.supports_doors() {
+                continue;
+            }
+            if let Some((t, pos, tan, raw_dist)) =
+                project_point_onto_centerline(w_raw, &obj.kind, scene.grid.snap_increment)
+            {
+                if raw_dist <= tol && best.as_ref().map_or(true, |b| raw_dist < b.4) {
+                    best = Some((idx, t, pos, tan, raw_dist));
+                }
+            }
+        }
+        best.map(|(idx, t, pos, tan, _)| (idx, t, pos, tan))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_door_tool(
+        &mut self,
+        response: &egui::Response,
+        rect: Rect,
+        p_screen: Pos2,
+        w_raw: Vec2,
+        door_width_squares: f32,
+        scene: &mut SceneConfig,
+        selected_ids: &mut Vec<u64>,
+        undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
+    ) -> Canvas2DAction {
+        if response.secondary_clicked() {
+            let mut hit_door: Option<(usize, usize)> = None;
+            let mut best_px = f32::MAX;
+            for (oi, obj) in scene.objects.iter().enumerate().rev() {
+                if !obj.visible || !obj.supports_doors() || obj.doors.is_empty() {
+                    continue;
+                }
+                let (pts, closed, _) = shape_centerline_points_grid(&obj.kind);
+                for (di, d) in obj.doors.iter().enumerate() {
+                    if let Some((pos, _)) = sample_centerline_at_t(&pts, closed, d.t) {
+                        let d_px = self.grid_to_screen(pos, rect).distance(p_screen);
+                        let max_px = (d.width_squares * 0.5 * self.px_per_sq).max(12.0);
+                        if d_px <= max_px && d_px < best_px {
+                            best_px = d_px;
+                            hit_door = Some((oi, di));
+                        }
+                    }
+                }
+            }
+            if let Some((oi, di)) = hit_door {
+                undo_snapshot_cb(scene);
+                scene.objects[oi].doors.remove(di);
+                return Canvas2DAction::SceneModified {
+                    status: Some("Removed door.".into()),
+                };
+            }
+        }
+
+        if response.clicked_by(egui::PointerButton::Primary) {
+            if let Some((idx, t, _, _)) = self.find_nearest_door_wall_hit(w_raw, scene) {
+                undo_snapshot_cb(scene);
+                let door_id = scene.alloc_id();
+                let obj_id = scene.objects[idx].id;
+                let obj_name = scene.objects[idx].name.clone();
+                scene.objects[idx].doors.push(WallDoor {
+                    id: door_id,
+                    t,
+                    width_squares: door_width_squares.clamp(0.25, 4.0),
+                });
+                *selected_ids = vec![obj_id];
+                return Canvas2DAction::SceneModified {
+                    status: Some(format!(
+                        "Added {:.2}\" doorway to '{}'.",
+                        door_width_squares * scene.grid.square_size_in,
+                        obj_name
+                    )),
+                };
+            } else {
+                let tol_hit = (12.0 / self.px_per_sq).max(0.18);
+                if scene
+                    .objects
+                    .iter()
+                    .any(|o| o.visible && !o.supports_doors() && hit_test_object(w_raw, o, tol_hit))
+                {
+                    return Canvas2DAction::Status(
+                        "Doors only apply to non-filled (open or Hollow) walls.".into(),
+                    );
+                }
+            }
+        }
+
         Canvas2DAction::None
     }
 
@@ -1061,6 +1238,7 @@ impl Canvas2DState {
         painter: &egui::Painter,
         rect: Rect,
         scene: &SceneConfig,
+        tool: DrawTool,
         selected_ids: &[u64],
     ) {
         let sq_mm = scene.grid.square_size_mm().max(1.0);
@@ -1072,8 +1250,9 @@ impl Canvas2DState {
             }
             let is_sel = selected_ids.contains(&obj.id);
 
-            // 1. Draw exact wall footprint fill & outline
-            if let Some(fp) = build_shape_footprint(obj, &scene.grid, &scene.wall) {
+            // 1. Draw exact wall footprint fill & outline (including any doorway breaks)
+            let footprints = build_shape_footprints(obj, &scene.grid, &scene.wall);
+            for fp in footprints {
                 let fill_col = if is_sel {
                     Color32::from_rgba_unmultiplied(105, 195, 255, 78)
                 } else {
@@ -1105,8 +1284,6 @@ impl Canvas2DState {
             // 2. Draw vector centerline (distinguishing Straight/Shapes vs Freehand)
             let (pts, closed, is_freehand) = shape_centerline_points_grid(&obj.kind);
             if pts.len() >= 2 {
-                let screen_pts: Vec<Pos2> =
-                    pts.iter().map(|&p| self.grid_to_screen(p, rect)).collect();
                 let line_col = if is_sel {
                     Color32::WHITE
                 } else if is_freehand {
@@ -1115,10 +1292,50 @@ impl Canvas2DState {
                     Color32::from_rgb(107, 200, 255)
                 };
                 let width = if is_sel { 2.4_f32 } else { 1.8_f32 };
-                if closed {
-                    painter.add(egui::Shape::closed_line(screen_pts, Stroke::new(width, line_col)));
+                if obj.supports_doors() && !obj.doors.is_empty() {
+                    let split = split_centerline_by_doors(&pts, closed, &obj.doors, 1.0);
+                    for seg in split {
+                        if seg.len() >= 2 {
+                            let screen_pts: Vec<Pos2> =
+                                seg.iter().map(|&p| self.grid_to_screen(p, rect)).collect();
+                            painter.add(egui::Shape::line(screen_pts, Stroke::new(width, line_col)));
+                        }
+                    }
                 } else {
-                    painter.add(egui::Shape::line(screen_pts, Stroke::new(width, line_col)));
+                    let screen_pts: Vec<Pos2> =
+                        pts.iter().map(|&p| self.grid_to_screen(p, rect)).collect();
+                    if closed {
+                        painter.add(egui::Shape::closed_line(screen_pts, Stroke::new(width, line_col)));
+                    } else {
+                        painter.add(egui::Shape::line(screen_pts, Stroke::new(width, line_col)));
+                    }
+                }
+            }
+
+            // 2b. Draw placed doorways (threshold + jamb ticks + center handle)
+            if obj.supports_doors() && !obj.doors.is_empty() && pts.len() >= 2 {
+                let thickness_grid =
+                    obj.custom_thickness_mm.unwrap_or(scene.wall.thickness_mm) / sq_mm;
+                let tick_half_px = (thickness_grid * 0.5 * self.px_per_sq + 3.0).max(6.0);
+                let door_col = if is_sel {
+                    Color32::from_rgb(255, 205, 105)
+                } else {
+                    Color32::from_rgb(242, 165, 75)
+                };
+                let show_door_handle = (is_sel && show_handles) || tool == DrawTool::Door;
+                for d in &obj.doors {
+                    if let Some((pos, tan)) = sample_centerline_at_t(&pts, closed, d.t) {
+                        self.draw_door_marker(
+                            painter,
+                            rect,
+                            pos,
+                            tan,
+                            d.width_squares,
+                            tick_half_px,
+                            door_col,
+                            show_door_handle,
+                        );
+                    }
                 }
             }
 
@@ -1246,12 +1463,50 @@ impl Canvas2DState {
         painter.add(egui::Shape::mesh(mesh));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_door_marker(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        pos: Vec2,
+        tan: Vec2,
+        width_squares: f32,
+        tick_half_px: f32,
+        color: Color32,
+        draw_handle: bool,
+    ) {
+        let half_w = width_squares * 0.5;
+        let a_grid = pos - tan * half_w;
+        let b_grid = pos + tan * half_w;
+        let a_scr = self.grid_to_screen(a_grid, rect);
+        let b_scr = self.grid_to_screen(b_grid, rect);
+        let dir_scr = (b_scr - a_scr).normalized();
+        let perp_scr = EguiVec2::new(-dir_scr.y, dir_scr.x) * tick_half_px;
+
+        let door_stroke = Stroke::new(2.2_f32, color);
+        painter.line_segment([a_scr, b_scr], door_stroke);
+        painter.line_segment([a_scr - perp_scr, a_scr + perp_scr], door_stroke);
+        painter.line_segment([b_scr - perp_scr, b_scr + perp_scr], door_stroke);
+
+        if draw_handle {
+            let c_scr = self.grid_to_screen(pos, rect);
+            painter.circle(
+                c_scr,
+                4.5,
+                Color32::from_rgb(255, 220, 120),
+                Stroke::new(1.3_f32, Color32::from_rgb(20, 24, 32)),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_draft_and_cursor(
         &self,
         painter: &egui::Painter,
         rect: Rect,
         scene: &SceneConfig,
         tool: DrawTool,
+        door_width_squares: f32,
         world_snapped: Option<Vec2>,
         world_raw: Option<Vec2>,
     ) {
@@ -1342,7 +1597,11 @@ impl Canvas2DState {
                     .map(|p| self.grid_to_screen(Vec2::from_array(p), rect))
                     .collect();
                 painter.add(egui::Shape::closed_line(pts, draft_stroke));
-                measure_label = Some(format!("{sides}-gon R {:.2}\"", *radius * sq_in));
+                measure_label = Some(format!(
+                    "{sides}-gon R {:.2}\" ({:.1}°)",
+                    *radius * sq_in,
+                    rotation_rad.to_degrees()
+                ));
             }
         }
 
@@ -1363,9 +1622,37 @@ impl Canvas2DState {
             );
         }
 
+        // Live doorway preview when hovering a non-filled wall in Door mode
+        let mut cursor_snapped = world_snapped;
+        if tool == DrawTool::Door {
+            if let Some(w_raw) = world_raw {
+                if let Some((_, _, pos, tan)) = self.find_nearest_door_wall_hit(w_raw, scene) {
+                    let sq_mm = scene.grid.square_size_mm().max(1.0);
+                    let tick_half_px =
+                        ((scene.wall.thickness_mm / sq_mm) * 0.5 * self.px_per_sq + 3.0).max(6.0);
+                    self.draw_door_marker(
+                        painter,
+                        rect,
+                        pos,
+                        tan,
+                        door_width_squares,
+                        tick_half_px,
+                        Color32::from_rgb(255, 210, 110),
+                        true,
+                    );
+                    cursor_snapped = Some(pos);
+                    measure_label = Some(format!(
+                        "Door {:.2}\" ({:.1} mm)",
+                        door_width_squares * sq_in,
+                        door_width_squares * sq_mm
+                    ));
+                }
+            }
+        }
+
         // Snap crosshair reticle
         if tool != DrawTool::Select && tool != DrawTool::Freehand {
-            if let Some(ws) = world_snapped {
+            if let Some(ws) = cursor_snapped {
                 let sp = self.grid_to_screen(ws, rect);
                 if rect.contains(sp) {
                     let cross_stroke = Stroke::new(1.2_f32, Color32::from_rgb(245, 214, 112));

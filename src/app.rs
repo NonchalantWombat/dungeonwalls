@@ -37,6 +37,7 @@ pub struct DungeonWallsApp {
     view_mode: ViewMode,
     active_tool: DrawTool,
     polygon_mode: PolygonToolMode,
+    door_width_squares: f32,
     selected_ids: Vec<u64>,
 
     canvas_2d: Canvas2DState,
@@ -99,6 +100,7 @@ impl DungeonWallsApp {
             view_mode: ViewMode::View2D,
             active_tool: DrawTool::Select,
             polygon_mode: PolygonToolMode::default(),
+            door_width_squares: 1.0,
             selected_ids: Vec::new(),
             canvas_2d: Canvas2DState::default(),
             camera,
@@ -241,6 +243,7 @@ impl DungeonWallsApp {
                             custom_height_mm: custom_h,
                             custom_thickness_mm: custom_t,
                             custom_top_style: custom_top,
+                            doors: Vec::new(),
                         });
                         self.export_selected_ids.insert(id);
                         new_ids.push(id);
@@ -312,6 +315,7 @@ impl DungeonWallsApp {
                             custom_height_mm: custom_h,
                             custom_thickness_mm: custom_t,
                             custom_top_style: custom_top,
+                            doors: Vec::new(),
                         });
                         self.export_selected_ids.insert(id);
                         new_ids.push(id);
@@ -649,6 +653,9 @@ impl DungeonWallsApp {
                 } else if i.key_pressed(egui::Key::P) {
                     self.active_tool = DrawTool::Polygon;
                     self.canvas_2d.cancel_draft();
+                } else if i.key_pressed(egui::Key::D) {
+                    self.active_tool = DrawTool::Door;
+                    self.canvas_2d.cancel_draft();
                 } else if i.key_pressed(egui::Key::M) && self.can_merge_selected() {
                     self.perform_merge_selected();
                 } else if (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
@@ -681,14 +688,16 @@ impl eframe::App for DungeonWallsApp {
             self.rebuild_mesh_now();
         }
 
-        // Top toolbar (DiceCraft 2-row studio layout)
+        // Top toolbar (DiceCraft 2-row studio layout + top-right Tips / GitHub / DiceCraft links)
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 draw_dungeonwalls_icon(ui, 52.0);
                 ui.separator();
 
+                let mid_max_w = (ui.available_width() - 326.0).max(240.0);
                 ui.vertical(|ui| {
+                    ui.set_max_width(mid_max_w);
                     // Row 1: View Mode Switcher + 2D Vector Tools + Undo/Redo + Demo/Clear
                     ui.horizontal_wrapped(|ui| {
                         for vm in [ViewMode::View2D, ViewMode::View3D] {
@@ -746,6 +755,20 @@ impl eframe::App for DungeonWallsApp {
                                 sides = *s;
                             }
                             let _ = sides;
+                        }
+                        if self.active_tool == DrawTool::Door {
+                            ui.separator();
+                            ui.label("Door Width:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.door_width_squares)
+                                    .range(0.25..=4.0)
+                                    .speed(0.05)
+                                    .suffix(" sq"),
+                            );
+                            ui.small(format!(
+                                "({:.1} mm)",
+                                self.door_width_squares * self.scene.grid.square_size_mm()
+                            ));
                         }
 
                         ui.separator();
@@ -849,6 +872,75 @@ impl eframe::App for DungeonWallsApp {
                             ui.checkbox(&mut self.wireframe, "Wireframe");
                         }
                     });
+                });
+
+                // Farthest right of the upper menu region
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let tip_btn = egui::Button::new(
+                        egui::RichText::new("Open to Tips ☕")
+                            .color(egui::Color32::BLACK)
+                            .strong()
+                            .size(14.0),
+                    )
+                    .fill(egui::Color32::from_rgb(0xFF, 0xDD, 0x00))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::BLACK))
+                    .rounding(egui::Rounding::same(6.0))
+                    .min_size(egui::vec2(130.0, 32.0));
+                    if ui
+                        .add(tip_btn)
+                        .on_hover_text("Support DungeonWalls on Buy Me a Coffee")
+                        .clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab(
+                            "https://www.buymeacoffee.com/NonchalantWombat",
+                        ));
+                    }
+
+                    let gh_btn = egui::Button::new(
+                        egui::RichText::new("GitHub")
+                            .color(egui::Color32::WHITE)
+                            .strong()
+                            .size(14.0),
+                    )
+                    .fill(egui::Color32::from_rgb(0x24, 0x29, 0x2F))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(0x6E, 0x76, 0x81),
+                    ))
+                    .rounding(egui::Rounding::same(6.0))
+                    .min_size(egui::vec2(78.0, 32.0));
+                    if ui
+                        .add(gh_btn)
+                        .on_hover_text(
+                            "View source & releases on GitHub (NonchalantWombat/dungeonwalls)",
+                        )
+                        .clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab(
+                            "https://github.com/NonchalantWombat/dungeonwalls",
+                        ));
+                    }
+
+                    let dice_btn = egui::Button::new(
+                        egui::RichText::new("DiceCraft")
+                            .color(egui::Color32::from_rgb(0xDC, 0xEC, 0xFF))
+                            .strong()
+                            .size(14.0),
+                    )
+                    .fill(egui::Color32::from_rgb(0x24, 0x44, 0x76))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(0x5C, 0x9C, 0xE4),
+                    ))
+                    .rounding(egui::Rounding::same(6.0))
+                    .min_size(egui::vec2(92.0, 32.0));
+                    if ui
+                        .add(dice_btn)
+                        .on_hover_text("Design 3D-printable polyhedral dice at dicecraft.studio")
+                        .clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab("https://dicecraft.studio"));
+                    }
                 });
             });
             ui.add_space(2.0);
@@ -1121,29 +1213,6 @@ impl eframe::App for DungeonWallsApp {
                         .changed()
                     {
                         self.dirty_mesh = true;
-                    }
-
-                    if ui
-                        .checkbox(&mut self.scene.wall.base_plate_enabled, "Include Base Plate")
-                        .changed()
-                    {
-                        self.dirty_mesh = true;
-                    }
-                    if self.scene.wall.base_plate_enabled {
-                        ui.label("Base Plate Thickness");
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.scene.wall.base_plate_thickness_mm,
-                                    1.0..=6.0,
-                                )
-                                .step_by(0.25)
-                                .suffix(" mm"),
-                            )
-                            .changed()
-                        {
-                            self.dirty_mesh = true;
-                        }
                     }
 
                     ui.add_space(6.0);
@@ -1547,6 +1616,9 @@ impl eframe::App for DungeonWallsApp {
                         self.push_undo(self.scene.clone());
                         let mut copy = orig;
                         copy.id = self.scene.alloc_id();
+                        for d in &mut copy.doors {
+                            d.id = self.scene.alloc_id();
+                        }
                         copy.name = format!("{} Copy", copy.name);
                         let delta = glam::Vec2::splat(0.5);
                         crate::geometry_2d::translate_object(&mut copy, delta);
@@ -1777,12 +1849,95 @@ impl eframe::App for DungeonWallsApp {
                                 {
                                     changed_poly = true;
                                 }
+                                ui.label("Rotation (°)");
+                                let mut deg = info.rotation_rad.to_degrees();
+                                if ui
+                                    .add(egui::Slider::new(&mut deg, -180.0..=180.0).step_by(1.0).suffix("°"))
+                                    .changed()
+                                {
+                                    info.rotation_rad = deg.to_radians();
+                                    changed_poly = true;
+                                }
                                 if changed_poly {
                                     *points = info.compute_points();
                                     obj_changed = true;
                                 }
                             }
                             _ => {}
+                        }
+
+                        if obj.supports_doors() {
+                            ui.add_space(8.0);
+                            ui.label("Doors (Wall Breaks):");
+                            if obj.doors.is_empty() {
+                                ui.small(
+                                    "Use the Door tool (D) and click a wall in 2D to add a doorway break.",
+                                );
+                            } else {
+                                let mut del_door_idx: Option<usize> = None;
+                                let sq_in = self.scene.grid.square_size_in;
+                                let sq_mm = self.scene.grid.square_size_mm();
+                                for (di, door) in obj.doors.iter_mut().enumerate() {
+                                    ui.add_space(3.0);
+                                    ui.horizontal(|ui| {
+                                        ui.strong(format!("Door #{}", di + 1));
+                                        ui.small(format!(
+                                            "({:.2}\" / {:.1} mm)",
+                                            door.width_squares * sq_in,
+                                            door.width_squares * sq_mm
+                                        ));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button("×")
+                                                    .on_hover_text("Remove doorway")
+                                                    .clicked()
+                                                {
+                                                    del_door_idx = Some(di);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Width:");
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut door.width_squares,
+                                                    0.25..=4.0,
+                                                )
+                                                .step_by(0.05)
+                                                .suffix(" sq"),
+                                            )
+                                            .changed()
+                                        {
+                                            obj_changed = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Position:");
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut door.t, 0.0..=1.0)
+                                                    .step_by(0.01),
+                                            )
+                                            .changed()
+                                        {
+                                            obj_changed = true;
+                                        }
+                                    });
+                                }
+                                if let Some(di) = del_door_idx {
+                                    obj.doors.remove(di);
+                                    obj_changed = true;
+                                }
+                            }
+                        } else if !obj.doors.is_empty() {
+                            ui.add_space(6.0);
+                            ui.small(
+                                "Doors are disabled on Filled shapes; switch to Hollow to re-enable.",
+                            );
                         }
                     });
 
@@ -1807,6 +1962,7 @@ impl eframe::App for DungeonWallsApp {
                         &mut self.scene,
                         self.active_tool,
                         self.polygon_mode,
+                        self.door_width_squares,
                         &mut sel,
                         ref_tex,
                         &mut |snap| {
@@ -1819,6 +1975,9 @@ impl eframe::App for DungeonWallsApp {
                     }
                     match action {
                         Canvas2DAction::None | Canvas2DAction::SelectionChanged => {}
+                        Canvas2DAction::Status(msg) => {
+                            self.status_message = msg;
+                        }
                         Canvas2DAction::SceneModified { status, .. } => {
                             self.sync_selection_and_export();
                             self.dirty_mesh = true;

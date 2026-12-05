@@ -79,13 +79,14 @@ mod tests {
 
     use crate::export_zip::{build_scene_zip, StlFormat};
     use crate::geometry_2d::{
-        build_shape_footprint, merge_enclosed_objects, merge_open_lines, signed_area, snap_point,
+        build_shape_footprints, merge_enclosed_objects, merge_open_lines, signed_area, snap_point,
+        snap_polygon_angle,
     };
     use crate::heightmap::{Heightmap, ReferenceImageData};
     use crate::mesh_gen::{build_scene_mesh, build_single_object_mesh, WallMesh};
     use crate::model::{
         FillMode, GridConfig, PresetTexture, ReferenceImageConfig, RegularPolyInfo, SceneConfig,
-        ShapeKind, TopStyle, VectorObject,
+        ShapeKind, TopStyle, VectorObject, WallDoor,
     };
     use crate::stl::{to_ascii_stl, to_binary_stl};
 
@@ -151,7 +152,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let freehand = VectorObject {
             id: 2,
@@ -166,14 +167,20 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
 
         scene.objects.push(straight.clone());
         scene.objects.push(freehand.clone());
 
-        let fp_s = build_shape_footprint(&straight, &scene.grid, &scene.wall).unwrap();
-        let fp_f = build_shape_footprint(&freehand, &scene.grid, &scene.wall).unwrap();
+        let fp_s = build_shape_footprints(&straight, &scene.grid, &scene.wall)
+            .into_iter()
+            .next()
+            .unwrap();
+        let fp_f = build_shape_footprints(&freehand, &scene.grid, &scene.wall)
+            .into_iter()
+            .next()
+            .unwrap();
         assert!(
             fp_f.outer_ccw.len() > fp_s.outer_ccw.len() + 6,
             "Freehand should have smoothed curves + rounded endcaps (freehand={}, straight={})",
@@ -196,15 +203,21 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let rect_filled = VectorObject {
             fill_mode: FillMode::Filled,
             ..rect_hollow.clone()
         };
 
-        let fp_h = build_shape_footprint(&rect_hollow, &scene.grid, &scene.wall).unwrap();
-        let fp_f = build_shape_footprint(&rect_filled, &scene.grid, &scene.wall).unwrap();
+        let fp_h = build_shape_footprints(&rect_hollow, &scene.grid, &scene.wall)
+            .into_iter()
+            .next()
+            .unwrap();
+        let fp_f = build_shape_footprints(&rect_filled, &scene.grid, &scene.wall)
+            .into_iter()
+            .next()
+            .unwrap();
         assert_eq!(fp_h.holes_cw.len(), 1);
         assert_eq!(fp_f.holes_cw.len(), 0);
         assert!(signed_area(&fp_h.holes_cw[0]) < 0.0, "Hole must be CW");
@@ -229,9 +242,12 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
-        let fp_tiny = build_shape_footprint(&tiny_circle, &scene.grid, &scene.wall).unwrap();
+        let fp_tiny = build_shape_footprints(&tiny_circle, &scene.grid, &scene.wall)
+            .into_iter()
+            .next()
+            .unwrap();
         assert!(fp_tiny.holes_cw.is_empty());
         assert!(fp_tiny.warning.is_some());
     }
@@ -258,7 +274,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None,
+                    custom_top_style: None, doors: Vec::new(),
                 },
             ),
             (
@@ -276,7 +292,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None,
+                    custom_top_style: None, doors: Vec::new(),
                 },
             ),
             (
@@ -292,7 +308,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None,
+                    custom_top_style: None, doors: Vec::new(),
                 },
             ),
             (
@@ -308,7 +324,7 @@ mod tests {
                     fill_mode: FillMode::Filled,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None,
+                    custom_top_style: None, doors: Vec::new(),
                 },
             ),
             (
@@ -325,7 +341,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None,
+                    custom_top_style: None, doors: Vec::new(),
                 },
             ),
             (
@@ -342,7 +358,7 @@ mod tests {
                     fill_mode: FillMode::Filled,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None,
+                    custom_top_style: None, doors: Vec::new(),
                 },
             ),
             (
@@ -358,7 +374,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None,
+                    custom_top_style: None, doors: Vec::new(),
                 },
             ),
             (
@@ -374,7 +390,7 @@ mod tests {
                     fill_mode: FillMode::Filled,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None,
+                    custom_top_style: None, doors: Vec::new(),
                 },
             ),
         ];
@@ -400,12 +416,11 @@ mod tests {
             assert_watertight_2_manifold(&disp, &format!("{label}_textured"));
         }
 
-        // Also check base plate watertightness
-        let mut bp_scene = SceneConfig::demo_scene();
-        bp_scene.wall.base_plate_enabled = true;
-        bp_scene.texture.mesh_step_mm = 2.0;
-        let full = build_scene_mesh(&bp_scene, Some(&hm));
-        assert_watertight_2_manifold(&full, "demo_scene_with_base_plate");
+        // Also check full demo scene watertightness
+        let mut demo_scene = SceneConfig::demo_scene();
+        demo_scene.texture.mesh_step_mm = 2.0;
+        let full = build_scene_mesh(&demo_scene, Some(&hm));
+        assert_watertight_2_manifold(&full, "demo_scene_textured");
     }
 
     #[test]
@@ -442,7 +457,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
 
         let flat = build_single_object_mesh(&scene, &wall, None);
@@ -509,7 +524,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let rect_b = VectorObject {
             id: 2,
@@ -522,7 +537,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let rect_c = VectorObject {
             id: 3,
@@ -535,7 +550,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
 
         // Shared/overlapping edge union: [1..4,1..4] U [3..6,1..4] = [1..6, 1..4] (area 15.0)
@@ -570,7 +585,7 @@ mod tests {
                 fill_mode: fm,
                 custom_height_mm: None,
                 custom_thickness_mm: None,
-                custom_top_style: None,
+                custom_top_style: None, doors: Vec::new(),
             };
             let flat = build_single_object_mesh(&SceneConfig::empty(), &obj, None);
             assert_watertight_2_manifold(&flat, &format!("MergedRect_{lbl}_flat"));
@@ -592,7 +607,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let circle = VectorObject {
             id: 2,
@@ -606,7 +621,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
 
         let merged = merge_enclosed_objects(&[&rect, &circle]).expect("rect + circle merge");
@@ -638,7 +653,7 @@ mod tests {
                 fill_mode: fm,
                 custom_height_mm: None,
                 custom_thickness_mm: None,
-                custom_top_style: None,
+                custom_top_style: None, doors: Vec::new(),
             };
             let disp = build_single_object_mesh(&scene, &obj, Some(&hm));
             assert_watertight_2_manifold(&disp, &format!("MergedKeepTower_{lbl}_textured"));
@@ -658,7 +673,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let b = VectorObject {
             id: 2,
@@ -671,7 +686,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         assert!(merge_enclosed_objects(&[&a, &b]).is_err());
     }
@@ -738,7 +753,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let mesh = build_single_object_mesh(&scene, &wall, Some(&hm));
         assert_watertight_2_manifold(&mesh, "default_0_6_mm_wall");
@@ -767,7 +782,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
 
         let mesh = build_single_object_mesh(&scene, &slab, Some(&hm));
@@ -824,7 +839,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Jagged),
+            custom_top_style: Some(TopStyle::Jagged), doors: Vec::new(),
         };
         let rect_h = VectorObject {
             id: 2,
@@ -837,7 +852,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Jagged),
+            custom_top_style: Some(TopStyle::Jagged), doors: Vec::new(),
         };
         let circle_f = VectorObject {
             id: 3,
@@ -851,7 +866,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Jagged),
+            custom_top_style: Some(TopStyle::Jagged), doors: Vec::new(),
         };
 
         for (lbl, obj) in [("JaggedLine", &line), ("JaggedRectH", &rect_h), ("JaggedCircleF", &circle_f)] {
@@ -888,7 +903,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Domed),
+            custom_top_style: Some(TopStyle::Domed), doors: Vec::new(),
         };
         let dome_rect = VectorObject {
             id: 5,
@@ -901,7 +916,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Domed),
+            custom_top_style: Some(TopStyle::Domed), doors: Vec::new(),
         };
 
         for (lbl, obj) in [("DomedCircle", &dome_circle), ("DomedRect", &dome_rect)] {
@@ -937,7 +952,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Domed),
+            custom_top_style: Some(TopStyle::Domed), doors: Vec::new(),
         };
         assert_eq!(
             hollow_dome.effective_top_style(&scene.wall),
@@ -958,7 +973,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let l_end = VectorObject {
             id: 2,
@@ -971,7 +986,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let l_start = VectorObject {
             id: 3,
@@ -984,7 +999,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
 
         let chains = merge_open_lines(&[&l_mid_rev, &l_end, &l_start])
@@ -1012,7 +1027,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let plain = build_single_object_mesh(&scene, &merged_obj, None);
         assert_watertight_2_manifold(&plain, "merged_open_chain_plain");
@@ -1036,7 +1051,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let e2 = VectorObject {
             id: 2,
@@ -1049,7 +1064,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let e3 = VectorObject {
             id: 3,
@@ -1062,7 +1077,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let e4 = VectorObject {
             id: 4,
@@ -1075,7 +1090,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
 
         let chains =
@@ -1101,7 +1116,7 @@ mod tests {
                 fill_mode: fm,
                 custom_height_mm: None,
                 custom_thickness_mm: None,
-                custom_top_style: None,
+                custom_top_style: None, doors: Vec::new(),
             };
             let mesh = build_single_object_mesh(&scene, &obj, None);
             assert_watertight_2_manifold(&mesh, &format!("merged_closed_loop_{lbl}"));
@@ -1124,7 +1139,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let fh2 = VectorObject {
             id: 2,
@@ -1139,7 +1154,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let fh_chains = merge_open_lines(&[&fh1, &fh2]).expect("freehand lines should merge");
         assert_eq!(fh_chains.len(), 1);
@@ -1169,7 +1184,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let mixed_chains =
             merge_open_lines(&[&st, &fh1]).expect("mixed straight+freehand lines should merge");
@@ -1183,7 +1198,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let mixed_mesh = build_single_object_mesh(&scene, &mixed_obj, None);
         assert_watertight_2_manifold(&mixed_mesh, "merged_mixed_straight_freehand");
@@ -1200,7 +1215,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let h_right = VectorObject {
             id: 5,
@@ -1213,7 +1228,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let v_up = VectorObject {
             id: 6,
@@ -1226,7 +1241,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         let t_chains =
             merge_open_lines(&[&h_left, &v_up, &h_right]).expect("T-junction should pair 2");
@@ -1254,8 +1269,221 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None,
+            custom_top_style: None, doors: Vec::new(),
         };
         assert!(merge_open_lines(&[&h_left, &far]).is_err());
+    }
+
+    #[test]
+    fn regular_polygon_rotation_snapping_aligns_cleanly() {
+        let eps = 1e-4;
+        assert!((snap_polygon_angle(0.05, 4) - 0.0).abs() < eps);
+        assert!(
+            (snap_polygon_angle(std::f32::consts::FRAC_PI_4 + 0.04, 4) - std::f32::consts::FRAC_PI_4)
+                .abs()
+                < eps
+        );
+        assert!((snap_polygon_angle(0.06, 6) - 0.0).abs() < eps);
+        assert!(
+            (snap_polygon_angle(std::f32::consts::FRAC_PI_6 + 0.05, 6) - std::f32::consts::FRAC_PI_6)
+                .abs()
+                < eps
+        );
+        assert!(
+            (snap_polygon_angle(-std::f32::consts::FRAC_PI_2 + 0.05, 3)
+                + std::f32::consts::FRAC_PI_2)
+                .abs()
+                < eps
+        );
+        assert!(
+            (snap_polygon_angle(std::f32::consts::FRAC_PI_2 + 0.04, 5) - std::f32::consts::FRAC_PI_2)
+                .abs()
+                < eps
+        );
+        assert!(
+            (snap_polygon_angle(std::f32::consts::FRAC_PI_8 + 0.03, 8) - std::f32::consts::FRAC_PI_8)
+                .abs()
+                < eps
+        );
+        assert!(
+            (snap_polygon_angle(0.28, 12) - (std::f32::consts::PI / 12.0)).abs() < eps
+        );
+    }
+
+    #[test]
+    fn doors_create_watertight_wall_breaks_on_non_filled_only() {
+        let mut scene = SceneConfig::empty();
+        scene.texture.mesh_step_mm = 2.0;
+
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+
+        // 1. Open straight wall with 1 door, widened door, and 2 doors
+        let mut wall = VectorObject {
+            id: 1,
+            name: "StraightWithDoors".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 2.0], [5.0, 2.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: vec![WallDoor {
+                id: 101,
+                t: 0.5,
+                width_squares: 1.0,
+            }],
+        };
+        assert!(wall.supports_doors());
+
+        let fps_1 = build_shape_footprints(&wall, &scene.grid, &scene.wall);
+        assert_eq!(fps_1.len(), 2, "1 door on open wall should produce 2 segments");
+        let gap_1 = {
+            let max_x0 = fps_1[0].outer_ccw.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+            let min_x1 = fps_1[1].outer_ccw.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+            min_x1 - max_x0
+        };
+        assert!(
+            (gap_1 - 25.4).abs() < 0.1,
+            "1.0 sq door should produce 25.4 mm gap, got {gap_1}"
+        );
+
+        let m_plain = build_single_object_mesh(&scene, &wall, None);
+        assert_watertight_2_manifold(&m_plain, "straight_1_door_plain");
+        let m_disp = build_single_object_mesh(&scene, &wall, Some(&hm));
+        assert_watertight_2_manifold(&m_disp, "straight_1_door_textured");
+
+        // Widen door to 2.0 squares => 50.8 mm gap
+        wall.doors[0].width_squares = 2.0;
+        let fps_wide = build_shape_footprints(&wall, &scene.grid, &scene.wall);
+        assert_eq!(fps_wide.len(), 2);
+        let gap_wide = {
+            let max_x0 = fps_wide[0].outer_ccw.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+            let min_x1 = fps_wide[1].outer_ccw.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+            min_x1 - max_x0
+        };
+        assert!(
+            (gap_wide - 50.8).abs() < 0.1,
+            "2.0 sq door should produce 50.8 mm gap, got {gap_wide}"
+        );
+
+        // Two doors on open wall => 3 pieces
+        wall.doors = vec![
+            WallDoor {
+                id: 101,
+                t: 0.25,
+                width_squares: 0.5,
+            },
+            WallDoor {
+                id: 102,
+                t: 0.75,
+                width_squares: 0.5,
+            },
+        ];
+        let fps_2 = build_shape_footprints(&wall, &scene.grid, &scene.wall);
+        assert_eq!(fps_2.len(), 3, "2 doors on open wall should produce 3 segments");
+        let m_two = build_single_object_mesh(&scene, &wall, None);
+        assert_watertight_2_manifold(&m_two, "straight_2_doors");
+
+        // 2. Hollow rectangle with 1 door and 2 doors + Jagged top
+        let mut h_rect = VectorObject {
+            id: 2,
+            name: "HollowRoomDoors".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [4.0, 4.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: vec![WallDoor {
+                id: 201,
+                t: 0.125,
+                width_squares: 1.0,
+            }],
+        };
+        assert!(h_rect.supports_doors());
+        let h_fps_1 = build_shape_footprints(&h_rect, &scene.grid, &scene.wall);
+        assert_eq!(h_fps_1.len(), 1);
+        assert!(h_fps_1[0].holes_cw.is_empty());
+        assert_watertight_2_manifold(&build_single_object_mesh(&scene, &h_rect, None), "hrect_1_door_flat");
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&scene, &h_rect, Some(&hm)),
+            "hrect_1_door_textured",
+        );
+
+        h_rect.custom_top_style = Some(TopStyle::Jagged);
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&scene, &h_rect, None),
+            "hrect_1_door_jagged",
+        );
+        h_rect.custom_top_style = None;
+
+        h_rect.doors.push(WallDoor {
+            id: 202,
+            t: 0.625,
+            width_squares: 1.0,
+        });
+        let h_fps_2 = build_shape_footprints(&h_rect, &scene.grid, &scene.wall);
+        assert_eq!(h_fps_2.len(), 2);
+        assert_watertight_2_manifold(&build_single_object_mesh(&scene, &h_rect, None), "hrect_2_doors");
+
+        // 3. Seam-spanning door on a hollow circle keeps 1 continuous C-loop
+        let h_circle = VectorObject {
+            id: 3,
+            name: "CircleSeamDoor".into(),
+            visible: true,
+            kind: ShapeKind::Circle {
+                center: [4.0, 4.0],
+                radius: 1.5,
+                segments: 32,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: vec![WallDoor {
+                id: 301,
+                t: 0.0,
+                width_squares: 1.0,
+            }],
+        };
+        let c_fps = build_shape_footprints(&h_circle, &scene.grid, &scene.wall);
+        assert_eq!(
+            c_fps.len(),
+            1,
+            "seam-spanning door on hollow circle must stay 1 continuous footprint"
+        );
+        assert_watertight_2_manifold(&build_single_object_mesh(&scene, &h_circle, None), "hcircle_seam_door");
+
+        // 4. Filled shape ignores doors completely
+        let filled_rect = VectorObject {
+            id: 4,
+            name: "FilledIgnoresDoors".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [4.0, 4.0],
+            },
+            fill_mode: FillMode::Filled,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: vec![WallDoor {
+                id: 401,
+                t: 0.5,
+                width_squares: 1.0,
+            }],
+        };
+        assert!(!filled_rect.supports_doors());
+        let f_fps = build_shape_footprints(&filled_rect, &scene.grid, &scene.wall);
+        assert_eq!(f_fps.len(), 1);
+        assert_eq!(f_fps[0].outer_ccw.len(), 4);
+        assert_watertight_2_manifold(&build_single_object_mesh(&scene, &filled_rect, None), "filled_ignores_doors");
     }
 }

@@ -25,16 +25,18 @@ pub enum DrawTool {
     Rectangle,
     Circle,
     Polygon,
+    Door,
 }
 
 impl DrawTool {
-    pub const ALL: [DrawTool; 6] = [
+    pub const ALL: [DrawTool; 7] = [
         DrawTool::Select,
         DrawTool::StraightLine,
         DrawTool::Freehand,
         DrawTool::Rectangle,
         DrawTool::Circle,
         DrawTool::Polygon,
+        DrawTool::Door,
     ];
 
     pub fn label(self) -> &'static str {
@@ -45,6 +47,7 @@ impl DrawTool {
             DrawTool::Rectangle => "Rectangle",
             DrawTool::Circle => "Circle",
             DrawTool::Polygon => "Polygon",
+            DrawTool::Door => "Door",
         }
     }
 
@@ -56,6 +59,7 @@ impl DrawTool {
             DrawTool::Rectangle => "Press and drag corner-to-corner to draw a rectangle (R)",
             DrawTool::Circle => "Press center and drag radius to draw a circle (C)",
             DrawTool::Polygon => "Click vertices (or drag regular polygon) to draw an enclosed polygon (P)",
+            DrawTool::Door => "Click any non-filled wall to add a doorway break; right-click a door to remove it (D)",
         }
     }
 }
@@ -195,8 +199,6 @@ fn default_dome_roundness() -> f32 {
 pub struct WallConfig {
     pub thickness_mm: f32,
     pub height_mm: f32,
-    pub base_plate_enabled: bool,
-    pub base_plate_thickness_mm: f32,
     #[serde(default)]
     pub top_style: TopStyle,
     #[serde(default = "default_jagged_amp")]
@@ -214,8 +216,6 @@ impl Default for WallConfig {
         Self {
             thickness_mm: 6.35, // 0.25 inch
             height_mm: 50.8,    // 2.0 inch
-            base_plate_enabled: false,
-            base_plate_thickness_mm: 2.0,
             top_style: TopStyle::Flat,
             jagged_amplitude_mm: default_jagged_amp(),
             jagged_frequency: default_jagged_freq(),
@@ -336,6 +336,15 @@ impl ShapeKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WallDoor {
+    pub id: u64,
+    /// Normalized position along the object's centerline perimeter in [0.0, 1.0].
+    pub t: f32,
+    /// Opening width in grid squares (e.g. 1.0 = 1" = 25.4 mm standard doorway).
+    pub width_squares: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VectorObject {
     pub id: u64,
     pub name: String,
@@ -346,9 +355,15 @@ pub struct VectorObject {
     pub custom_thickness_mm: Option<f32>,
     #[serde(default)]
     pub custom_top_style: Option<TopStyle>,
+    #[serde(default)]
+    pub doors: Vec<WallDoor>,
 }
 
 impl VectorObject {
+    pub fn supports_doors(&self) -> bool {
+        !self.kind.is_enclosed() || self.fill_mode == FillMode::Hollow
+    }
+
     pub fn effective_top_style(&self, wall: &WallConfig) -> TopStyle {
         let style = self.custom_top_style.unwrap_or(wall.top_style);
         if style == TopStyle::Domed
@@ -463,6 +478,7 @@ impl SceneConfig {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            doors: Vec::new(),
         });
         id
     }

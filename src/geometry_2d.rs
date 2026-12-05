@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use glam::{DVec2, Vec2};
 
-use crate::model::{FillMode, GridConfig, ShapeKind, VectorObject, WallConfig};
+use crate::model::{FillMode, GridConfig, ShapeKind, VectorObject, WallConfig, WallDoor};
 
 #[derive(Debug, Clone)]
 pub struct Footprint2D {
@@ -204,11 +204,312 @@ pub fn shape_centerline_points_mm(kind: &ShapeKind, square_mm: f32) -> (Vec<Vec2
     (pts, closed, is_freehand)
 }
 
-pub fn build_shape_footprint(
+pub fn snap_polygon_angle(angle_rad: f32, sides: u32) -> f32 {
+    let s = sides.max(3) as f32;
+    let step = if sides % 2 == 1 {
+        std::f32::consts::PI / (2.0 * s)
+    } else if sides == 4 || sides == 6 {
+        std::f32::consts::PI / 12.0
+    } else {
+        std::f32::consts::PI / s
+    };
+    (angle_rad / step).round() * step
+}
+
+fn centerline_cum_lengths(pts: &[Vec2], closed: bool) -> Vec<f32> {
+    let n = pts.len();
+    if n < 2 {
+        return vec![0.0];
+    }
+    let seg_count = if closed { n } else { n - 1 };
+    let mut cum = Vec::with_capacity(seg_count + 1);
+    cum.push(0.0);
+    let mut acc = 0.0_f32;
+    for i in 0..seg_count {
+        acc += pts[i].distance(pts[(i + 1) % n]);
+        cum.push(acc);
+    }
+    cum
+}
+
+pub fn sample_centerline_at_t(pts: &[Vec2], closed: bool, t: f32) -> Option<(Vec2, Vec2)> {
+    let n = pts.len();
+    if n < 2 {
+        return None;
+    }
+    let cum = centerline_cum_lengths(pts, closed);
+    let total = *cum.last().unwrap_or(&0.0);
+    if total <= 1e-6 {
+        return None;
+    }
+    let seg_count = cum.len() - 1;
+    let target_s = t.clamp(0.0, 1.0) * total;
+
+    for i in 0..seg_count {
+        let s0 = cum[i];
+        let s1 = cum[i + 1];
+        let seg_len = s1 - s0;
+        if seg_len <= 1e-6 {
+            continue;
+        }
+        if target_s <= s1 + 1e-5 || i == seg_count - 1 {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            let u = ((target_s - s0) / seg_len).clamp(0.0, 1.0);
+            let pos = a.lerp(b, u);
+            let tan = (b - a).normalize_or_zero();
+            return Some((pos, tan));
+        }
+    }
+    None
+}
+
+pub fn project_point_onto_centerline(
+    pt_grid: Vec2,
+    kind: &ShapeKind,
+    snap_increment: f32,
+) -> Option<(f32, Vec2, Vec2, f32)> {
+    let (pts, closed, _) = shape_centerline_points_grid(kind);
+    let n = pts.len();
+    if n < 2 {
+        return None;
+    }
+    let cum = centerline_cum_lengths(&pts, closed);
+    let total_len = *cum.last().unwrap_or(&0.0);
+    if total_len <= 1e-5 {
+        return None;
+    }
+    let seg_count = cum.len() - 1;
+
+    let mut best_dist = f32::MAX;
+    let mut best_i = 0usize;
+    let mut best_u = 0.0_f32;
+    for i in 0..seg_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let ab = b - a;
+        let len_sq = ab.length_squared();
+        if len_sq < 1e-10 {
+            continue;
+        }
+        let u = ((pt_grid - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+        let proj = a + ab * u;
+        let d = pt_grid.distance(proj);
+        if d < best_dist {
+            best_dist = d;
+            best_i = i;
+            best_u = u;
+        }
+    }
+    if best_dist == f32::MAX {
+        return None;
+    }
+
+    let a = pts[best_i];
+    let b = pts[(best_i + 1) % n];
+    let seg_start_s = cum[best_i];
+    let seg_len = cum[best_i + 1] - seg_start_s;
+    let mut s = seg_start_s + best_u * seg_len;
+
+    if snap_increment > 0.0 {
+        if (b.y - a.y).abs() < 1e-4 {
+            let x_min = a.x.min(b.x);
+            let x_max = a.x.max(b.x);
+            let sx = snap_scalar(a.x + (b.x - a.x) * best_u, snap_increment).clamp(x_min, x_max);
+            s = seg_start_s + (sx - a.x).abs();
+        } else if (b.x - a.x).abs() < 1e-4 {
+            let y_min = a.y.min(b.y);
+            let y_max = a.y.max(b.y);
+            let sy = snap_scalar(a.y + (b.y - a.y) * best_u, snap_increment).clamp(y_min, y_max);
+            s = seg_start_s + (sy - a.y).abs();
+        } else {
+            s = snap_scalar(s, snap_increment).clamp(0.0, total_len);
+        }
+    }
+
+    let t_norm = if closed && (total_len - s).abs() < 1e-5 {
+        0.0
+    } else {
+        (s / total_len).clamp(0.0, 1.0)
+    };
+    let (pos, tan) = sample_centerline_at_t(&pts, closed, t_norm)?;
+    Some((t_norm, pos, tan, best_dist))
+}
+
+fn eval_centerline_at_s(pts: &[Vec2], cum: &[f32], s: f32) -> (usize, Vec2) {
+    let n = pts.len();
+    let seg_count = cum.len() - 1;
+    let s_clamped = s.clamp(0.0, cum[seg_count]);
+    for i in 0..seg_count {
+        let s0 = cum[i];
+        let s1 = cum[i + 1];
+        let seg_len = s1 - s0;
+        if seg_len <= 1e-7 {
+            continue;
+        }
+        if s_clamped <= s1 + 1e-6 || i == seg_count - 1 {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            let u = ((s_clamped - s0) / seg_len).clamp(0.0, 1.0);
+            return (i, a.lerp(b, u));
+        }
+    }
+    (0, pts[0])
+}
+
+fn extract_centerline_span(
+    pts: &[Vec2],
+    cum: &[f32],
+    s0: f32,
+    s1: f32,
+    eps_dup: f32,
+) -> Vec<Vec2> {
+    let n = pts.len();
+    let (i0, p0) = eval_centerline_at_s(pts, cum, s0);
+    let (i1, p1) = eval_centerline_at_s(pts, cum, s1);
+    let mut out = vec![p0];
+    for seg_end_idx in (i0 + 1)..=i1 {
+        let p = pts[seg_end_idx % n];
+        if out.last().map_or(true, |last| last.distance(p) > eps_dup) {
+            out.push(p);
+        }
+    }
+    if out.last().map_or(true, |last| last.distance(p1) > eps_dup) {
+        out.push(p1);
+    }
+    out
+}
+
+pub fn split_centerline_by_doors(
+    pts: &[Vec2],
+    closed: bool,
+    doors: &[WallDoor],
+    unit_scale: f32,
+) -> Vec<Vec<Vec2>> {
+    if pts.len() < 2 {
+        return Vec::new();
+    }
+    let cum = centerline_cum_lengths(pts, closed);
+    let total_len = *cum.last().unwrap_or(&0.0);
+    if total_len <= 1e-5 {
+        return Vec::new();
+    }
+    if doors.is_empty() {
+        if closed {
+            let mut full = pts.to_vec();
+            full.push(pts[0]);
+            return vec![full];
+        } else {
+            return vec![pts.to_vec()];
+        }
+    }
+
+    let min_span = 0.05 * unit_scale.max(0.01);
+    let eps_dup = 1e-4 * unit_scale.max(0.01);
+    let mut cutouts: Vec<(f32, f32)> = Vec::new();
+
+    for d in doors {
+        let s_c = d.t.clamp(0.0, 1.0) * total_len;
+        let h = 0.5 * d.width_squares.max(0.05) * unit_scale;
+        if closed {
+            if 2.0 * h >= total_len - eps_dup {
+                cutouts.push((0.0, total_len));
+            } else {
+                let a = s_c - h;
+                let b = s_c + h;
+                if a < 0.0 {
+                    cutouts.push((0.0, b));
+                    cutouts.push((total_len + a, total_len));
+                } else if b > total_len {
+                    cutouts.push((a, total_len));
+                    cutouts.push((0.0, b - total_len));
+                } else {
+                    cutouts.push((a, b));
+                }
+            }
+        } else {
+            let a = (s_c - h).max(0.0);
+            let b = (s_c + h).min(total_len);
+            if b - a > eps_dup {
+                cutouts.push((a, b));
+            }
+        }
+    }
+
+    cutouts.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut merged: Vec<(f32, f32)> = Vec::new();
+    for (a, b) in cutouts {
+        if let Some(last) = merged.last_mut() {
+            if a <= last.1 + eps_dup {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        merged.push((a, b));
+    }
+
+    let mut spans: Vec<(f32, f32)> = Vec::new();
+    let mut cursor = 0.0_f32;
+    for (c0, c1) in merged {
+        if c0 - cursor > eps_dup {
+            spans.push((cursor, c0));
+        }
+        cursor = cursor.max(c1);
+    }
+    if total_len - cursor > eps_dup {
+        spans.push((cursor, total_len));
+    }
+
+    let joins_seam = closed
+        && spans.len() >= 2
+        && spans[0].0 <= eps_dup
+        && spans.last().unwrap().1 >= total_len - eps_dup;
+
+    let mut result: Vec<Vec<Vec2>> = Vec::with_capacity(spans.len());
+    if joins_seam {
+        let first_span = spans[0];
+        let last_span = spans[spans.len() - 1];
+        let combined_len = (last_span.1 - last_span.0) + (first_span.1 - first_span.0);
+        if combined_len >= min_span {
+            let mut joined = extract_centerline_span(pts, &cum, last_span.0, last_span.1, eps_dup);
+            let head = extract_centerline_span(pts, &cum, first_span.0, first_span.1, eps_dup);
+            let skip = joined
+                .last()
+                .zip(head.first())
+                .map_or(false, |(a, b)| a.distance(*b) <= eps_dup);
+            let start_i = if skip { 1 } else { 0 };
+            joined.extend_from_slice(&head[start_i..]);
+            if joined.len() >= 2 {
+                result.push(joined);
+            }
+        }
+        for &(s0, s1) in &spans[1..(spans.len() - 1)] {
+            if s1 - s0 >= min_span {
+                let seg = extract_centerline_span(pts, &cum, s0, s1, eps_dup);
+                if seg.len() >= 2 {
+                    result.push(seg);
+                }
+            }
+        }
+    } else {
+        for &(s0, s1) in &spans {
+            if s1 - s0 >= min_span {
+                let seg = extract_centerline_span(pts, &cum, s0, s1, eps_dup);
+                if seg.len() >= 2 {
+                    result.push(seg);
+                }
+            }
+        }
+    }
+
+    result
+}
+
+pub fn build_shape_footprints(
     obj: &VectorObject,
     grid: &GridConfig,
     wall: &WallConfig,
-) -> Option<Footprint2D> {
+) -> Vec<Footprint2D> {
     let square_mm = grid.square_size_mm();
     let thickness = obj.custom_thickness_mm.unwrap_or(wall.thickness_mm).max(0.5);
     let half_t = thickness * 0.5;
@@ -218,9 +519,40 @@ pub fn build_shape_footprint(
 
     let enclosed = closed_flag && pts.len() >= 3 && signed_area(&pts).abs() > 1.0;
 
+    if obj.supports_doors() && !obj.doors.is_empty() {
+        if pts.len() < 2 {
+            return Vec::new();
+        }
+        // Keep unflipped pts ordering so normalized door `t` matches 2D centerline projection
+        let split_chains = split_centerline_by_doors(&pts, enclosed, &obj.doors, square_mm);
+        let mut out = Vec::with_capacity(split_chains.len());
+        for chain in split_chains {
+            if chain.len() < 2 {
+                continue;
+            }
+            let mut outer = if is_freehand {
+                offset_open_polyline_rounded(&chain, half_t)
+            } else {
+                offset_open_polyline_miter(&chain, half_t)
+            };
+            untangle_self_intersections(&mut outer);
+            outer = clean_consecutive_dups(&outer, true, 0.05);
+            if outer.len() < 3 || signed_area(&outer).abs() < 0.5 {
+                continue;
+            }
+            ensure_ccw(&mut outer);
+            out.push(Footprint2D {
+                outer_ccw: outer,
+                holes_cw: Vec::new(),
+                warning: None,
+            });
+        }
+        return out;
+    }
+
     if !enclosed {
         if pts.len() < 2 {
-            return None;
+            return Vec::new();
         }
         let mut outer = if is_freehand {
             offset_open_polyline_rounded(&pts, half_t)
@@ -230,24 +562,24 @@ pub fn build_shape_footprint(
         untangle_self_intersections(&mut outer);
         outer = clean_consecutive_dups(&outer, true, 0.05);
         if outer.len() < 3 || signed_area(&outer).abs() < 0.5 {
-            return None;
+            return Vec::new();
         }
         ensure_ccw(&mut outer);
-        return Some(Footprint2D {
+        return vec![Footprint2D {
             outer_ccw: outer,
             holes_cw: Vec::new(),
             warning: None,
-        });
+        }];
     }
 
     ensure_ccw(&mut pts);
 
     match obj.fill_mode {
-        FillMode::Filled => Some(Footprint2D {
+        FillMode::Filled => vec![Footprint2D {
             outer_ccw: pts,
             holes_cw: Vec::new(),
             warning: None,
-        }),
+        }],
         FillMode::Hollow => {
             let mut outer = offset_closed_loop(&pts, half_t, is_freehand);
             untangle_self_intersections(&mut outer);
@@ -276,20 +608,20 @@ pub fn build_shape_footprint(
             if inner_valid {
                 let mut inner_cw = inner_ccw;
                 inner_cw.reverse();
-                Some(Footprint2D {
+                vec![Footprint2D {
                     outer_ccw: outer,
                     holes_cw: vec![inner_cw],
                     warning: None,
-                })
+                }]
             } else {
-                Some(Footprint2D {
+                vec![Footprint2D {
                     outer_ccw: outer,
                     holes_cw: Vec::new(),
                     warning: Some(format!(
                         "'{}' is too narrow for {:.1} mm hollow walls; rendered as solid.",
                         obj.name, thickness
                     )),
-                })
+                }]
             }
         }
     }

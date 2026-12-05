@@ -11,13 +11,14 @@ Cross-platform 2D-to-3D vector wall and dungeon terrain generator for tabletop R
   - Configurable grid dimensions (1–24 squares) and physical square scale (defaults to `1.00"` = `25.4 mm` D&D battlemat scale).
   - Snap-to-grid drawing (`0.25"`, `0.50"`, `1.00"`, or `Off`).
   - Distinct **Straight Line** (sharp mitered corners) and **Freehand Squiggle** (RDP-simplified + Chaikin-smoothed organic curves with rounded endcaps) tools.
-  - **Rectangle**, **Circle**, and **Polygon** (free-click or regular `N`-gon) tools.
+  - **Rectangle**, **Circle**, and **Polygon** (free-click or regular `N`-gon with snapped rotation angles when grid snapping is on) tools.
+  - **Door Tool (`D`)**: Add adjustable-width doorway breaks along non-filled walls (open lines and **Hollow** enclosed shapes) in 2D, drag to reposition along walls, or right-click / edit in the Object Inspector.
   - **Shape & Line Merging (`M`)**: Union overlapping enclosed shapes into a single clean outer profile, or merge endpoint-connected vector lines into continuous chains (and closed loops when ends meet).
   - **Battlemap Reference Image Overlay**: Import, center, scale, and align 2D floorplan/battlemap images on the 2D and 3D grid as a tracing reference.
   - Interactive selection, box-selection, dragging, vertex/handle editing, and real-time wall footprint preview.
 - **3D Model View**:
   - Extrudes every 2D vector shape into watertight 2-manifold 3D walls (`Z`-up, resting flush on `Z = 0` in millimeters).
-  - Configurable wall thickness, wall height, optional base plate, and **0.6 mm** default mesh detail step (`0.25–3.0 mm`) with uniform top-cap triangulation.
+  - Configurable wall thickness, wall height, and **0.6 mm** default mesh detail step (`0.25–3.0 mm`) with uniform top-cap triangulation.
   - Enclosed shapes toggle cleanly between **Hollow** (perimeter walls with open center) and **Filled** (solid extruded volume).
   - **Top Surface Styles**: Choose **Flat**, **Jagged** (organic height variation along walls and tops), or **Domed** (rounded mound/bubble tops for filled shapes), globally or per object.
 - **Surface Relief Texture (Heightmap)**:

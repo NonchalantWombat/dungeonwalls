@@ -1,0 +1,1261 @@
+mod app;
+mod canvas_2d;
+mod export_zip;
+mod geometry_2d;
+mod heightmap;
+mod icon;
+mod mesh_gen;
+mod model;
+mod stl;
+mod viewport;
+
+use app::DungeonWallsApp;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> eframe::Result {
+    env_logger::init();
+    let native_options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1340.0, 840.0])
+            .with_min_inner_size([880.0, 580.0])
+            .with_title("DungeonWalls v1.0 — 3D Tabletop Dungeon Wall Generator")
+            .with_icon(std::sync::Arc::new(icon::create_window_icon())),
+        depth_buffer: 24,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "DungeonWalls",
+        native_options,
+        Box::new(|cc| Ok(Box::new(DungeonWallsApp::new(cc)))),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    use wasm_bindgen::JsCast;
+    console_error_panic_hook::set_once();
+
+    let web_options = eframe::WebOptions {
+        depth_buffer: 24,
+        ..Default::default()
+    };
+
+    wasm_bindgen_futures::spawn_local(async {
+        let document = web_sys::window()
+            .expect("No window")
+            .document()
+            .expect("No document");
+
+        if let Some(loading) = document.get_element_by_id("loading") {
+            loading.remove();
+        }
+
+        let canvas = document
+            .get_element_by_id("dungeonwalls_canvas")
+            .expect("Failed to find #dungeonwalls_canvas")
+            .dyn_into::<web_sys::HtmlCanvasElement>()
+            .expect("#dungeonwalls_canvas is not a HtmlCanvasElement");
+
+        let start_result = eframe::WebRunner::new()
+            .start(
+                canvas,
+                web_options,
+                Box::new(|cc| Ok(Box::new(DungeonWallsApp::new(cc)))),
+            )
+            .await;
+
+        if let Err(e) = start_result {
+            log::error!("Failed to start DungeonWalls web runner: {e:?}");
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::io::{Cursor, Read};
+    use glam::Vec2;
+    use zip::ZipArchive;
+
+    use crate::export_zip::{build_scene_zip, StlFormat};
+    use crate::geometry_2d::{
+        build_shape_footprint, merge_enclosed_objects, merge_open_lines, signed_area, snap_point,
+    };
+    use crate::heightmap::{Heightmap, ReferenceImageData};
+    use crate::mesh_gen::{build_scene_mesh, build_single_object_mesh, WallMesh};
+    use crate::model::{
+        FillMode, GridConfig, PresetTexture, ReferenceImageConfig, RegularPolyInfo, SceneConfig,
+        ShapeKind, TopStyle, VectorObject,
+    };
+    use crate::stl::{to_ascii_stl, to_binary_stl};
+
+    fn assert_watertight_2_manifold(mesh: &WallMesh, label: &str) {
+        let q = |p: [f32; 3]| -> (i64, i64, i64) {
+            (
+                (p[0] as f64 * 1000.0).round() as i64,
+                (p[1] as f64 * 1000.0).round() as i64,
+                (p[2] as f64 * 1000.0).round() as i64,
+            )
+        };
+
+        assert!(mesh.triangle_count() > 0, "{label}: empty mesh");
+        let mut half_edges: HashMap<((i64, i64, i64), (i64, i64, i64)), usize> = HashMap::new();
+
+        for tri in mesh.indices.chunks_exact(3) {
+            let p0 = q(mesh.vertices[tri[0] as usize].position);
+            let p1 = q(mesh.vertices[tri[1] as usize].position);
+            let p2 = q(mesh.vertices[tri[2] as usize].position);
+            let pts = [p0, p1, p2];
+            for e in 0..3 {
+                let a = pts[e];
+                let b = pts[(e + 1) % 3];
+                assert_ne!(a, b, "{label}: degenerate triangle edge {a:?}");
+                *half_edges.entry((a, b)).or_insert(0) += 1;
+            }
+        }
+
+        for (&(a, b), &count) in &half_edges {
+            assert_eq!(
+                count, 1,
+                "{label}: duplicate half-edge ({a:?} -> {b:?}) count={count}"
+            );
+            let rev = half_edges.get(&(b, a)).copied().unwrap_or(0);
+            assert_eq!(
+                rev, 1,
+                "{label}: open/non-manifold edge ({a:?} -> {b:?}) rev={rev}"
+            );
+        }
+    }
+
+    #[test]
+    fn snap_to_quarter_grid_works() {
+        assert_eq!(snap_point(Vec2::new(1.13, 2.62), 0.25), Vec2::new(1.25, 2.5));
+        assert_eq!(snap_point(Vec2::new(0.12, -0.38), 0.25), Vec2::new(0.0, -0.5));
+        assert_eq!(snap_point(Vec2::new(3.99, 4.01), 0.25), Vec2::new(4.0, 4.0));
+        assert_eq!(snap_point(Vec2::new(1.13, 2.62), 0.0), Vec2::new(1.13, 2.62));
+    }
+
+    #[test]
+    fn straight_vs_freehand_geometry_differs() {
+        let mut scene = SceneConfig::empty();
+        let pts = vec![[1.0, 1.0], [2.0, 2.0], [3.0, 1.0]];
+
+        let straight = VectorObject {
+            id: 1,
+            name: "Straight".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: pts.clone(),
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let freehand = VectorObject {
+            id: 2,
+            name: "Freehand".into(),
+            visible: true,
+            kind: ShapeKind::FreehandSquiggle {
+                points: pts,
+                closed: false,
+                smooth_passes: 2,
+                snap_points: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+
+        scene.objects.push(straight.clone());
+        scene.objects.push(freehand.clone());
+
+        let fp_s = build_shape_footprint(&straight, &scene.grid, &scene.wall).unwrap();
+        let fp_f = build_shape_footprint(&freehand, &scene.grid, &scene.wall).unwrap();
+        assert!(
+            fp_f.outer_ccw.len() > fp_s.outer_ccw.len() + 6,
+            "Freehand should have smoothed curves + rounded endcaps (freehand={}, straight={})",
+            fp_f.outer_ccw.len(),
+            fp_s.outer_ccw.len()
+        );
+    }
+
+    #[test]
+    fn hollow_vs_filled_enclosed_shapes_differ() {
+        let scene = SceneConfig::empty();
+        let rect_hollow = VectorObject {
+            id: 1,
+            name: "RectH".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [4.0, 4.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let rect_filled = VectorObject {
+            fill_mode: FillMode::Filled,
+            ..rect_hollow.clone()
+        };
+
+        let fp_h = build_shape_footprint(&rect_hollow, &scene.grid, &scene.wall).unwrap();
+        let fp_f = build_shape_footprint(&rect_filled, &scene.grid, &scene.wall).unwrap();
+        assert_eq!(fp_h.holes_cw.len(), 1);
+        assert_eq!(fp_f.holes_cw.len(), 0);
+        assert!(signed_area(&fp_h.holes_cw[0]) < 0.0, "Hole must be CW");
+
+        let m_h = build_single_object_mesh(&scene, &rect_hollow, None);
+        let m_f = build_single_object_mesh(&scene, &rect_filled, None);
+        assert!(
+            m_h.triangle_count() > m_f.triangle_count(),
+            "Hollow rectangle should have inner + outer wall triangles"
+        );
+
+        // Too-narrow circle gracefully falls back to solid without crashing
+        let tiny_circle = VectorObject {
+            id: 2,
+            name: "Tiny".into(),
+            visible: true,
+            kind: ShapeKind::Circle {
+                center: [2.0, 2.0],
+                radius: 0.1,
+                segments: 16,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let fp_tiny = build_shape_footprint(&tiny_circle, &scene.grid, &scene.wall).unwrap();
+        assert!(fp_tiny.holes_cw.is_empty());
+        assert!(fp_tiny.warning.is_some());
+    }
+
+    #[test]
+    fn all_shapes_and_displaced_textures_are_watertight_2_manifold() {
+        let poly_info = RegularPolyInfo {
+            center: [5.0, 5.0],
+            radius: 1.5,
+            sides: 6,
+            rotation_rad: 0.0,
+        };
+        let shapes: Vec<(&str, VectorObject)> = vec![
+            (
+                "StraightOpen",
+                VectorObject {
+                    id: 1,
+                    name: "StraightOpen".into(),
+                    visible: true,
+                    kind: ShapeKind::StraightPolyline {
+                        points: vec![[1.0, 1.0], [3.0, 1.0], [3.0, 3.0]],
+                        closed: false,
+                    },
+                    fill_mode: FillMode::Hollow,
+                    custom_height_mm: None,
+                    custom_thickness_mm: None,
+                    custom_top_style: None,
+                },
+            ),
+            (
+                "FreehandOpen",
+                VectorObject {
+                    id: 2,
+                    name: "FreehandOpen".into(),
+                    visible: true,
+                    kind: ShapeKind::FreehandSquiggle {
+                        points: vec![[1.0, 1.0], [1.6, 1.5], [2.4, 1.2], [3.0, 2.0]],
+                        closed: false,
+                        smooth_passes: 2,
+                        snap_points: false,
+                    },
+                    fill_mode: FillMode::Hollow,
+                    custom_height_mm: None,
+                    custom_thickness_mm: None,
+                    custom_top_style: None,
+                },
+            ),
+            (
+                "RectHollow",
+                VectorObject {
+                    id: 3,
+                    name: "RectHollow".into(),
+                    visible: true,
+                    kind: ShapeKind::Rectangle {
+                        min: [1.0, 1.0],
+                        max: [4.0, 3.5],
+                    },
+                    fill_mode: FillMode::Hollow,
+                    custom_height_mm: None,
+                    custom_thickness_mm: None,
+                    custom_top_style: None,
+                },
+            ),
+            (
+                "RectFilled",
+                VectorObject {
+                    id: 4,
+                    name: "RectFilled".into(),
+                    visible: true,
+                    kind: ShapeKind::Rectangle {
+                        min: [1.0, 1.0],
+                        max: [4.0, 3.5],
+                    },
+                    fill_mode: FillMode::Filled,
+                    custom_height_mm: None,
+                    custom_thickness_mm: None,
+                    custom_top_style: None,
+                },
+            ),
+            (
+                "CircleHollow",
+                VectorObject {
+                    id: 5,
+                    name: "CircleHollow".into(),
+                    visible: true,
+                    kind: ShapeKind::Circle {
+                        center: [4.0, 4.0],
+                        radius: 1.5,
+                        segments: 24,
+                    },
+                    fill_mode: FillMode::Hollow,
+                    custom_height_mm: None,
+                    custom_thickness_mm: None,
+                    custom_top_style: None,
+                },
+            ),
+            (
+                "CircleFilled",
+                VectorObject {
+                    id: 6,
+                    name: "CircleFilled".into(),
+                    visible: true,
+                    kind: ShapeKind::Circle {
+                        center: [4.0, 4.0],
+                        radius: 1.5,
+                        segments: 24,
+                    },
+                    fill_mode: FillMode::Filled,
+                    custom_height_mm: None,
+                    custom_thickness_mm: None,
+                    custom_top_style: None,
+                },
+            ),
+            (
+                "HexHollow",
+                VectorObject {
+                    id: 7,
+                    name: "HexHollow".into(),
+                    visible: true,
+                    kind: ShapeKind::Polygon {
+                        points: poly_info.compute_points(),
+                        regular_info: Some(poly_info.clone()),
+                    },
+                    fill_mode: FillMode::Hollow,
+                    custom_height_mm: None,
+                    custom_thickness_mm: None,
+                    custom_top_style: None,
+                },
+            ),
+            (
+                "HexFilled",
+                VectorObject {
+                    id: 8,
+                    name: "HexFilled".into(),
+                    visible: true,
+                    kind: ShapeKind::Polygon {
+                        points: poly_info.compute_points(),
+                        regular_info: Some(poly_info),
+                    },
+                    fill_mode: FillMode::Filled,
+                    custom_height_mm: None,
+                    custom_thickness_mm: None,
+                    custom_top_style: None,
+                },
+            ),
+        ];
+
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+
+        let mut flat_scene = SceneConfig::empty();
+        flat_scene.texture.preset = PresetTexture::None;
+        flat_scene.texture.relief_depth_mm = 0.0;
+
+        let mut textured_scene = SceneConfig::empty();
+        textured_scene.texture.preset = PresetTexture::StoneBrick;
+        textured_scene.texture.relief_depth_mm = 1.2;
+        textured_scene.texture.mesh_step_mm = 2.0;
+        textured_scene.texture.texture_top = true;
+
+        for (label, obj) in &shapes {
+            let flat = build_single_object_mesh(&flat_scene, obj, None);
+            assert_watertight_2_manifold(&flat, &format!("{label}_flat"));
+
+            let disp = build_single_object_mesh(&textured_scene, obj, Some(&hm));
+            assert_watertight_2_manifold(&disp, &format!("{label}_textured"));
+        }
+
+        // Also check base plate watertightness
+        let mut bp_scene = SceneConfig::demo_scene();
+        bp_scene.wall.base_plate_enabled = true;
+        bp_scene.texture.mesh_step_mm = 2.0;
+        let full = build_scene_mesh(&bp_scene, Some(&hm));
+        assert_watertight_2_manifold(&full, "demo_scene_with_base_plate");
+    }
+
+    #[test]
+    fn image_loading_to_heightmap_and_displacement_works() {
+        // Synthesize a 32x32 repeating checkerboard PNG in memory
+        let mut img = image::RgbaImage::new(32, 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                let white = ((x / 8) + (y / 8)) % 2 == 0;
+                let v = if white { 255u8 } else { 0u8 };
+                img.put_pixel(x, y, image::Rgba([v, v, v, 255]));
+            }
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let mut hm = Heightmap::from_image_bytes(&png_bytes).expect("decode png heightmap");
+        hm.apply_processing(1.0, false, 0);
+
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::Custom;
+        scene.texture.relief_depth_mm = 2.0;
+        scene.texture.mesh_step_mm = 2.0;
+        let wall = VectorObject {
+            id: 1,
+            name: "TestWall".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 2.0], [5.0, 2.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+
+        let flat = build_single_object_mesh(&scene, &wall, None);
+        let disp = build_single_object_mesh(&scene, &wall, Some(&hm));
+
+        let max_y_flat = flat
+            .vertices
+            .iter()
+            .map(|v| v.position[1])
+            .fold(f32::MIN, f32::max);
+        let max_y_disp = disp
+            .vertices
+            .iter()
+            .map(|v| v.position[1])
+            .fold(f32::MIN, f32::max);
+
+        assert!(
+            max_y_disp > max_y_flat + 1.5,
+            "Displaced wall max Y ({max_y_disp}) should exceed flat wall max Y ({max_y_flat}) by ~2.0 mm"
+        );
+    }
+
+    #[test]
+    fn stl_binary_ascii_and_zip_export_valid() {
+        let scene = SceneConfig::demo_scene();
+        let mesh = build_scene_mesh(&scene, None);
+
+        let bin = to_binary_stl(&mesh, "DungeonWalls Test");
+        assert_eq!(bin.len(), 84 + mesh.triangle_count() * 50);
+
+        let ascii = to_ascii_stl(&mesh, "dungeonwalls_test");
+        assert!(ascii.starts_with("solid dungeonwalls_test"));
+        assert!(ascii.trim_end().ends_with("endsolid dungeonwalls_test"));
+
+        let items = vec![
+            ("piece_1".to_string(), mesh.clone()),
+            ("piece_2".to_string(), mesh),
+        ];
+        let zip_bytes = build_scene_zip(&items, StlFormat::Binary).expect("zip export");
+        let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).expect("valid zip");
+        assert_eq!(archive.len(), 2);
+        let mut buf = Vec::new();
+        archive
+            .by_name("piece_1.stl")
+            .unwrap()
+            .read_to_end(&mut buf)
+            .unwrap();
+        assert_eq!(buf.len(), bin.len());
+    }
+
+    #[test]
+    fn merge_overlapping_and_adjacent_rectangles_produces_watertight_meshes() {
+        // 1. Overlapping rectangles forming an L-shape:
+        //    Rect A [1..4, 1..4] (area 9) + Rect B [3..6, 3..6] (area 9) - overlap [3..4, 3..4] (area 1) = 17
+        //    Wait: [1..4, 1..4] U [3..6, 1..3] => 3x3 + 3x2 - 1x2 = 9 + 6 - 2 = 13, or [1..4,1..4] U [2..5,2..5] = 9 + 9 - 4 = 14
+        let rect_a = VectorObject {
+            id: 1,
+            name: "RectA".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [4.0, 4.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let rect_b = VectorObject {
+            id: 2,
+            name: "RectB".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [3.0, 1.0],
+                max: [6.0, 4.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let rect_c = VectorObject {
+            id: 3,
+            name: "RectC".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [2.0, 2.0],
+                max: [5.0, 5.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+
+        // Shared/overlapping edge union: [1..4,1..4] U [3..6,1..4] = [1..6, 1..4] (area 15.0)
+        let merged_adj = merge_enclosed_objects(&[&rect_a, &rect_b]).expect("adjacent merge");
+        assert_eq!(merged_adj.len(), 1);
+        let pts_adj: Vec<Vec2> = merged_adj[0].iter().map(|&p| Vec2::from_array(p)).collect();
+        assert!((signed_area(&pts_adj) - 15.0).abs() < 1e-3);
+
+        // Overlapping offset L-shape union: [1..4,1..4] U [2..5,2..5] (area 14.0)
+        let merged_l = merge_enclosed_objects(&[&rect_a, &rect_c]).expect("overlapping merge");
+        assert_eq!(merged_l.len(), 1);
+        let pts_l: Vec<Vec2> = merged_l[0].iter().map(|&p| Vec2::from_array(p)).collect();
+        assert!((signed_area(&pts_l) - 14.0).abs() < 1e-3);
+
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::StoneBrick;
+        scene.texture.relief_depth_mm = 1.2;
+        scene.texture.mesh_step_mm = 2.0;
+
+        for (lbl, fm) in [("Hollow", FillMode::Hollow), ("Filled", FillMode::Filled)] {
+            let obj = VectorObject {
+                id: 10,
+                name: "MergedL".into(),
+                visible: true,
+                kind: ShapeKind::Polygon {
+                    points: merged_l[0].clone(),
+                    regular_info: None,
+                },
+                fill_mode: fm,
+                custom_height_mm: None,
+                custom_thickness_mm: None,
+                custom_top_style: None,
+            };
+            let flat = build_single_object_mesh(&SceneConfig::empty(), &obj, None);
+            assert_watertight_2_manifold(&flat, &format!("MergedRect_{lbl}_flat"));
+            let disp = build_single_object_mesh(&scene, &obj, Some(&hm));
+            assert_watertight_2_manifold(&disp, &format!("MergedRect_{lbl}_textured"));
+        }
+    }
+
+    #[test]
+    fn merge_circle_and_rectangle_produces_watertight_complex_profile() {
+        let rect = VectorObject {
+            id: 1,
+            name: "Keep".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [4.0, 4.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let circle = VectorObject {
+            id: 2,
+            name: "Tower".into(),
+            visible: true,
+            kind: ShapeKind::Circle {
+                center: [4.0, 2.5],
+                radius: 1.0,
+                segments: 24,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+
+        let merged = merge_enclosed_objects(&[&rect, &circle]).expect("rect + circle merge");
+        assert_eq!(merged.len(), 1);
+        let pts: Vec<Vec2> = merged[0].iter().map(|&p| Vec2::from_array(p)).collect();
+        let area = signed_area(&pts);
+        let expected_approx = 9.0 + 0.5 * std::f32::consts::PI; // ~10.57
+        assert!(
+            area > 9.5 && area < 9.0 + std::f32::consts::PI,
+            "Merged area ({area}) should be ~{expected_approx}"
+        );
+
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::StoneBrick;
+        scene.texture.relief_depth_mm = 1.2;
+        scene.texture.mesh_step_mm = 2.0;
+
+        for (lbl, fm) in [("Hollow", FillMode::Hollow), ("Filled", FillMode::Filled)] {
+            let obj = VectorObject {
+                id: 20,
+                name: "MergedKeepTower".into(),
+                visible: true,
+                kind: ShapeKind::Polygon {
+                    points: merged[0].clone(),
+                    regular_info: None,
+                },
+                fill_mode: fm,
+                custom_height_mm: None,
+                custom_thickness_mm: None,
+                custom_top_style: None,
+            };
+            let disp = build_single_object_mesh(&scene, &obj, Some(&hm));
+            assert_watertight_2_manifold(&disp, &format!("MergedKeepTower_{lbl}_textured"));
+        }
+    }
+
+    #[test]
+    fn merge_disjoint_shapes_returns_error() {
+        let a = VectorObject {
+            id: 1,
+            name: "A".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [0.0, 0.0],
+                max: [2.0, 2.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let b = VectorObject {
+            id: 2,
+            name: "B".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [4.0, 4.0],
+                max: [6.0, 6.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        assert!(merge_enclosed_objects(&[&a, &b]).is_err());
+    }
+
+    #[test]
+    fn reference_image_decode_and_centered_scaling_works() {
+        let mut img = image::RgbaImage::new(64, 32);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([180, 140, 100, 255]);
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode battlemap png");
+
+        let ref_data = ReferenceImageData::from_image_bytes(&png_bytes).expect("decode battlemap");
+        assert_eq!(ref_data.width, 64);
+        assert_eq!(ref_data.height, 32);
+
+        let grid = GridConfig {
+            width_squares: 8,
+            height_squares: 8,
+            square_size_in: 1.0,
+            snap_increment: 0.25,
+        };
+        let mut cfg = ReferenceImageConfig::default();
+        cfg.fit_to_grid(&grid, ref_data.width, ref_data.height);
+        assert!((cfg.width_squares - 8.0).abs() < 1e-4);
+
+        let (min_g, max_g) = cfg.world_bounds_grid(&grid, ref_data.width, ref_data.height);
+        // 8x8 grid center is (4, 4); 2:1 image of width 8 has height 4 => [0..8] x [2..6]
+        assert!((min_g[0] - 0.0).abs() < 1e-4);
+        assert!((max_g[0] - 8.0).abs() < 1e-4);
+        assert!((min_g[1] - 2.0).abs() < 1e-4);
+        assert!((max_g[1] - 6.0).abs() < 1e-4);
+
+        // Scaling & nudging preserves center + offset
+        cfg.width_squares = 12.0;
+        cfg.offset_x = 1.0;
+        cfg.offset_y = -0.5;
+        let (min2, max2) = cfg.world_bounds_grid(&grid, ref_data.width, ref_data.height);
+        // center = (5.0, 3.5), size = (12.0, 6.0) => [-1.0..11.0] x [0.5..6.5]
+        assert!((min2[0] - (-1.0)).abs() < 1e-4);
+        assert!((max2[0] - 11.0).abs() < 1e-4);
+        assert!((min2[1] - 0.5).abs() < 1e-4);
+        assert!((max2[1] - 6.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn default_mesh_step_is_0_6_mm() {
+        let scene = SceneConfig::empty();
+        assert!((scene.texture.mesh_step_mm - 0.6).abs() < 1e-5);
+
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+        let wall = VectorObject {
+            id: 1,
+            name: "FineWall".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 1.0], [2.5, 1.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let mesh = build_single_object_mesh(&scene, &wall, Some(&hm));
+        assert_watertight_2_manifold(&mesh, "default_0_6_mm_wall");
+    }
+
+    #[test]
+    fn uniform_top_cap_grid_has_no_long_warped_triangles() {
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::StoneBrick;
+        scene.texture.relief_depth_mm = 1.2;
+        scene.texture.texture_top = true;
+        scene.texture.mesh_step_mm = 2.0;
+
+        // Large 4" x 4" (101.6 x 101.6 mm) filled rectangle
+        let slab = VectorObject {
+            id: 1,
+            name: "BigSlab".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [5.0, 5.0],
+            },
+            fill_mode: FillMode::Filled,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+
+        let mesh = build_single_object_mesh(&scene, &slab, Some(&hm));
+        assert_watertight_2_manifold(&mesh, "BigSlab_uniform_top");
+
+        let mut max_top_edge = 0.0_f32;
+        let mut top_tri_count = 0usize;
+        for tri in mesh.indices.chunks_exact(3) {
+            let v0 = mesh.vertices[tri[0] as usize];
+            let v1 = mesh.vertices[tri[1] as usize];
+            let v2 = mesh.vertices[tri[2] as usize];
+            // Top cap vertices have material_id == 1.0 and Z >= height_mm - 0.1
+            if (v0.material_id - 1.0).abs() < 0.1 && v0.position[2] > 10.0 {
+                top_tri_count += 1;
+                let p0 = glam::Vec3::from_array(v0.position);
+                let p1 = glam::Vec3::from_array(v1.position);
+                let p2 = glam::Vec3::from_array(v2.position);
+                let e01 = p0.distance(p1);
+                let e12 = p1.distance(p2);
+                let e20 = p2.distance(p0);
+                max_top_edge = max_top_edge.max(e01).max(e12).max(e20);
+            }
+        }
+        assert!(top_tri_count > 1000, "Expected dense uniform top grid, got {top_tri_count}");
+        assert!(
+            max_top_edge <= 4.5,
+            "Max top-cap triangle edge ({max_top_edge} mm) should be <= 4.5 mm (no warped fan slivers)"
+        );
+    }
+
+    #[test]
+    fn jagged_and_domed_tops_are_watertight_and_shaped_correctly() {
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::StoneBrick;
+        scene.texture.relief_depth_mm = 1.0;
+        scene.texture.mesh_step_mm = 2.0;
+        scene.wall.jagged_amplitude_mm = 10.0;
+        scene.wall.jagged_frequency = 1.2;
+        scene.wall.dome_height_mm = 16.0;
+        scene.wall.dome_roundness = 0.5;
+
+        // 1. Jagged on StraightLine, Hollow Rectangle, Filled Circle (flat & textured)
+        let line = VectorObject {
+            id: 1,
+            name: "JaggedLine".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 1.0], [4.0, 1.0], [4.0, 3.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: Some(TopStyle::Jagged),
+        };
+        let rect_h = VectorObject {
+            id: 2,
+            name: "JaggedRectH".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [4.0, 4.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: Some(TopStyle::Jagged),
+        };
+        let circle_f = VectorObject {
+            id: 3,
+            name: "JaggedCircleF".into(),
+            visible: true,
+            kind: ShapeKind::Circle {
+                center: [4.0, 4.0],
+                radius: 1.5,
+                segments: 24,
+            },
+            fill_mode: FillMode::Filled,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: Some(TopStyle::Jagged),
+        };
+
+        for (lbl, obj) in [("JaggedLine", &line), ("JaggedRectH", &rect_h), ("JaggedCircleF", &circle_f)] {
+            let flat = build_single_object_mesh(&scene, obj, None);
+            assert_watertight_2_manifold(&flat, &format!("{lbl}_flat"));
+            scene.texture.texture_top = true;
+            let disp = build_single_object_mesh(&scene, obj, Some(&hm));
+            assert_watertight_2_manifold(&disp, &format!("{lbl}_textured"));
+
+            let mut min_top_z = f32::MAX;
+            let mut max_top_z = f32::MIN;
+            for v in &flat.vertices {
+                if v.position[2] > 10.0 {
+                    min_top_z = min_top_z.min(v.position[2]);
+                    max_top_z = max_top_z.max(v.position[2]);
+                }
+            }
+            assert!(
+                (max_top_z - min_top_z) > 2.0,
+                "{lbl}: jagged top Z should vary across wall ({min_top_z}..{max_top_z})"
+            );
+        }
+
+        // 2. Domed on Filled Circle & Filled Rectangle (flat & textured)
+        let dome_circle = VectorObject {
+            id: 4,
+            name: "DomedCircle".into(),
+            visible: true,
+            kind: ShapeKind::Circle {
+                center: [4.0, 4.0],
+                radius: 1.5,
+                segments: 24,
+            },
+            fill_mode: FillMode::Filled,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: Some(TopStyle::Domed),
+        };
+        let dome_rect = VectorObject {
+            id: 5,
+            name: "DomedRect".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [4.5, 4.5],
+            },
+            fill_mode: FillMode::Filled,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: Some(TopStyle::Domed),
+        };
+
+        for (lbl, obj) in [("DomedCircle", &dome_circle), ("DomedRect", &dome_rect)] {
+            scene.texture.texture_top = false;
+            let flat = build_single_object_mesh(&scene, obj, None);
+            assert_watertight_2_manifold(&flat, &format!("{lbl}_flat"));
+
+            let max_z = flat
+                .vertices
+                .iter()
+                .map(|v| v.position[2])
+                .fold(f32::MIN, f32::max);
+            let expected_peak = scene.wall.height_mm + scene.wall.dome_height_mm;
+            assert!(
+                (max_z - expected_peak).abs() < 1.5,
+                "{lbl}: peak Z ({max_z}) should match height+dome ({expected_peak})"
+            );
+
+            scene.texture.texture_top = true;
+            let disp = build_single_object_mesh(&scene, obj, Some(&hm));
+            assert_watertight_2_manifold(&disp, &format!("{lbl}_textured"));
+        }
+
+        // 3. Domed on Hollow shape falls back cleanly to Flat
+        let hollow_dome = VectorObject {
+            id: 6,
+            name: "HollowDomeFallback".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [4.0, 4.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: Some(TopStyle::Domed),
+        };
+        assert_eq!(
+            hollow_dome.effective_top_style(&scene.wall),
+            TopStyle::Flat
+        );
+    }
+
+    #[test]
+    fn merge_open_lines_into_continuous_chain_in_arbitrary_order() {
+        let l_mid_rev = VectorObject {
+            id: 1,
+            name: "SegMidRev".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[3.5, 2.0], [2.0, 1.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let l_end = VectorObject {
+            id: 2,
+            name: "SegEnd".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[3.5, 2.0], [4.5, 2.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let l_start = VectorObject {
+            id: 3,
+            name: "SegStart".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 1.0], [2.0, 1.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+
+        let chains = merge_open_lines(&[&l_mid_rev, &l_end, &l_start])
+            .expect("connected open lines should merge");
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0].source_indices.len(), 3);
+        match &chains[0].kind {
+            ShapeKind::StraightPolyline { points, closed } => {
+                assert!(!*closed);
+                assert_eq!(points.len(), 4, "duplicate junction points must be collapsed");
+                for w in points.windows(2) {
+                    let dist = Vec2::from_array(w[0]).distance(Vec2::from_array(w[1]));
+                    assert!(dist > 0.1, "unexpected duplicate vertex in merged chain");
+                }
+            }
+            other => panic!("expected StraightPolyline, got {other:?}"),
+        }
+
+        let scene = SceneConfig::empty();
+        let merged_obj = VectorObject {
+            id: 10,
+            name: "MergedChain".into(),
+            visible: true,
+            kind: chains[0].kind.clone(),
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let plain = build_single_object_mesh(&scene, &merged_obj, None);
+        assert_watertight_2_manifold(&plain, "merged_open_chain_plain");
+
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+        let disp = build_single_object_mesh(&scene, &merged_obj, Some(&hm));
+        assert_watertight_2_manifold(&disp, "merged_open_chain_textured");
+    }
+
+    #[test]
+    fn merge_open_lines_forming_closed_loop_enables_enclosed_modes() {
+        let e1 = VectorObject {
+            id: 1,
+            name: "Bottom".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 1.0], [3.0, 1.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let e2 = VectorObject {
+            id: 2,
+            name: "TopRev".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 3.0], [3.0, 3.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let e3 = VectorObject {
+            id: 3,
+            name: "RightRev".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[3.0, 3.0], [3.0, 1.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let e4 = VectorObject {
+            id: 4,
+            name: "Left".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 1.0], [1.0, 3.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+
+        let chains =
+            merge_open_lines(&[&e1, &e2, &e3, &e4]).expect("4-edge loop should merge cleanly");
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0].source_indices.len(), 4);
+        assert!(chains[0].kind.is_enclosed());
+        match &chains[0].kind {
+            ShapeKind::StraightPolyline { points, closed } => {
+                assert!(*closed);
+                assert_eq!(points.len(), 4);
+            }
+            other => panic!("expected closed StraightPolyline, got {other:?}"),
+        }
+
+        let scene = SceneConfig::empty();
+        for (lbl, fm) in [("Hollow", FillMode::Hollow), ("Filled", FillMode::Filled)] {
+            let obj = VectorObject {
+                id: 20,
+                name: "ClosedChain".into(),
+                visible: true,
+                kind: chains[0].kind.clone(),
+                fill_mode: fm,
+                custom_height_mm: None,
+                custom_thickness_mm: None,
+                custom_top_style: None,
+            };
+            let mesh = build_single_object_mesh(&scene, &obj, None);
+            assert_watertight_2_manifold(&mesh, &format!("merged_closed_loop_{lbl}"));
+        }
+    }
+
+    #[test]
+    fn merge_open_lines_freehand_mixed_branching_and_disjoint() {
+        // 1. Two FreehandSquiggles sharing smooth_passes preserve FreehandSquiggle
+        let fh1 = VectorObject {
+            id: 1,
+            name: "FH1".into(),
+            visible: true,
+            kind: ShapeKind::FreehandSquiggle {
+                points: vec![[0.5, 1.0], [1.0, 1.4], [1.5, 1.0]],
+                closed: false,
+                smooth_passes: 2,
+                snap_points: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let fh2 = VectorObject {
+            id: 2,
+            name: "FH2".into(),
+            visible: true,
+            kind: ShapeKind::FreehandSquiggle {
+                points: vec![[2.5, 1.0], [2.0, 0.6], [1.5, 1.0]],
+                closed: false,
+                smooth_passes: 2,
+                snap_points: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let fh_chains = merge_open_lines(&[&fh1, &fh2]).expect("freehand lines should merge");
+        assert_eq!(fh_chains.len(), 1);
+        match &fh_chains[0].kind {
+            ShapeKind::FreehandSquiggle {
+                points,
+                closed,
+                smooth_passes,
+                ..
+            } => {
+                assert!(!*closed);
+                assert_eq!(*smooth_passes, 2);
+                assert_eq!(points.len(), 5);
+            }
+            other => panic!("expected FreehandSquiggle, got {other:?}"),
+        }
+
+        // 2. Mixed StraightPolyline + FreehandSquiggle merges and builds watertight 3D mesh
+        let st = VectorObject {
+            id: 3,
+            name: "StraightLead".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[0.0, 1.0], [0.5, 1.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let mixed_chains =
+            merge_open_lines(&[&st, &fh1]).expect("mixed straight+freehand lines should merge");
+        assert_eq!(mixed_chains.len(), 1);
+        let scene = SceneConfig::empty();
+        let mixed_obj = VectorObject {
+            id: 30,
+            name: "MixedChain".into(),
+            visible: true,
+            kind: mixed_chains[0].kind.clone(),
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let mixed_mesh = build_single_object_mesh(&scene, &mixed_obj, None);
+        assert_watertight_2_manifold(&mixed_mesh, "merged_mixed_straight_freehand");
+
+        // 3. T-junction prefers collinear horizontal pair and leaves vertical stem separate
+        let h_left = VectorObject {
+            id: 4,
+            name: "HLeft".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 1.0], [2.0, 1.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let h_right = VectorObject {
+            id: 5,
+            name: "HRight".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[2.0, 1.0], [3.5, 1.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let v_up = VectorObject {
+            id: 6,
+            name: "VUp".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[2.0, 1.0], [2.0, 3.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        let t_chains =
+            merge_open_lines(&[&h_left, &v_up, &h_right]).expect("T-junction should pair 2");
+        assert_eq!(t_chains.len(), 2);
+        let merged_t = t_chains
+            .iter()
+            .find(|c| c.source_indices.len() == 2)
+            .expect("should have one 2-line merged chain");
+        assert!(merged_t.source_indices.contains(&0) && merged_t.source_indices.contains(&2));
+        let single_t = t_chains
+            .iter()
+            .find(|c| c.source_indices.len() == 1)
+            .expect("vertical branch should remain separate");
+        assert_eq!(single_t.source_indices, vec![1]);
+
+        // 4. Disjoint open lines return Err
+        let far = VectorObject {
+            id: 7,
+            name: "Far".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[6.0, 6.0], [7.0, 6.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+        };
+        assert!(merge_open_lines(&[&h_left, &far]).is_err());
+    }
+}

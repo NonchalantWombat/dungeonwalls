@@ -1,0 +1,1326 @@
+use std::collections::{HashMap, HashSet};
+
+use glam::{DVec2, Vec2};
+
+use crate::model::{FillMode, GridConfig, ShapeKind, VectorObject, WallConfig};
+
+#[derive(Debug, Clone)]
+pub struct Footprint2D {
+    pub outer_ccw: Vec<Vec2>,
+    pub holes_cw: Vec<Vec<Vec2>>,
+    pub warning: Option<String>,
+}
+
+pub fn snap_scalar(v: f32, increment: f32) -> f32 {
+    if increment <= 0.0 {
+        v
+    } else {
+        (v / increment).round() * increment
+    }
+}
+
+pub fn snap_point(p: Vec2, increment: f32) -> Vec2 {
+    if increment <= 0.0 {
+        p
+    } else {
+        Vec2::new(snap_scalar(p.x, increment), snap_scalar(p.y, increment))
+    }
+}
+
+pub fn signed_area(pts: &[Vec2]) -> f32 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    0.5 * sum
+}
+
+pub fn ensure_ccw(pts: &mut Vec<Vec2>) {
+    if signed_area(pts) < 0.0 {
+        pts.reverse();
+    }
+}
+
+pub fn clean_consecutive_dups(pts: &[Vec2], closed: bool, eps: f32) -> Vec<Vec2> {
+    let eps_sq = eps * eps;
+    let mut out: Vec<Vec2> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if out.last().map_or(true, |last| last.distance_squared(p) > eps_sq) {
+            out.push(p);
+        }
+    }
+    if closed && out.len() >= 2 {
+        while out.len() >= 2 && out.first().unwrap().distance_squared(*out.last().unwrap()) <= eps_sq
+        {
+            out.pop();
+        }
+    }
+    out
+}
+
+pub fn rdp_simplify(pts: &[Vec2], epsilon: f32) -> Vec<Vec2> {
+    if pts.len() < 3 || epsilon <= 0.0 {
+        return pts.to_vec();
+    }
+    let mut keep = vec![false; pts.len()];
+    keep[0] = true;
+    keep[pts.len() - 1] = true;
+    rdp_recurse(pts, 0, pts.len() - 1, epsilon, &mut keep);
+    pts.iter()
+        .enumerate()
+        .filter_map(|(i, &p)| if keep[i] { Some(p) } else { None })
+        .collect()
+}
+
+fn rdp_recurse(pts: &[Vec2], start: usize, end: usize, eps: f32, keep: &mut [bool]) {
+    if end <= start + 1 {
+        return;
+    }
+    let a = pts[start];
+    let b = pts[end];
+    let mut max_d = -1.0_f32;
+    let mut max_i = start;
+    for (i, &p) in pts.iter().enumerate().take(end).skip(start + 1) {
+        let d = dist_point_to_segment(p, a, b);
+        if d > max_d {
+            max_d = d;
+            max_i = i;
+        }
+    }
+    if max_d > eps {
+        keep[max_i] = true;
+        rdp_recurse(pts, start, max_i, eps, keep);
+        rdp_recurse(pts, max_i, end, eps, keep);
+    }
+}
+
+pub fn chaikin_smooth(pts: &[Vec2], closed: bool, passes: u32) -> Vec<Vec2> {
+    if pts.len() < 3 || passes == 0 {
+        return pts.to_vec();
+    }
+    let mut cur = pts.to_vec();
+    for _ in 0..passes.min(5) {
+        let n = cur.len();
+        if n < 3 {
+            break;
+        }
+        let mut next = Vec::with_capacity(n * 2);
+        if closed {
+            for i in 0..n {
+                let p0 = cur[i];
+                let p1 = cur[(i + 1) % n];
+                next.push(p0.lerp(p1, 0.25));
+                next.push(p0.lerp(p1, 0.75));
+            }
+        } else {
+            next.push(cur[0]);
+            for i in 0..(n - 1) {
+                let p0 = cur[i];
+                let p1 = cur[i + 1];
+                if i > 0 {
+                    next.push(p0.lerp(p1, 0.25));
+                }
+                if i + 1 < n - 1 {
+                    next.push(p0.lerp(p1, 0.75));
+                }
+            }
+            next.push(cur[n - 1]);
+        }
+        cur = next;
+    }
+    cur
+}
+
+pub fn shape_centerline_points_grid(kind: &ShapeKind) -> (Vec<Vec2>, bool, bool) {
+    match kind {
+        ShapeKind::StraightPolyline { points, closed } => {
+            let pts = points.iter().map(|&p| Vec2::from_array(p)).collect();
+            (pts, *closed, false)
+        }
+        ShapeKind::FreehandSquiggle {
+            points,
+            closed,
+            smooth_passes,
+            ..
+        } => {
+            let raw: Vec<Vec2> = points.iter().map(|&p| Vec2::from_array(p)).collect();
+            let smoothed = chaikin_smooth(&raw, *closed, *smooth_passes);
+            (smoothed, *closed, true)
+        }
+        ShapeKind::Rectangle { min, max } => {
+            let x0 = min[0].min(max[0]);
+            let x1 = min[0].max(max[0]);
+            let y0 = min[1].min(max[1]);
+            let y1 = min[1].max(max[1]);
+            let pts = vec![
+                Vec2::new(x0, y0),
+                Vec2::new(x1, y0),
+                Vec2::new(x1, y1),
+                Vec2::new(x0, y1),
+            ];
+            (pts, true, false)
+        }
+        ShapeKind::Circle {
+            center,
+            radius,
+            segments,
+        } => {
+            let c = Vec2::from_array(*center);
+            let r = radius.abs().max(0.05);
+            let segs = (*segments).clamp(8, 128) as usize;
+            let pts = (0..segs)
+                .map(|i| {
+                    let ang = (i as f32) * (std::f32::consts::TAU / segs as f32);
+                    c + Vec2::new(ang.cos() * r, ang.sin() * r)
+                })
+                .collect();
+            (pts, true, false)
+        }
+        ShapeKind::Polygon {
+            points,
+            regular_info,
+        } => {
+            let raw = if let Some(info) = regular_info {
+                info.compute_points()
+            } else {
+                points.clone()
+            };
+            let pts = raw.iter().map(|&p| Vec2::from_array(p)).collect();
+            (pts, true, false)
+        }
+    }
+}
+
+pub fn shape_centerline_points_mm(kind: &ShapeKind, square_mm: f32) -> (Vec<Vec2>, bool, bool) {
+    let (mut pts, closed, is_freehand) = shape_centerline_points_grid(kind);
+    for p in &mut pts {
+        *p *= square_mm;
+    }
+    (pts, closed, is_freehand)
+}
+
+pub fn build_shape_footprint(
+    obj: &VectorObject,
+    grid: &GridConfig,
+    wall: &WallConfig,
+) -> Option<Footprint2D> {
+    let square_mm = grid.square_size_mm();
+    let thickness = obj.custom_thickness_mm.unwrap_or(wall.thickness_mm).max(0.5);
+    let half_t = thickness * 0.5;
+
+    let (raw_pts, closed_flag, is_freehand) = shape_centerline_points_mm(&obj.kind, square_mm);
+    let mut pts = clean_consecutive_dups(&raw_pts, closed_flag, 0.05);
+
+    let enclosed = closed_flag && pts.len() >= 3 && signed_area(&pts).abs() > 1.0;
+
+    if !enclosed {
+        if pts.len() < 2 {
+            return None;
+        }
+        let mut outer = if is_freehand {
+            offset_open_polyline_rounded(&pts, half_t)
+        } else {
+            offset_open_polyline_miter(&pts, half_t)
+        };
+        untangle_self_intersections(&mut outer);
+        outer = clean_consecutive_dups(&outer, true, 0.05);
+        if outer.len() < 3 || signed_area(&outer).abs() < 0.5 {
+            return None;
+        }
+        ensure_ccw(&mut outer);
+        return Some(Footprint2D {
+            outer_ccw: outer,
+            holes_cw: Vec::new(),
+            warning: None,
+        });
+    }
+
+    ensure_ccw(&mut pts);
+
+    match obj.fill_mode {
+        FillMode::Filled => Some(Footprint2D {
+            outer_ccw: pts,
+            holes_cw: Vec::new(),
+            warning: None,
+        }),
+        FillMode::Hollow => {
+            let mut outer = offset_closed_loop(&pts, half_t, is_freehand);
+            untangle_self_intersections(&mut outer);
+            outer = clean_consecutive_dups(&outer, true, 0.05);
+            ensure_ccw(&mut outer);
+
+            let mut inner_ccw = offset_closed_loop(&pts, -half_t, is_freehand);
+            untangle_self_intersections(&mut inner_ccw);
+            inner_ccw = clean_consecutive_dups(&inner_ccw, true, 0.05);
+
+            let inner_area = signed_area(&inner_ccw);
+            let min_clear = half_t * 0.85;
+            let inner_inside_centerline = inner_ccw.iter().enumerate().all(|(i, &p)| {
+                let next = inner_ccw[(i + 1) % inner_ccw.len()];
+                let mid = p.lerp(next, 0.5);
+                point_in_polygon(p, &pts)
+                    && point_in_polygon(mid, &pts)
+                    && min_dist_to_loop(p, &pts) >= min_clear
+                    && min_dist_to_loop(mid, &pts) >= min_clear
+            });
+            let inner_valid = inner_ccw.len() >= 3
+                && inner_area > 1.0
+                && !loop_self_intersects(&inner_ccw)
+                && inner_inside_centerline;
+
+            if inner_valid {
+                let mut inner_cw = inner_ccw;
+                inner_cw.reverse();
+                Some(Footprint2D {
+                    outer_ccw: outer,
+                    holes_cw: vec![inner_cw],
+                    warning: None,
+                })
+            } else {
+                Some(Footprint2D {
+                    outer_ccw: outer,
+                    holes_cw: Vec::new(),
+                    warning: Some(format!(
+                        "'{}' is too narrow for {:.1} mm hollow walls; rendered as solid.",
+                        obj.name, thickness
+                    )),
+                })
+            }
+        }
+    }
+}
+
+fn right_normal(dir: Vec2) -> Vec2 {
+    Vec2::new(dir.y, -dir.x)
+}
+
+fn offset_open_polyline_miter(pts: &[Vec2], half_t: f32) -> Vec<Vec2> {
+    let n = pts.len();
+    if n < 2 {
+        return Vec::new();
+    }
+
+    let mut dirs = Vec::with_capacity(n - 1);
+    let mut normals = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let d = (pts[i + 1] - pts[i]).normalize_or_zero();
+        dirs.push(d);
+        normals.push(right_normal(d));
+    }
+
+    let mut right_chain: Vec<Vec2> = Vec::with_capacity(n * 2);
+    let mut left_chain: Vec<Vec2> = Vec::with_capacity(n * 2);
+
+    // Start cap (flat square endcap)
+    right_chain.push(pts[0] + normals[0] * half_t);
+    left_chain.push(pts[0] - normals[0] * half_t);
+
+    let miter_limit = half_t * 2.5;
+    for i in 1..(n - 1) {
+        let n0 = normals[i - 1];
+        let n1 = normals[i];
+        let p = pts[i];
+
+        append_join_miter_or_bevel(p, n0, n1, half_t, miter_limit, &mut right_chain);
+        append_join_miter_or_bevel(p, -n0, -n1, half_t, miter_limit, &mut left_chain);
+    }
+
+    // End cap
+    right_chain.push(pts[n - 1] + normals[n - 2] * half_t);
+    left_chain.push(pts[n - 1] - normals[n - 2] * half_t);
+
+    let mut loop_pts = right_chain;
+    left_chain.reverse();
+    loop_pts.extend(left_chain);
+    loop_pts
+}
+
+fn append_join_miter_or_bevel(
+    p: Vec2,
+    n0: Vec2,
+    n1: Vec2,
+    half_t: f32,
+    miter_limit: f32,
+    out: &mut Vec<Vec2>,
+) {
+    let sum = n0 + n1;
+    let sum_len_sq = sum.length_squared();
+    if sum_len_sq < 1e-6 {
+        out.push(p + n0 * half_t);
+        out.push(p + n1 * half_t);
+        return;
+    }
+    let bis = sum / sum_len_sq.sqrt();
+    let cos_half = bis.dot(n0).max(1e-4);
+    let miter_len = half_t / cos_half;
+
+    if miter_len <= miter_limit {
+        out.push(p + bis * miter_len);
+    } else {
+        // Bevel cut on sharp outer corners, clamped miter on inner corners
+        let cross = n0.x * n1.y - n0.y * n1.x;
+        if cross.abs() > 1e-4 {
+            out.push(p + n0 * half_t);
+            out.push(p + n1 * half_t);
+        } else {
+            out.push(p + bis * miter_limit);
+        }
+    }
+}
+
+fn offset_open_polyline_rounded(pts: &[Vec2], half_t: f32) -> Vec<Vec2> {
+    let n = pts.len();
+    if n < 2 {
+        return Vec::new();
+    }
+
+    let mut normals = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let d = (pts[i + 1] - pts[i]).normalize_or_zero();
+        normals.push(right_normal(d));
+    }
+
+    let mut right_chain: Vec<Vec2> = Vec::with_capacity(n * 2 + 12);
+    let mut left_chain: Vec<Vec2> = Vec::with_capacity(n * 2 + 12);
+
+    right_chain.push(pts[0] + normals[0] * half_t);
+    left_chain.push(pts[0] - normals[0] * half_t);
+
+    for i in 1..(n - 1) {
+        let p = pts[i];
+        let n0 = normals[i - 1];
+        let n1 = normals[i];
+        append_rounded_join(p, n0, n1, half_t, true, &mut right_chain);
+        append_rounded_join(p, -n0, -n1, half_t, false, &mut left_chain);
+    }
+
+    right_chain.push(pts[n - 1] + normals[n - 2] * half_t);
+    left_chain.push(pts[n - 1] - normals[n - 2] * half_t);
+
+    // Semicircular endcap at pts[n - 1] from +normals[n-2] around to -normals[n-2]
+    let mut loop_pts = right_chain;
+    let end_p = pts[n - 1];
+    let a_start = normals[n - 2].y.atan2(normals[n - 2].x);
+    let cap_segs = 6usize;
+    for s in 1..cap_segs {
+        let t = s as f32 / cap_segs as f32;
+        let ang = a_start + t * std::f32::consts::PI;
+        loop_pts.push(end_p + Vec2::new(ang.cos(), ang.sin()) * half_t);
+    }
+
+    left_chain.reverse();
+    loop_pts.extend(left_chain);
+
+    // Semicircular startcap at pts[0] from -normals[0] around to +normals[0]
+    let start_p = pts[0];
+    let a0 = (-normals[0]).y.atan2((-normals[0]).x);
+    for s in 1..cap_segs {
+        let t = s as f32 / cap_segs as f32;
+        let ang = a0 + t * std::f32::consts::PI;
+        loop_pts.push(start_p + Vec2::new(ang.cos(), ang.sin()) * half_t);
+    }
+
+    loop_pts
+}
+
+fn append_rounded_join(
+    p: Vec2,
+    n0: Vec2,
+    n1: Vec2,
+    half_t: f32,
+    is_right_side: bool,
+    out: &mut Vec<Vec2>,
+) {
+    let cross = n0.x * n1.y - n0.y * n1.x;
+    let is_outer = if is_right_side { cross > 0.05 } else { cross < -0.05 };
+
+    if is_outer {
+        let a0 = n0.y.atan2(n0.x);
+        let mut da = n1.y.atan2(n1.x) - a0;
+        while da > std::f32::consts::PI {
+            da -= std::f32::consts::TAU;
+        }
+        while da < -std::f32::consts::PI {
+            da += std::f32::consts::TAU;
+        }
+        let steps = ((da.abs() / (std::f32::consts::PI / 6.0)).ceil() as usize).clamp(1, 6);
+        for s in 0..=steps {
+            let ang = a0 + da * (s as f32 / steps as f32);
+            out.push(p + Vec2::new(ang.cos(), ang.sin()) * half_t);
+        }
+    } else {
+        append_join_miter_or_bevel(p, n0, n1, half_t, half_t * 2.0, out);
+    }
+}
+
+/// Offsets a CCW closed loop by `offset_mm` (+ = outward, - = inward).
+fn offset_closed_loop(pts_ccw: &[Vec2], offset_mm: f32, rounded_outer: bool) -> Vec<Vec2> {
+    let n = pts_ccw.len();
+    if n < 3 {
+        return pts_ccw.to_vec();
+    }
+    let mut normals = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = pts_ccw[i];
+        let b = pts_ccw[(i + 1) % n];
+        let d = (b - a).normalize_or_zero();
+        normals.push(right_normal(d));
+    }
+
+    let mut out = Vec::with_capacity(n * 2);
+    let abs_off = offset_mm.abs();
+    let miter_limit = abs_off * 2.5;
+
+    for i in 0..n {
+        let n0 = normals[(i + n - 1) % n];
+        let n1 = normals[i];
+        let p = pts_ccw[i];
+
+        if offset_mm >= 0.0 && rounded_outer {
+            append_rounded_join(p, n0, n1, offset_mm, true, &mut out);
+        } else {
+            let sign = if offset_mm >= 0.0 { 1.0 } else { -1.0 };
+            append_join_miter_or_bevel(p, n0 * sign, n1 * sign, abs_off, miter_limit, &mut out);
+        }
+    }
+    out
+}
+
+pub fn dist_point_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_squared();
+    if len_sq < 1e-8 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+pub fn point_in_polygon(p: Vec2, poly: &[Vec2]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let pi = poly[i];
+        let pj = poly[j];
+        let intersects = ((pi.y > p.y) != (pj.y > p.y))
+            && (p.x < (pj.x - pi.x) * (p.y - pi.y) / (pj.y - pi.y + 1e-12) + pi.x);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn orient_2d(a: Vec2, b: Vec2, c: Vec2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn segments_properly_intersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let o1 = orient_2d(a, b, c);
+    let o2 = orient_2d(a, b, d);
+    let o3 = orient_2d(c, d, a);
+    let o4 = orient_2d(c, d, b);
+    (o1 * o2 < -1e-6) && (o3 * o4 < -1e-6)
+}
+
+fn min_dist_to_loop(p: Vec2, poly: &[Vec2]) -> f32 {
+    let n = poly.len();
+    let mut best = f32::MAX;
+    for i in 0..n {
+        let d = dist_point_to_segment(p, poly[i], poly[(i + 1) % n]);
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+fn segment_intersection_point(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<Vec2> {
+    let r = b - a;
+    let s = d - c;
+    let denom = r.x * s.y - r.y * s.x;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let ca = c - a;
+    let t = (ca.x * s.y - ca.y * s.x) / denom;
+    let u = (ca.x * r.y - ca.y * r.x) / denom;
+    if t > 1e-4 && t < 1.0 - 1e-4 && u > 1e-4 && u < 1.0 - 1e-4 {
+        Some(a + r * t)
+    } else {
+        None
+    }
+}
+
+/// Removes local bowtie self-intersections produced when offsetting tight concave bends.
+fn untangle_self_intersections(pts: &mut Vec<Vec2>) {
+    for _ in 0..32 {
+        let n = pts.len();
+        if n < 4 {
+            break;
+        }
+        let mut cut: Option<(usize, usize, Vec2)> = None;
+        'outer: for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            for j in (i + 2)..n {
+                if i == 0 && j == n - 1 {
+                    continue;
+                }
+                let c = pts[j];
+                let d = pts[(j + 1) % n];
+                if let Some(x) = segment_intersection_point(a, b, c, d) {
+                    cut = Some((i, j, x));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((i, j, x)) = cut else {
+            break;
+        };
+
+        // Build the two complementary loops split at intersection x
+        let mut loop_a = Vec::with_capacity(n);
+        loop_a.push(x);
+        for k in (i + 1)..=j {
+            loop_a.push(pts[k]);
+        }
+
+        let mut loop_b = Vec::with_capacity(n);
+        loop_b.push(x);
+        for k in (j + 1)..n {
+            loop_b.push(pts[k]);
+        }
+        for k in 0..=i {
+            loop_b.push(pts[k]);
+        }
+
+        // Keep the loop with the larger absolute area (discarding the small bowtie cusp)
+        if signed_area(&loop_a).abs() >= signed_area(&loop_b).abs() {
+            *pts = loop_a;
+        } else {
+            *pts = loop_b;
+        }
+    }
+}
+
+pub fn loop_self_intersects(pts: &[Vec2]) -> bool {
+    let n = pts.len();
+    if n < 4 {
+        return false;
+    }
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let c = pts[j];
+            let d = pts[(j + 1) % n];
+            if segments_properly_intersect(a, b, c, d) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn hit_test_object(pt_grid: Vec2, obj: &VectorObject, tol_grid: f32) -> bool {
+    let (pts, closed, _) = shape_centerline_points_grid(&obj.kind);
+    if pts.is_empty() {
+        return false;
+    }
+    if pts.len() == 1 {
+        return pt_grid.distance(pts[0]) <= tol_grid;
+    }
+    let seg_count = if closed { pts.len() } else { pts.len() - 1 };
+    for i in 0..seg_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        if dist_point_to_segment(pt_grid, a, b) <= tol_grid {
+            return true;
+        }
+    }
+    if closed && point_in_polygon(pt_grid, &pts) {
+        return true;
+    }
+    false
+}
+
+pub fn translate_object(obj: &mut VectorObject, delta: Vec2) {
+    match &mut obj.kind {
+        ShapeKind::StraightPolyline { points, .. } | ShapeKind::FreehandSquiggle { points, .. } => {
+            for p in points {
+                p[0] += delta.x;
+                p[1] += delta.y;
+            }
+        }
+        ShapeKind::Rectangle { min, max } => {
+            min[0] += delta.x;
+            min[1] += delta.y;
+            max[0] += delta.x;
+            max[1] += delta.y;
+        }
+        ShapeKind::Circle { center, .. } => {
+            center[0] += delta.x;
+            center[1] += delta.y;
+        }
+        ShapeKind::Polygon {
+            points,
+            regular_info,
+        } => {
+            for p in &mut *points {
+                p[0] += delta.x;
+                p[1] += delta.y;
+            }
+            if let Some(info) = regular_info {
+                info.center[0] += delta.x;
+                info.center[1] += delta.y;
+                *points = info.compute_points();
+            }
+        }
+    }
+}
+
+pub fn object_bounds_grid(obj: &VectorObject) -> Option<(Vec2, Vec2)> {
+    let (pts, _, _) = shape_centerline_points_grid(&obj.kind);
+    if pts.is_empty() {
+        return None;
+    }
+    let mut min_p = Vec2::splat(f32::MAX);
+    let mut max_p = Vec2::splat(f32::MIN);
+    for p in pts {
+        min_p = min_p.min(p);
+        max_p = max_p.max(p);
+    }
+    Some((min_p, max_p))
+}
+
+pub fn merge_enclosed_objects(objects: &[&VectorObject]) -> Result<Vec<Vec<[f32; 2]>>, String> {
+    if objects.len() < 2 {
+        return Err("Select at least two enclosed shapes to merge.".into());
+    }
+    let mut polys: Vec<Vec<Vec2>> = Vec::with_capacity(objects.len());
+    for obj in objects {
+        if !obj.kind.is_enclosed() {
+            return Err(
+                "All selected objects must be enclosed shapes (Rectangle, Circle, Polygon, or closed loop)."
+                    .into(),
+            );
+        }
+        let (pts, _, _) = shape_centerline_points_grid(&obj.kind);
+        if pts.len() < 3 {
+            return Err(format!("'{}' does not have enough vertices to merge.", obj.name));
+        }
+        polys.push(pts);
+    }
+
+    let merged = union_polygons_outer_profiles(&polys);
+    if merged.is_empty() || merged.len() >= objects.len() {
+        return Err(
+            "Selected enclosed objects do not overlap or touch — move them so they overlap before merging."
+                .into(),
+        );
+    }
+
+    Ok(merged
+        .into_iter()
+        .map(|loop_pts| loop_pts.into_iter().map(|p| p.to_array()).collect())
+        .collect())
+}
+
+pub const ENDPOINT_MATCH_EPS: f32 = 1e-3;
+
+#[derive(Debug, Clone)]
+pub struct MergedLineChain {
+    pub kind: ShapeKind,
+    pub source_indices: Vec<usize>,
+}
+
+pub fn merge_open_lines(objects: &[&VectorObject]) -> Result<Vec<MergedLineChain>, String> {
+    if objects.len() < 2 {
+        return Err("Select at least two open vector lines to merge.".into());
+    }
+
+    let eps_sq = ENDPOINT_MATCH_EPS * ENDPOINT_MATCH_EPS;
+    let mut nodes: Vec<Vec2> = Vec::new();
+    let mut get_node = |p: Vec2| -> usize {
+        for (idx, &np) in nodes.iter().enumerate() {
+            if np.distance_squared(p) <= eps_sq {
+                return idx;
+            }
+        }
+        let idx = nodes.len();
+        nodes.push(p);
+        idx
+    };
+
+    #[derive(Clone, Copy)]
+    struct LineStub {
+        line_idx: usize,
+        is_end: bool,
+        dir_out: Vec2,
+    }
+
+    let mut node_stubs: Vec<Vec<LineStub>> = Vec::new();
+    for (i, obj) in objects.iter().enumerate() {
+        if !obj.kind.is_open_line() {
+            return Err(
+                "All selected objects must be open vector lines (Straight Line or Freehand)."
+                    .into(),
+            );
+        }
+        let raw_pts: Vec<Vec2> = match &obj.kind {
+            ShapeKind::StraightPolyline { points, .. }
+            | ShapeKind::FreehandSquiggle { points, .. } => {
+                points.iter().map(|&p| Vec2::from_array(p)).collect()
+            }
+            _ => unreachable!(),
+        };
+
+        let start_pt = raw_pts[0];
+        let end_pt = raw_pts[raw_pts.len() - 1];
+        let start_dir = raw_pts
+            .iter()
+            .skip(1)
+            .find_map(|&p| {
+                let d = p - start_pt;
+                (d.length_squared() > 1e-10).then(|| d.normalize())
+            })
+            .unwrap_or(Vec2::ZERO);
+        let end_dir = raw_pts
+            .iter()
+            .rev()
+            .skip(1)
+            .find_map(|&p| {
+                let d = p - end_pt;
+                (d.length_squared() > 1e-10).then(|| d.normalize())
+            })
+            .unwrap_or(Vec2::ZERO);
+
+        let n_start = get_node(start_pt);
+        let n_end = get_node(end_pt);
+        let needed = n_start.max(n_end) + 1;
+        if node_stubs.len() < needed {
+            node_stubs.resize_with(needed, Vec::new);
+        }
+        node_stubs[n_start].push(LineStub {
+            line_idx: i,
+            is_end: false,
+            dir_out: start_dir,
+        });
+        node_stubs[n_end].push(LineStub {
+            line_idx: i,
+            is_end: true,
+            dir_out: end_dir,
+        });
+    }
+
+    // Pair stubs at each shared junction node, preferring straightest continuation (dot closest to -1.0)
+    let mut partner: HashMap<(usize, bool), (usize, bool)> = HashMap::new();
+    for stubs in &node_stubs {
+        if stubs.len() < 2 {
+            continue;
+        }
+        let mut cands: Vec<(f32, usize, usize)> = Vec::new();
+        for a in 0..stubs.len() {
+            for b in (a + 1)..stubs.len() {
+                if stubs[a].line_idx != stubs[b].line_idx {
+                    let dot = stubs[a].dir_out.dot(stubs[b].dir_out);
+                    cands.push((dot, a, b));
+                }
+            }
+        }
+        cands.sort_by(|x, y| {
+            x.0.partial_cmp(&y.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| x.1.cmp(&y.1))
+                .then_with(|| x.2.cmp(&y.2))
+        });
+
+        let mut stub_used = vec![false; stubs.len()];
+        for (_, a, b) in cands {
+            if stub_used[a] || stub_used[b] {
+                continue;
+            }
+            stub_used[a] = true;
+            stub_used[b] = true;
+            let sa = (stubs[a].line_idx, stubs[a].is_end);
+            let sb = (stubs[b].line_idx, stubs[b].is_end);
+            partner.insert(sa, sb);
+            partner.insert(sb, sa);
+        }
+    }
+
+    let n = objects.len();
+    let mut visited = vec![false; n];
+    let mut traced: Vec<Vec<(usize, bool)>> = Vec::new();
+
+    // Pass 1: Open chains (start from any unvisited line with an unpaired endpoint)
+    for i in 0..n {
+        if visited[i] {
+            continue;
+        }
+        let start_unpaired = !partner.contains_key(&(i, false));
+        let end_unpaired = !partner.contains_key(&(i, true));
+        if !start_unpaired && !end_unpaired {
+            continue;
+        }
+        let (mut cur_line, mut cur_rev, mut exit_end) = if start_unpaired {
+            (i, false, true)
+        } else {
+            (i, true, false)
+        };
+        let mut steps = Vec::new();
+        loop {
+            visited[cur_line] = true;
+            steps.push((cur_line, cur_rev));
+            let Some(&(next_line, next_enter_end)) = partner.get(&(cur_line, exit_end)) else {
+                break;
+            };
+            if visited[next_line] {
+                break;
+            }
+            cur_line = next_line;
+            cur_rev = next_enter_end;
+            exit_end = !next_enter_end;
+        }
+        traced.push(steps);
+    }
+
+    // Pass 2: Closed loops
+    for i in 0..n {
+        if visited[i] {
+            continue;
+        }
+        let mut cur_line = i;
+        let mut cur_rev = false;
+        let mut exit_end = true;
+        let mut steps = Vec::new();
+        loop {
+            visited[cur_line] = true;
+            steps.push((cur_line, cur_rev));
+            let Some(&(next_line, next_enter_end)) = partner.get(&(cur_line, exit_end)) else {
+                break;
+            };
+            if visited[next_line] {
+                break;
+            }
+            cur_line = next_line;
+            cur_rev = next_enter_end;
+            exit_end = !next_enter_end;
+        }
+        traced.push(steps);
+    }
+
+    // Assemble traced steps into MergedLineChain records
+    let mut chains: Vec<MergedLineChain> = Vec::with_capacity(traced.len());
+    for steps in traced {
+        if steps.len() == 1 {
+            let idx = steps[0].0;
+            chains.push(MergedLineChain {
+                kind: objects[idx].kind.clone(),
+                source_indices: vec![idx],
+            });
+            continue;
+        }
+
+        let all_straight = steps
+            .iter()
+            .all(|&(idx, _)| matches!(objects[idx].kind, ShapeKind::StraightPolyline { .. }));
+        let all_freehand = steps
+            .iter()
+            .all(|&(idx, _)| matches!(objects[idx].kind, ShapeKind::FreehandSquiggle { .. }));
+
+        let common_smooth: Option<u32> = if all_freehand {
+            let first = match objects[steps[0].0].kind {
+                ShapeKind::FreehandSquiggle { smooth_passes, .. } => smooth_passes,
+                _ => 0,
+            };
+            let same = steps.iter().all(|&(idx, _)| {
+                matches!(
+                    objects[idx].kind,
+                    ShapeKind::FreehandSquiggle { smooth_passes, .. } if smooth_passes == first
+                )
+            });
+            same.then_some(first)
+        } else {
+            None
+        };
+        let all_snap = all_freehand
+            && steps.iter().all(|&(idx, _)| {
+                matches!(
+                    objects[idx].kind,
+                    ShapeKind::FreehandSquiggle { snap_points: true, .. }
+                )
+            });
+
+        let use_raw = all_straight || (all_freehand && common_smooth.is_some());
+        let mut merged_pts: Vec<Vec2> = Vec::new();
+
+        for &(idx, rev) in &steps {
+            let mut seg_pts: Vec<Vec2> = if use_raw {
+                match &objects[idx].kind {
+                    ShapeKind::StraightPolyline { points, .. }
+                    | ShapeKind::FreehandSquiggle { points, .. } => {
+                        points.iter().map(|&p| Vec2::from_array(p)).collect()
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                shape_centerline_points_grid(&objects[idx].kind).0
+            };
+            if rev {
+                seg_pts.reverse();
+            }
+            if let Some(&last_p) = merged_pts.last() {
+                let skip = seg_pts
+                    .first()
+                    .map_or(false, |&first_p| last_p.distance_squared(first_p) <= eps_sq);
+                let start_i = if skip { 1 } else { 0 };
+                merged_pts.extend_from_slice(&seg_pts[start_i..]);
+            } else {
+                merged_pts.extend_from_slice(&seg_pts);
+            }
+        }
+
+        merged_pts = clean_consecutive_dups(&merged_pts, false, 1e-5);
+
+        let mut is_closed = false;
+        if merged_pts.len() >= 4
+            && merged_pts
+                .first()
+                .unwrap()
+                .distance_squared(*merged_pts.last().unwrap())
+                <= eps_sq
+        {
+            let candidate = &merged_pts[..merged_pts.len() - 1];
+            if candidate.len() >= 3 && signed_area(candidate).abs() > 1e-4 {
+                merged_pts.pop();
+                is_closed = true;
+            }
+        }
+
+        let points: Vec<[f32; 2]> = merged_pts.into_iter().map(|p| p.to_array()).collect();
+        let kind = if all_straight {
+            ShapeKind::StraightPolyline {
+                points,
+                closed: is_closed,
+            }
+        } else if all_freehand {
+            if let Some(sp) = common_smooth {
+                ShapeKind::FreehandSquiggle {
+                    points,
+                    closed: is_closed,
+                    smooth_passes: sp,
+                    snap_points: all_snap,
+                }
+            } else {
+                ShapeKind::FreehandSquiggle {
+                    points,
+                    closed: is_closed,
+                    smooth_passes: 0,
+                    snap_points: false,
+                }
+            }
+        } else {
+            ShapeKind::StraightPolyline {
+                points,
+                closed: is_closed,
+            }
+        };
+
+        chains.push(MergedLineChain {
+            kind,
+            source_indices: steps.into_iter().map(|(idx, _)| idx).collect(),
+        });
+    }
+
+    if !chains.iter().any(|c| c.source_indices.len() >= 2) {
+        return Err(
+            "Selected vector lines do not share any endpoints — move them so endpoints meet before merging."
+                .into(),
+        );
+    }
+
+    Ok(chains)
+}
+
+pub fn union_polygons_outer_profiles(polygons: &[Vec<Vec2>]) -> Vec<Vec<Vec2>> {
+    let mut polys_f64: Vec<Vec<DVec2>> = Vec::with_capacity(polygons.len());
+    for poly in polygons {
+        let mut cleaned = clean_consecutive_dups(poly, true, 1e-4);
+        if cleaned.len() < 3 || signed_area(&cleaned).abs() < 1e-5 {
+            continue;
+        }
+        ensure_ccw(&mut cleaned);
+        polys_f64.push(
+            cleaned
+                .into_iter()
+                .map(|p| DVec2::new(p.x as f64, p.y as f64))
+                .collect(),
+        );
+    }
+    if polys_f64.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. Split every polygon edge against every edge of every other polygon
+    let mut raw_segments: Vec<(DVec2, DVec2)> = Vec::new();
+    for (pi, poly_a) in polys_f64.iter().enumerate() {
+        let na = poly_a.len();
+        for ia in 0..na {
+            let a = poly_a[ia];
+            let b = poly_a[(ia + 1) % na];
+            let r = b - a;
+            let r_len_sq = r.length_squared();
+            if r_len_sq < 1e-14 {
+                continue;
+            }
+            let r_len = r_len_sq.sqrt();
+            let mut ts: Vec<f64> = vec![0.0, 1.0];
+
+            for (pj, poly_b) in polys_f64.iter().enumerate() {
+                if pi == pj {
+                    continue;
+                }
+                let nb = poly_b.len();
+                for ib in 0..nb {
+                    let c = poly_b[ib];
+                    let d = poly_b[(ib + 1) % nb];
+                    let s = d - c;
+                    let denom = r.x * s.y - r.y * s.x;
+                    if denom.abs() > 1e-10 {
+                        let ca = c - a;
+                        let t = (ca.x * s.y - ca.y * s.x) / denom;
+                        let u = (ca.x * r.y - ca.y * r.x) / denom;
+                        if (-1e-7..=1.0 + 1e-7).contains(&t) && (-1e-7..=1.0 + 1e-7).contains(&u) {
+                            ts.push(t.clamp(0.0, 1.0));
+                        }
+                    } else {
+                        // Collinear overlap check
+                        let ca = c - a;
+                        let perp = (ca.x * r.y - ca.y * r.x).abs() / r_len;
+                        if perp <= 1e-6 {
+                            let tc = ca.dot(r) / r_len_sq;
+                            let td = (d - a).dot(r) / r_len_sq;
+                            if (-1e-7..=1.0 + 1e-7).contains(&tc) {
+                                ts.push(tc.clamp(0.0, 1.0));
+                            }
+                            if (-1e-7..=1.0 + 1e-7).contains(&td) {
+                                ts.push(td.clamp(0.0, 1.0));
+                            }
+                        }
+                    }
+                }
+            }
+
+            ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            let mut dedup_ts: Vec<f64> = Vec::with_capacity(ts.len());
+            for t in ts {
+                if dedup_ts.last().map_or(true, |&prev| (t - prev) > 1e-6) {
+                    dedup_ts.push(t);
+                }
+            }
+            for w in dedup_ts.windows(2) {
+                raw_segments.push((a.lerp(b, w[0]), a.lerp(b, w[1])));
+            }
+        }
+    }
+
+    // 2. Weld vertices within 1e-5 grid units and deduplicate undirected elementary edges
+    let mut verts: Vec<DVec2> = Vec::new();
+    let weld_eps_sq = 1e-5_f64 * 1e-5_f64;
+    let mut get_vert = |p: DVec2| -> usize {
+        for (idx, &vp) in verts.iter().enumerate() {
+            if vp.distance_squared(p) <= weld_eps_sq {
+                return idx;
+            }
+        }
+        let idx = verts.len();
+        verts.push(p);
+        idx
+    };
+
+    let mut unique_undirected: HashSet<(usize, usize)> = HashSet::new();
+    for (p0, p1) in raw_segments {
+        let u = get_vert(p0);
+        let v = get_vert(p1);
+        if u == v {
+            continue;
+        }
+        let key = if u < v { (u, v) } else { (v, u) };
+        unique_undirected.insert(key);
+    }
+
+    // 3. Keep only directed half-edges with solid union on LEFT and exterior air on RIGHT
+    let mut boundary_edges: HashSet<(usize, usize)> = HashSet::new();
+    for (u, v) in unique_undirected {
+        let pu = verts[u];
+        let pv = verts[v];
+        let len = pu.distance(pv);
+        if len < 1e-6 {
+            continue;
+        }
+        let t = (pv - pu) / len;
+        let left_n = DVec2::new(-t.y, t.x);
+        let right_n = DVec2::new(t.y, -t.x);
+        let mid = (pu + pv) * 0.5;
+        let eps = (1e-4_f64).min(len * 0.15).max(1e-7);
+
+        let in_left = polys_f64
+            .iter()
+            .any(|poly| point_in_polygon_f64(mid + left_n * eps, poly));
+        let in_right = polys_f64
+            .iter()
+            .any(|poly| point_in_polygon_f64(mid + right_n * eps, poly));
+
+        if in_left && !in_right {
+            boundary_edges.insert((u, v));
+        } else if !in_left && in_right {
+            boundary_edges.insert((v, u));
+        }
+    }
+
+    // 4. Trace directed half-edges into closed loops, keeping CCW outer profiles
+    let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &(u, v) in &boundary_edges {
+        adj.entry(u).or_default().push(v);
+    }
+
+    let mut used: HashSet<(usize, usize)> = HashSet::new();
+    let mut outer_profiles: Vec<Vec<Vec2>> = Vec::new();
+
+    let mut sorted_edges: Vec<(usize, usize)> = boundary_edges.iter().copied().collect();
+    sorted_edges.sort_unstable();
+
+    for (start_u, start_v) in sorted_edges {
+        if used.contains(&(start_u, start_v)) {
+            continue;
+        }
+        let mut loop_indices = vec![start_u, start_v];
+        used.insert((start_u, start_v));
+        let mut prev = start_u;
+        let mut cur = start_v;
+
+        for _step in 0..(boundary_edges.len() + 2) {
+            if cur == start_u {
+                break;
+            }
+            let Some(cands) = adj.get(&cur) else {
+                break;
+            };
+            let in_dir = (verts[cur] - verts[prev]).normalize_or_zero();
+            let back_dir = -in_dir;
+
+            let mut best_next: Option<usize> = None;
+            let mut best_ang = f64::MIN;
+
+            for &cand in cands {
+                if used.contains(&(cur, cand)) {
+                    continue;
+                }
+                let out_dir = (verts[cand] - verts[cur]).normalize_or_zero();
+                let cross = back_dir.x * out_dir.y - back_dir.y * out_dir.x;
+                let dot = back_dir.dot(out_dir);
+                let mut ang = cross.atan2(dot);
+                if ang <= 1e-12 {
+                    ang += std::f64::consts::TAU;
+                }
+                if ang > best_ang {
+                    best_ang = ang;
+                    best_next = Some(cand);
+                }
+            }
+
+            let Some(next) = best_next else {
+                break;
+            };
+            used.insert((cur, next));
+            if next != start_u {
+                loop_indices.push(next);
+            }
+            prev = cur;
+            cur = next;
+        }
+
+        if cur == start_u && loop_indices.len() >= 3 {
+            let mut pts_f32: Vec<Vec2> = loop_indices
+                .into_iter()
+                .map(|i| Vec2::new(verts[i].x as f32, verts[i].y as f32))
+                .collect();
+            pts_f32 = clean_consecutive_dups(&pts_f32, true, 1e-4);
+            pts_f32 = clean_collinear_vertices(&pts_f32, 1e-4);
+            if pts_f32.len() >= 3 && signed_area(&pts_f32) > 1e-4 {
+                outer_profiles.push(pts_f32);
+            }
+        }
+    }
+
+    outer_profiles.sort_by(|a, b| {
+        signed_area(b)
+            .partial_cmp(&signed_area(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    outer_profiles
+}
+
+fn point_in_polygon_f64(p: DVec2, poly: &[DVec2]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let pi = poly[i];
+        let pj = poly[j];
+        let intersects = ((pi.y > p.y) != (pj.y > p.y))
+            && (p.x < (pj.x - pi.x) * (p.y - pi.y) / (pj.y - pi.y + 1e-18) + pi.x);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn clean_collinear_vertices(pts: &[Vec2], tol: f32) -> Vec<Vec2> {
+    let mut cur = pts.to_vec();
+    for _ in 0..8 {
+        let n = cur.len();
+        if n <= 3 {
+            break;
+        }
+        let mut next = Vec::with_capacity(n);
+        let mut removed = false;
+        for i in 0..n {
+            let prev = cur[(i + n - 1) % n];
+            let p = cur[i];
+            let nxt = cur[(i + 1) % n];
+            let d = dist_point_to_segment(p, prev, nxt);
+            let forward = (p - prev).dot(nxt - p) > 0.0;
+            if d < tol && forward {
+                removed = true;
+            } else {
+                next.push(p);
+            }
+        }
+        cur = next;
+        if !removed {
+            break;
+        }
+    }
+    cur
+}

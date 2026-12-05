@@ -1,0 +1,1423 @@
+use std::collections::{HashMap, HashSet};
+
+use glam::{Vec2, Vec3};
+use lyon_path::geom::euclid::Point2D;
+use lyon_path::Path;
+use lyon_tessellation::{
+    BuffersBuilder, FillOptions, FillRule, FillTessellator, FillVertex, VertexBuffers,
+};
+
+use crate::geometry_2d::{build_shape_footprint, dist_point_to_segment, point_in_polygon, Footprint2D};
+use crate::heightmap::Heightmap;
+use crate::model::{PresetTexture, SceneConfig, TopStyle, VectorObject};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MeshVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    /// 0.0 = wall side, 1.0 = top/bottom cap, 2.0 = base plate
+    pub material_id: f32,
+    /// 1-based object index or 0.0 for base plate
+    pub object_id: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WallMesh {
+    pub vertices: Vec<MeshVertex>,
+    pub indices: Vec<u32>,
+    pub warnings: Vec<String>,
+}
+
+impl WallMesh {
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+}
+
+pub fn build_scene_mesh(scene: &SceneConfig, heightmap: Option<&Heightmap>) -> WallMesh {
+    let mut out = WallMesh::default();
+
+    let effective_hm = if scene.texture.preset == PresetTexture::None
+        || scene.texture.relief_depth_mm <= 0.01
+    {
+        None
+    } else {
+        heightmap
+    };
+
+    let z_base = if scene.wall.base_plate_enabled {
+        let bp_h = scene.wall.base_plate_thickness_mm.max(0.5);
+        append_box_mesh(
+            &mut out,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(scene.grid.width_mm(), scene.grid.height_mm(), bp_h),
+            2.0,
+            0.0,
+        );
+        bp_h
+    } else {
+        0.0
+    };
+
+    for obj in &scene.objects {
+        if !obj.visible {
+            continue;
+        }
+        append_object_mesh(&mut out, obj, scene, effective_hm, z_base);
+    }
+
+    out
+}
+
+pub fn build_single_object_mesh(
+    scene: &SceneConfig,
+    obj: &VectorObject,
+    heightmap: Option<&Heightmap>,
+) -> WallMesh {
+    let mut out = WallMesh::default();
+    let effective_hm = if scene.texture.preset == PresetTexture::None
+        || scene.texture.relief_depth_mm <= 0.01
+    {
+        None
+    } else {
+        heightmap
+    };
+    append_object_mesh(&mut out, obj, scene, effective_hm, 0.0);
+    out
+}
+
+fn append_object_mesh(
+    out: &mut WallMesh,
+    obj: &VectorObject,
+    scene: &SceneConfig,
+    heightmap: Option<&Heightmap>,
+    z_base: f32,
+) {
+    let Some(fp) = build_shape_footprint(obj, &scene.grid, &scene.wall) else {
+        return;
+    };
+    if let Some(w) = &fp.warning {
+        out.warnings.push(w.clone());
+    }
+
+    let height_mm = obj.custom_height_mm.unwrap_or(scene.wall.height_mm).max(1.0);
+    let step_mm = scene.texture.mesh_step_mm.clamp(0.2, 4.0);
+    let tile_mm = (scene.texture.tile_size_in * 25.4).max(2.0);
+    let relief_mm = scene.texture.relief_depth_mm.max(0.0);
+    let textured = heightmap.is_some() && relief_mm > 0.01;
+    let top_style = obj.effective_top_style(&scene.wall);
+    let needs_perimeter_subdiv = textured || top_style != TopStyle::Flat;
+    let obj_id_attr = obj.id as f32;
+    let seed = (obj.id as u32).wrapping_mul(2_654_435_761);
+
+    let mut sub_loops: Vec<SubdividedLoop> = Vec::with_capacity(1 + fp.holes_cw.len());
+    sub_loops.push(subdivide_loop(&fp.outer_ccw, needs_perimeter_subdiv, step_mm));
+    for hole in &fp.holes_cw {
+        sub_loops.push(subdivide_loop(hole, needs_perimeter_subdiv, step_mm));
+    }
+
+    // Build side walls for outer loop and all hole loops
+    for sl in &sub_loops {
+        emit_wall_strip(
+            out,
+            sl,
+            z_base,
+            height_mm,
+            top_style,
+            scene.wall.jagged_amplitude_mm,
+            scene.wall.jagged_frequency,
+            seed,
+            textured,
+            step_mm,
+            heightmap,
+            tile_mm,
+            relief_mm,
+            obj_id_attr,
+        );
+    }
+
+    // Build watertight top and bottom caps
+    emit_caps(
+        out,
+        &fp,
+        &sub_loops,
+        z_base,
+        height_mm,
+        top_style,
+        scene.wall.jagged_amplitude_mm,
+        scene.wall.jagged_frequency,
+        scene.wall.dome_height_mm,
+        scene.wall.dome_roundness,
+        seed,
+        textured && scene.texture.texture_top,
+        step_mm,
+        heightmap,
+        tile_mm,
+        relief_mm,
+        obj_id_attr,
+    );
+}
+
+struct SubdividedLoop {
+    pts: Vec<Vec2>,
+    arc_s: Vec<f32>,
+    disp_n: Vec<Vec2>,
+    subdiv_chains: Vec<(usize, usize, Vec<usize>)>,
+}
+
+fn subdivide_loop(loop_pts: &[Vec2], subdivide: bool, step_mm: f32) -> SubdividedLoop {
+    let n = loop_pts.len();
+    let mut pts = Vec::with_capacity(if subdivide { n * 4 } else { n });
+    let mut subdiv_chains = Vec::new();
+
+    for i in 0..n {
+        let a = loop_pts[i];
+        let b = loop_pts[(i + 1) % n];
+        let start_idx = pts.len();
+        pts.push(a);
+        if subdivide {
+            let len = a.distance(b);
+            if len > step_mm {
+                let segs = (len / step_mm).ceil() as usize;
+                if segs > 1 {
+                    let mut mids = Vec::with_capacity(segs - 1);
+                    for k in 1..segs {
+                        let t = k as f32 / segs as f32;
+                        mids.push(pts.len());
+                        pts.push(a.lerp(b, t));
+                    }
+                    let end_idx = if i + 1 == n { 0 } else { pts.len() };
+                    subdiv_chains.push((start_idx, end_idx, mids));
+                }
+            }
+        }
+    }
+
+    let m = pts.len();
+    let mut arc_s = Vec::with_capacity(m);
+    let mut cur_s = 0.0_f32;
+    for i in 0..m {
+        arc_s.push(cur_s);
+        cur_s += pts[i].distance(pts[(i + 1) % m]);
+    }
+
+    let mut edge_n = Vec::with_capacity(m);
+    for i in 0..m {
+        let d = (pts[(i + 1) % m] - pts[i]).normalize_or_zero();
+        // Right-hand normal points outward for CCW outer loops AND into holes for CW inner loops
+        edge_n.push(Vec2::new(d.y, -d.x));
+    }
+
+    let mut disp_n = Vec::with_capacity(m);
+    for i in 0..m {
+        let n0 = edge_n[(i + m - 1) % m];
+        let n1 = edge_n[i];
+        let bis = (n0 + n1).normalize_or_zero();
+        disp_n.push(if bis.length_squared() > 0.1 { bis } else { n1 });
+    }
+
+    SubdividedLoop {
+        pts,
+        arc_s,
+        disp_n,
+        subdiv_chains,
+    }
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn hash_2d_unbounded(ix: i32, iy: i32, seed: u32) -> f32 {
+    let mut h = (ix as u32)
+        .wrapping_mul(374_761_393)
+        .wrapping_add((iy as u32).wrapping_mul(668_265_263))
+        .wrapping_add(seed.wrapping_mul(1_442_695_041));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^= h >> 16;
+    (h & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+fn value_noise_2d(x: f32, y: f32, seed: u32) -> f32 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - x.floor();
+    let fy = y - y.floor();
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+
+    let v00 = hash_2d_unbounded(ix, iy, seed);
+    let v10 = hash_2d_unbounded(ix + 1, iy, seed);
+    let v01 = hash_2d_unbounded(ix, iy + 1, seed);
+    let v11 = hash_2d_unbounded(ix + 1, iy + 1, seed);
+
+    let a = v00 + (v10 - v00) * sx;
+    let b = v01 + (v11 - v01) * sx;
+    a + (b - a) * sy
+}
+
+fn jagged_height_offset(x_mm: f32, y_mm: f32, amp_mm: f32, freq: f32, seed: u32) -> f32 {
+    let f = freq.max(0.1);
+    let n1 = value_noise_2d(x_mm * f / 28.0, y_mm * f / 28.0, seed);
+    let n2 = value_noise_2d(x_mm * f / 13.0 + 7.3, y_mm * f / 13.0 - 4.1, seed.wrapping_add(37));
+    let n3 = value_noise_2d(x_mm * f / 6.0 - 11.7, y_mm * f / 6.0 + 9.2, seed.wrapping_add(91));
+    let ridge = 1.0 - (2.0 * n2 - 1.0).abs();
+    let combined = 0.50 * n1 + 0.35 * ridge + 0.15 * n3;
+    (combined - 0.5) * amp_mm
+}
+
+fn effective_rim_height(
+    p: Vec2,
+    base_height_mm: f32,
+    top_style: TopStyle,
+    jagged_amp_mm: f32,
+    jagged_freq: f32,
+    seed: u32,
+) -> f32 {
+    match top_style {
+        TopStyle::Jagged => {
+            (base_height_mm + jagged_height_offset(p.x, p.y, jagged_amp_mm, jagged_freq, seed))
+                .max(2.0)
+        }
+        TopStyle::Flat | TopStyle::Domed => base_height_mm,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_wall_strip(
+    out: &mut WallMesh,
+    sl: &SubdividedLoop,
+    z_base: f32,
+    height_mm: f32,
+    top_style: TopStyle,
+    jagged_amp_mm: f32,
+    jagged_freq: f32,
+    seed: u32,
+    textured: bool,
+    step_mm: f32,
+    heightmap: Option<&Heightmap>,
+    tile_mm: f32,
+    relief_mm: f32,
+    obj_id: f32,
+) {
+    let m = sl.pts.len();
+    if m < 3 {
+        return;
+    }
+
+    let local_heights: Vec<f32> = sl
+        .pts
+        .iter()
+        .map(|&p| effective_rim_height(p, height_mm, top_style, jagged_amp_mm, jagged_freq, seed))
+        .collect();
+    let max_h = local_heights.iter().copied().fold(height_mm, f32::max);
+
+    let nz = if textured {
+        ((max_h / step_mm).ceil() as usize).clamp(4, 300)
+    } else {
+        1
+    };
+
+    if !textured {
+        // Sharp planar quads per side edge
+        for i in 0..m {
+            let i_next = (i + 1) % m;
+            let p0 = sl.pts[i];
+            let p1 = sl.pts[i_next];
+            let h0 = local_heights[i];
+            let h1 = local_heights[i_next];
+            let d = (p1 - p0).normalize_or_zero();
+            let n3 = [d.y, -d.x, 0.0];
+
+            let base_idx = out.vertices.len() as u32;
+            out.vertices.push(MeshVertex {
+                position: [p0.x, p0.y, z_base],
+                normal: n3,
+                material_id: 0.0,
+                object_id: obj_id,
+            });
+            out.vertices.push(MeshVertex {
+                position: [p1.x, p1.y, z_base],
+                normal: n3,
+                material_id: 0.0,
+                object_id: obj_id,
+            });
+            out.vertices.push(MeshVertex {
+                position: [p1.x, p1.y, z_base + h1],
+                normal: n3,
+                material_id: 0.0,
+                object_id: obj_id,
+            });
+            out.vertices.push(MeshVertex {
+                position: [p0.x, p0.y, z_base + h0],
+                normal: n3,
+                material_id: 0.0,
+                object_id: obj_id,
+            });
+
+            out.indices.extend_from_slice(&[
+                base_idx,
+                base_idx + 1,
+                base_idx + 2,
+                base_idx,
+                base_idx + 2,
+                base_idx + 3,
+            ]);
+        }
+        return;
+    }
+
+    let hm = heightmap.expect("textured implies heightmap");
+    let rows = nz + 1;
+    let mut positions = vec![Vec3::ZERO; rows * m];
+    let mut accum_normals = vec![Vec3::ZERO; rows * m];
+
+    for j in 0..rows {
+        let frac = j as f32 / nz as f32;
+        for i in 0..m {
+            let h_i = local_heights[i];
+            let z_rel = h_i * frac;
+            let border = 1.2_f32.min(h_i * 0.15);
+            let taper = if j == 0 || j == nz {
+                0.0
+            } else {
+                smoothstep(0.0, border, z_rel) * smoothstep(0.0, border, h_i - z_rel)
+            };
+            let u_coord = sl.arc_s[i] / tile_mm;
+            let v_coord = 1.0 - (z_rel / tile_mm);
+            let disp = if taper > 0.0 {
+                hm.sample_tiled(u_coord, v_coord) * relief_mm * taper
+            } else {
+                0.0
+            };
+            let xy = sl.pts[i] + sl.disp_n[i] * disp;
+            positions[j * m + i] = Vec3::new(xy.x, xy.y, z_base + z_rel);
+        }
+    }
+
+    let base_v = out.vertices.len() as u32;
+    for j in 0..nz {
+        for i in 0..m {
+            let i_next = (i + 1) % m;
+            let idx00 = j * m + i;
+            let idx10 = j * m + i_next;
+            let idx11 = (j + 1) * m + i_next;
+            let idx01 = (j + 1) * m + i;
+
+            let p00 = positions[idx00];
+            let p10 = positions[idx10];
+            let p11 = positions[idx11];
+            let p01 = positions[idx01];
+
+            let n1 = (p10 - p00).cross(p11 - p00);
+            accum_normals[idx00] += n1;
+            accum_normals[idx10] += n1;
+            accum_normals[idx11] += n1;
+
+            let n2 = (p11 - p00).cross(p01 - p00);
+            accum_normals[idx00] += n2;
+            accum_normals[idx11] += n2;
+            accum_normals[idx01] += n2;
+
+            out.indices.extend_from_slice(&[
+                base_v + idx00 as u32,
+                base_v + idx10 as u32,
+                base_v + idx11 as u32,
+                base_v + idx00 as u32,
+                base_v + idx11 as u32,
+                base_v + idx01 as u32,
+            ]);
+        }
+    }
+
+    for idx in 0..(rows * m) {
+        let p = positions[idx];
+        let n = accum_normals[idx].normalize_or_zero();
+        out.vertices.push(MeshVertex {
+            position: p.to_array(),
+            normal: n.to_array(),
+            material_id: 0.0,
+            object_id: obj_id,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_caps(
+    out: &mut WallMesh,
+    fp: &Footprint2D,
+    sub_loops: &[SubdividedLoop],
+    z_base: f32,
+    height_mm: f32,
+    top_style: TopStyle,
+    jagged_amp_mm: f32,
+    jagged_freq: f32,
+    dome_height_mm: f32,
+    dome_roundness: f32,
+    seed: u32,
+    texture_top: bool,
+    step_mm: f32,
+    heightmap: Option<&Heightmap>,
+    tile_mm: f32,
+    relief_mm: f32,
+    obj_id: f32,
+) {
+    // Canonical 2D vertex pool starting with all subdivided boundary vertices in exact order.
+    let mut cap_verts: Vec<Vec2> = Vec::new();
+    let mut loop_ranges: Vec<(usize, usize)> = Vec::with_capacity(sub_loops.len());
+    for sl in sub_loops {
+        let start = cap_verts.len();
+        cap_verts.extend_from_slice(&sl.pts);
+        loop_ranges.push((start, sl.pts.len()));
+    }
+    let boundary_count = cap_verts.len();
+
+    // 1. Bottom Cap (always flat on z_base; keep minimal coarse triangulation)
+    let (bot_verts, bot_tris) =
+        tessellate_footprint_coarse(fp, &cap_verts, &loop_ranges, sub_loops);
+    let bot_base = out.vertices.len() as u32;
+    for &p in &bot_verts {
+        out.vertices.push(MeshVertex {
+            position: [p.x, p.y, z_base],
+            normal: [0.0, 0.0, -1.0],
+            material_id: 1.0,
+            object_id: obj_id,
+        });
+    }
+    for &[a, b, c] in &bot_tris {
+        out.indices
+            .extend_from_slice(&[bot_base + a as u32, bot_base + c as u32, bot_base + b as u32]);
+    }
+
+    // 2. Top Cap
+    let apply_tex = texture_top && heightmap.is_some() && relief_mm > 0.01;
+    let needs_top_grid = apply_tex || top_style != TopStyle::Flat;
+
+    if !needs_top_grid {
+        let top_base = out.vertices.len() as u32;
+        for &p in &bot_verts {
+            out.vertices.push(MeshVertex {
+                position: [p.x, p.y, z_base + height_mm],
+                normal: [0.0, 0.0, 1.0],
+                material_id: 1.0,
+                object_id: obj_id,
+            });
+        }
+        for &[a, b, c] in &bot_tris {
+            out.indices
+                .extend_from_slice(&[top_base + a as u32, top_base + b as u32, top_base + c as u32]);
+        }
+        return;
+    }
+
+    // Build uniform interior grid + CDT-flipped collar for top surface
+    let (top_verts, top_tris) =
+        build_uniform_top_triangulation(fp, &cap_verts, &loop_ranges, sub_loops, step_mm);
+    if top_tris.is_empty() {
+        return;
+    }
+
+    // Compute base top Z elevation per vertex according to TopStyle
+    let mut z_shape = vec![z_base + height_mm; top_verts.len()];
+    match top_style {
+        TopStyle::Flat => {}
+        TopStyle::Jagged => {
+            for (vi, &p) in top_verts.iter().enumerate() {
+                let h = effective_rim_height(
+                    p,
+                    height_mm,
+                    TopStyle::Jagged,
+                    jagged_amp_mm,
+                    jagged_freq,
+                    seed,
+                );
+                z_shape[vi] = z_base + h;
+            }
+        }
+        TopStyle::Domed => {
+            let mut dists = vec![0.0_f32; top_verts.len()];
+            let mut d_max = 1e-3_f32;
+            for vi in boundary_count..top_verts.len() {
+                let d = min_dist_to_fp(top_verts[vi], fp);
+                dists[vi] = d;
+                if d > d_max {
+                    d_max = d;
+                }
+            }
+            let mut phi = vec![0.0_f32; top_verts.len()];
+            for vi in boundary_count..top_verts.len() {
+                let t = (dists[vi] / d_max).clamp(0.0, 1.0);
+                phi[vi] = 1.0 - (1.0 - t) * (1.0 - t);
+            }
+
+            // Build vertex adjacency for Jacobi dome smoothing (boundary pinned at 0.0)
+            let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); top_verts.len()];
+            for &[a, b, c] in &top_tris {
+                neighbors[a].push(b);
+                neighbors[a].push(c);
+                neighbors[b].push(a);
+                neighbors[b].push(c);
+                neighbors[c].push(a);
+                neighbors[c].push(b);
+            }
+            for nbrs in &mut neighbors {
+                nbrs.sort_unstable();
+                nbrs.dedup();
+            }
+
+            let mut next_phi = phi.clone();
+            for _pass in 0..12 {
+                for vi in boundary_count..top_verts.len() {
+                    let nbrs = &neighbors[vi];
+                    if !nbrs.is_empty() {
+                        let sum: f32 = nbrs.iter().map(|&ni| phi[ni]).sum();
+                        next_phi[vi] = 0.25 * phi[vi] + 0.75 * (sum / nbrs.len() as f32);
+                    }
+                }
+                std::mem::swap(&mut phi, &mut next_phi);
+            }
+
+            let phi_max = phi[boundary_count..]
+                .iter()
+                .copied()
+                .fold(1e-4_f32, f32::max);
+            let exp = dome_roundness.clamp(0.2, 2.0);
+            for vi in boundary_count..top_verts.len() {
+                let u = (phi[vi] / phi_max).clamp(0.0, 1.0);
+                z_shape[vi] = z_base + height_mm + dome_height_mm.max(0.0) * u.powf(exp);
+            }
+        }
+    }
+
+    // Compute smooth shape positions and base surface normals
+    let mut pos3: Vec<Vec3> = top_verts
+        .iter()
+        .enumerate()
+        .map(|(vi, &p)| Vec3::new(p.x, p.y, z_shape[vi]))
+        .collect();
+
+    if apply_tex {
+        let hm = heightmap.expect("checked above");
+        let mut base_norm = vec![Vec3::ZERO; top_verts.len()];
+        for &[a, b, c] in &top_tris {
+            let pa = pos3[a];
+            let pb = pos3[b];
+            let pc = pos3[c];
+            let fn_vec = (pb - pa).cross(pc - pa);
+            base_norm[a] += fn_vec;
+            base_norm[b] += fn_vec;
+            base_norm[c] += fn_vec;
+        }
+        for vi in boundary_count..top_verts.len() {
+            let p = top_verts[vi];
+            let min_d = min_dist_to_fp(p, fp);
+            let taper = smoothstep(0.0, 1.5, min_d);
+            if taper > 0.0 {
+                let disp = hm.sample_tiled(p.x / tile_mm, p.y / tile_mm) * relief_mm * taper;
+                let n = base_norm[vi].normalize_or_zero();
+                let dir = if n.length_squared() > 0.1 { n } else { Vec3::Z };
+                pos3[vi] += dir * disp;
+            }
+        }
+    }
+
+    // Final smooth area-weighted normals across top surface
+    let mut final_norm = vec![Vec3::ZERO; top_verts.len()];
+    let top_base = out.vertices.len() as u32;
+    for &[a, b, c] in &top_tris {
+        let pa = pos3[a];
+        let pb = pos3[b];
+        let pc = pos3[c];
+        let fn_vec = (pb - pa).cross(pc - pa);
+        final_norm[a] += fn_vec;
+        final_norm[b] += fn_vec;
+        final_norm[c] += fn_vec;
+        out.indices
+            .extend_from_slice(&[top_base + a as u32, top_base + b as u32, top_base + c as u32]);
+    }
+
+    for vi in 0..top_verts.len() {
+        let n = final_norm[vi].normalize_or_zero();
+        out.vertices.push(MeshVertex {
+            position: pos3[vi].to_array(),
+            normal: if n.length_squared() > 0.1 {
+                n.to_array()
+            } else {
+                [0.0, 0.0, 1.0]
+            },
+            material_id: 1.0,
+            object_id: obj_id,
+        });
+    }
+}
+
+fn tessellate_footprint_coarse(
+    fp: &Footprint2D,
+    boundary_verts: &[Vec2],
+    loop_ranges: &[(usize, usize)],
+    sub_loops: &[SubdividedLoop],
+) -> (Vec<Vec2>, Vec<[usize; 3]>) {
+    let mut verts = boundary_verts.to_vec();
+    let mut path_builder = Path::builder();
+    add_contour_to_path(&mut path_builder, &fp.outer_ccw);
+    for hole in &fp.holes_cw {
+        add_contour_to_path(&mut path_builder, hole);
+    }
+    let path = path_builder.build();
+
+    let mut geom: VertexBuffers<Vec2, u32> = VertexBuffers::new();
+    let mut tessellator = FillTessellator::new();
+    let options = FillOptions::default()
+        .with_fill_rule(FillRule::EvenOdd)
+        .with_tolerance(0.005);
+
+    if tessellator
+        .tessellate_path(
+            &path,
+            &options,
+            &mut BuffersBuilder::new(&mut geom, |v: FillVertex| {
+                let p = v.position();
+                Vec2::new(p.x, p.y)
+            }),
+        )
+        .is_err()
+    {
+        return (verts, Vec::new());
+    }
+
+    let snap_eps_sq = 0.01_f32 * 0.01_f32;
+    let mut remap: Vec<usize> = Vec::with_capacity(geom.vertices.len());
+    for &v in &geom.vertices {
+        let mut best_idx = None;
+        let mut best_d2 = snap_eps_sq;
+        for (bi, &bp) in verts.iter().enumerate() {
+            let d2 = v.distance_squared(bp);
+            if d2 <= best_d2 {
+                best_d2 = d2;
+                best_idx = Some(bi);
+            }
+        }
+        if let Some(idx) = best_idx {
+            remap.push(idx);
+        } else {
+            let idx = verts.len();
+            verts.push(v);
+            remap.push(idx);
+        }
+    }
+
+    let mut tris: Vec<[usize; 3]> = Vec::with_capacity(geom.indices.len() / 3);
+    let mut signed_area_sum = 0.0f64;
+    for tri in geom.indices.chunks_exact(3) {
+        let a = remap[tri[0] as usize];
+        let b = remap[tri[1] as usize];
+        let c = remap[tri[2] as usize];
+        if a == b || b == c || c == a {
+            continue;
+        }
+        signed_area_sum += orient2d_f64(verts[a], verts[b], verts[c]);
+        tris.push([a, b, c]);
+    }
+    if signed_area_sum < 0.0 {
+        for tri in &mut tris {
+            tri.swap(1, 2);
+        }
+    }
+
+    let mut chains: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    for (&(base, _), sl) in loop_ranges.iter().zip(sub_loops.iter()) {
+        for (a, b, mids) in &sl.subdiv_chains {
+            let fwd: Vec<usize> = mids.iter().map(|m| base + *m).collect();
+            chains.push((base + *a, base + *b, fwd));
+        }
+    }
+    restore_subdivided_edges(&chains, &mut tris);
+    eliminate_collinear_slivers(&verts, &mut tris, &HashSet::new());
+    (verts, tris)
+}
+
+fn build_uniform_top_triangulation(
+    fp: &Footprint2D,
+    boundary_verts: &[Vec2],
+    loop_ranges: &[(usize, usize)],
+    sub_loops: &[SubdividedLoop],
+    step_mm: f32,
+) -> (Vec<Vec2>, Vec<[usize; 3]>) {
+    let mut bmin = Vec2::splat(f32::MAX);
+    let mut bmax = Vec2::splat(f32::MIN);
+    for &p in &fp.outer_ccw {
+        bmin = bmin.min(p);
+        bmax = bmax.max(p);
+    }
+    let bbox_w = (bmax.x - bmin.x).max(0.1);
+    let bbox_h = (bmax.y - bmin.y).max(0.1);
+    let grid_step = step_mm.max(((bbox_w * bbox_h) / 120_000.0).sqrt());
+
+    let nx = (bbox_w / grid_step).floor() as usize;
+    let ny = (bbox_h / grid_step).floor() as usize;
+
+    let mut verts = boundary_verts.to_vec();
+    let mut interior_tris: Vec<[usize; 3]> = Vec::new();
+    let mut grid_corner_loops: Vec<Vec<Vec2>> = Vec::new();
+    let mut grid_loop_idx_lists: Vec<Vec<usize>> = Vec::new();
+    let mut extra_chains: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+
+    if nx >= 2 && ny >= 2 {
+        let min_clear = grid_step * 0.55;
+        let ox = bmin.x + 0.5 * (bbox_w - nx as f32 * grid_step);
+        let oy = bmin.y + 0.5 * (bbox_h - ny as f32 * grid_step);
+        let gpos = |vx: usize, vy: usize| Vec2::new(ox + vx as f32 * grid_step, oy + vy as f32 * grid_step);
+
+        // Evaluate whether each grid vertex is safely inside the footprint
+        let vnx = nx + 1;
+        let vny = ny + 1;
+        let mut v_safe = vec![false; vnx * vny];
+        for vy in 0..vny {
+            for vx in 0..vnx {
+                let p = gpos(vx, vy);
+                if point_in_footprint(p, fp) && min_dist_to_fp(p, fp) >= min_clear {
+                    v_safe[vy * vnx + vx] = true;
+                }
+            }
+        }
+
+        let mut cells = vec![false; nx * ny];
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let p00 = gpos(ix, iy);
+                let p10 = gpos(ix + 1, iy);
+                let p11 = gpos(ix + 1, iy + 1);
+                let p01 = gpos(ix, iy + 1);
+                let all_corners = v_safe[iy * vnx + ix]
+                    && v_safe[iy * vnx + (ix + 1)]
+                    && v_safe[(iy + 1) * vnx + ix]
+                    && v_safe[(iy + 1) * vnx + (ix + 1)];
+                if all_corners {
+                    let center = p00 + Vec2::splat(grid_step * 0.5);
+                    let no_edge_cross = !segment_intersects_fp(p00, p10, fp)
+                        && !segment_intersects_fp(p10, p11, fp)
+                        && !segment_intersects_fp(p11, p01, fp)
+                        && !segment_intersects_fp(p01, p00, fp);
+                    if no_edge_cross
+                        && point_in_footprint(center, fp)
+                        && min_dist_to_fp(center, fp) >= min_clear
+                    {
+                        cells[iy * nx + ix] = true;
+                    }
+                }
+            }
+        }
+
+        // Remove diagonal checkerboard pinch corners so every grid boundary vertex has exact degree 2
+        for _pass in 0..(nx * ny).max(1) {
+            let mut changed = false;
+            for vy in 1..ny {
+                for vx in 1..nx {
+                    let c00 = cells[(vy - 1) * nx + (vx - 1)];
+                    let c10 = cells[(vy - 1) * nx + vx];
+                    let c01 = cells[vy * nx + (vx - 1)];
+                    let c11 = cells[vy * nx + vx];
+                    if c00 && c11 && !c10 && !c01 {
+                        cells[(vy - 1) * nx + (vx - 1)] = false;
+                        changed = true;
+                    } else if c10 && c01 && !c00 && !c11 {
+                        cells[(vy - 1) * nx + vx] = false;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let active_cells = cells.iter().filter(|&&c| c).count();
+        if active_cells > 0 {
+            let mut grid_vert_map = vec![usize::MAX; vnx * vny];
+            let mut get_grid_v = |vx: usize, vy: usize, verts: &mut Vec<Vec2>| -> usize {
+                let key = vy * vnx + vx;
+                if grid_vert_map[key] != usize::MAX {
+                    grid_vert_map[key]
+                } else {
+                    let idx = verts.len();
+                    verts.push(gpos(vx, vy));
+                    grid_vert_map[key] = idx;
+                    idx
+                }
+            };
+
+            let mut boundary_dir_edges: HashMap<(usize, usize), usize> = HashMap::new();
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    if !cells[iy * nx + ix] {
+                        continue;
+                    }
+                    let v00 = get_grid_v(ix, iy, &mut verts);
+                    let v10 = get_grid_v(ix + 1, iy, &mut verts);
+                    let v11 = get_grid_v(ix + 1, iy + 1, &mut verts);
+                    let v01 = get_grid_v(ix, iy + 1, &mut verts);
+
+                    interior_tris.push([v00, v10, v11]);
+                    interior_tris.push([v00, v11, v01]);
+
+                    if iy == 0 || !cells[(iy - 1) * nx + ix] {
+                        boundary_dir_edges.insert((v10, v00), v00);
+                    }
+                    if ix + 1 == nx || !cells[iy * nx + (ix + 1)] {
+                        boundary_dir_edges.insert((v11, v10), v10);
+                    }
+                    if iy + 1 == ny || !cells[(iy + 1) * nx + ix] {
+                        boundary_dir_edges.insert((v01, v11), v11);
+                    }
+                    if ix == 0 || !cells[iy * nx + (ix - 1)] {
+                        boundary_dir_edges.insert((v00, v01), v01);
+                    }
+                }
+            }
+
+            // Trace closed loops around the interior grid block(s)
+            let mut next_map: HashMap<usize, usize> = HashMap::with_capacity(boundary_dir_edges.len());
+            for (&(u, v), _) in &boundary_dir_edges {
+                next_map.insert(u, v);
+            }
+            let mut visited: HashSet<usize> = HashSet::new();
+            let mut keys: Vec<usize> = next_map.keys().copied().collect();
+            keys.sort_unstable();
+
+            for start in keys {
+                if visited.contains(&start) {
+                    continue;
+                }
+                let mut loop_idx = Vec::new();
+                let mut cur = start;
+                while !visited.contains(&cur) {
+                    visited.insert(cur);
+                    loop_idx.push(cur);
+                    if let Some(&nxt) = next_map.get(&cur) {
+                        cur = nxt;
+                    } else {
+                        break;
+                    }
+                }
+                if cur == start && loop_idx.len() >= 4 {
+                    // Rotate so index 0 is a 90-degree corner
+                    let l = loop_idx.len();
+                    let corner_pos = (0..l).find(|&k| {
+                        let p0 = verts[loop_idx[(k + l - 1) % l]];
+                        let p1 = verts[loop_idx[k]];
+                        let p2 = verts[loop_idx[(k + 1) % l]];
+                        let d1 = p1 - p0;
+                        let d2 = p2 - p1;
+                        (d1.x * d2.y - d1.y * d2.x).abs() > 1e-4
+                    });
+                    if let Some(rot) = corner_pos {
+                        loop_idx.rotate_left(rot);
+                    }
+
+                    // Extract corners + collinear grid edge chains for lyon + restore_subdivided_edges
+                    let mut corners_idx: Vec<usize> = Vec::new();
+                    let mut corners_pos: Vec<Vec2> = Vec::new();
+                    for k in 0..l {
+                        let p0 = verts[loop_idx[(k + l - 1) % l]];
+                        let p1 = verts[loop_idx[k]];
+                        let p2 = verts[loop_idx[(k + 1) % l]];
+                        let d1 = p1 - p0;
+                        let d2 = p2 - p1;
+                        if (d1.x * d2.y - d1.y * d2.x).abs() > 1e-4 {
+                            corners_idx.push(k);
+                            corners_pos.push(p1);
+                        }
+                    }
+
+                    for ci in 0..corners_idx.len() {
+                        let k_start = corners_idx[ci];
+                        let k_end = corners_idx[(ci + 1) % corners_idx.len()];
+                        let mut mids = Vec::new();
+                        let mut k = (k_start + 1) % l;
+                        while k != k_end {
+                            mids.push(loop_idx[k]);
+                            k = (k + 1) % l;
+                        }
+                        if !mids.is_empty() {
+                            extra_chains.push((loop_idx[k_start], loop_idx[k_end], mids));
+                        }
+                    }
+
+                    grid_corner_loops.push(corners_pos);
+                    grid_loop_idx_lists.push(loop_idx);
+                }
+            }
+        }
+    }
+
+    // If the shape is too narrow for an interior grid, fall back to CDT-flipped footprint tessellation
+    if grid_corner_loops.is_empty() {
+        let (verts_out, mut tris_out) =
+            tessellate_footprint_coarse(fp, boundary_verts, loop_ranges, sub_loops);
+        let mut locked: HashSet<(usize, usize)> = HashSet::new();
+        for &(start, len) in loop_ranges {
+            for i in 0..len {
+                let u = start + i;
+                let v = start + ((i + 1) % len);
+                locked.insert(if u < v { (u, v) } else { (v, u) });
+            }
+        }
+        lawson_flip_collar(&verts_out, &mut tris_out, &locked);
+        return (verts_out, tris_out);
+    }
+
+    // Tessellate the collar (footprint minus interior grid holes) with lyon_tessellation
+    let mut path_builder = Path::builder();
+    add_contour_to_path(&mut path_builder, &fp.outer_ccw);
+    for hole in &fp.holes_cw {
+        add_contour_to_path(&mut path_builder, hole);
+    }
+    for gloop in &grid_corner_loops {
+        add_contour_to_path(&mut path_builder, gloop);
+    }
+    let path = path_builder.build();
+
+    let mut geom: VertexBuffers<Vec2, u32> = VertexBuffers::new();
+    let mut tessellator = FillTessellator::new();
+    let options = FillOptions::default()
+        .with_fill_rule(FillRule::EvenOdd)
+        .with_tolerance(0.005);
+
+    if tessellator
+        .tessellate_path(
+            &path,
+            &options,
+            &mut BuffersBuilder::new(&mut geom, |v: FillVertex| {
+                let p = v.position();
+                Vec2::new(p.x, p.y)
+            }),
+        )
+        .is_err()
+    {
+        return (verts, interior_tris);
+    }
+
+    let snap_eps_sq = 0.01_f32 * 0.01_f32;
+    let mut remap: Vec<usize> = Vec::with_capacity(geom.vertices.len());
+    for &v in &geom.vertices {
+        let mut best_idx = None;
+        let mut best_d2 = snap_eps_sq;
+        for (vi, &vp) in verts.iter().enumerate() {
+            let d2 = v.distance_squared(vp);
+            if d2 <= best_d2 {
+                best_d2 = d2;
+                best_idx = Some(vi);
+            }
+        }
+        if let Some(idx) = best_idx {
+            remap.push(idx);
+        } else {
+            let idx = verts.len();
+            verts.push(v);
+            remap.push(idx);
+        }
+    }
+
+    let mut collar_tris: Vec<[usize; 3]> = Vec::with_capacity(geom.indices.len() / 3);
+    let mut signed_area_sum = 0.0f64;
+    for tri in geom.indices.chunks_exact(3) {
+        let a = remap[tri[0] as usize];
+        let b = remap[tri[1] as usize];
+        let c = remap[tri[2] as usize];
+        if a == b || b == c || c == a {
+            continue;
+        }
+        signed_area_sum += orient2d_f64(verts[a], verts[b], verts[c]);
+        collar_tris.push([a, b, c]);
+    }
+    if signed_area_sum < 0.0 {
+        for tri in &mut collar_tris {
+            tri.swap(1, 2);
+        }
+    }
+
+    // Restore subdivided edges for both perimeter loops AND grid corner runs
+    let mut all_chains = extra_chains;
+    for (&(base, _), sl) in loop_ranges.iter().zip(sub_loops.iter()) {
+        for (a, b, mids) in &sl.subdiv_chains {
+            let fwd: Vec<usize> = mids.iter().map(|m| base + *m).collect();
+            all_chains.push((base + *a, base + *b, fwd));
+        }
+    }
+    restore_subdivided_edges(&all_chains, &mut collar_tris);
+
+    // Lock all perimeter & grid-loop edges, dissolve collinear slivers, then Lawson-flip collar triangles
+    let mut locked_edges: HashSet<(usize, usize)> = HashSet::new();
+    for &(start, len) in loop_ranges {
+        for i in 0..len {
+            let u = start + i;
+            let v = start + ((i + 1) % len);
+            locked_edges.insert(if u < v { (u, v) } else { (v, u) });
+        }
+    }
+    for gloop in &grid_loop_idx_lists {
+        let len = gloop.len();
+        for i in 0..len {
+            let u = gloop[i];
+            let v = gloop[(i + 1) % len];
+            locked_edges.insert(if u < v { (u, v) } else { (v, u) });
+        }
+    }
+    eliminate_collinear_slivers(&verts, &mut collar_tris, &locked_edges);
+    lawson_flip_collar(&verts, &mut collar_tris, &locked_edges);
+
+    interior_tris.extend(collar_tris);
+    (verts, interior_tris)
+}
+
+fn orient2d_f64(a: Vec2, b: Vec2, c: Vec2) -> f64 {
+    let ax = a.x as f64;
+    let ay = a.y as f64;
+    let bx = b.x as f64;
+    let by = b.y as f64;
+    let cx = c.x as f64;
+    let cy = c.y as f64;
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+fn in_circle_f64(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
+    let ax = a.x as f64 - d.x as f64;
+    let ay = a.y as f64 - d.y as f64;
+    let bx = b.x as f64 - d.x as f64;
+    let by = b.y as f64 - d.y as f64;
+    let cx = c.x as f64 - d.x as f64;
+    let cy = c.y as f64 - d.y as f64;
+
+    let alift = ax * ax + ay * ay;
+    let blift = bx * bx + by * by;
+    let clift = cx * cx + cy * cy;
+
+    let abdet = ax * by - bx * ay;
+    let bcdet = bx * cy - cx * by;
+    let cadet = cx * ay - ax * cy;
+
+    alift * bcdet + blift * cadet + clift * abdet
+}
+
+fn eliminate_collinear_slivers(
+    verts: &[Vec2],
+    tris: &mut Vec<[usize; 3]>,
+    locked_edges: &HashSet<(usize, usize)>,
+) {
+    if tris.len() < 2 {
+        return;
+    }
+    for _pass in 0..64 {
+        let mut edge_map: HashMap<(usize, usize), (usize, usize)> =
+            HashMap::with_capacity(tris.len() * 3);
+        for (ti, &[i0, i1, i2]) in tris.iter().enumerate() {
+            edge_map.insert((i0, i1), (ti, i2));
+            edge_map.insert((i1, i2), (ti, i0));
+            edge_map.insert((i2, i0), (ti, i1));
+        }
+
+        let mut flipped = vec![false; tris.len()];
+        let mut any_flip = false;
+
+        for ti in 0..tris.len() {
+            if flipped[ti] {
+                continue;
+            }
+            let [i0, i1, i2] = tris[ti];
+            let p0 = verts[i0];
+            let p1 = verts[i1];
+            let p2 = verts[i2];
+            let d01 = p0.distance_squared(p1) as f64;
+            let d12 = p1.distance_squared(p2) as f64;
+            let d20 = p2.distance_squared(p0) as f64;
+            let max_len_sq = d01.max(d12).max(d20);
+            let area_abs = orient2d_f64(p0, p1, p2).abs();
+            if area_abs > 1e-6 * max_len_sq.max(1.0) {
+                continue;
+            }
+
+            let mut edges = [
+                (d01, i0, i1, i2),
+                (d12, i1, i2, i0),
+                (d20, i2, i0, i1),
+            ];
+            edges.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            for &(_, u, v, a) in &edges {
+                let key = if u < v { (u, v) } else { (v, u) };
+                if locked_edges.contains(&key) {
+                    continue;
+                }
+                let Some(&(tj, b)) = edge_map.get(&(v, u)) else {
+                    continue;
+                };
+                if tj == ti || flipped[tj] || a == b {
+                    continue;
+                }
+                let pu = verts[u];
+                let pv = verts[v];
+                let pa = verts[a];
+                let pb = verts[b];
+                let new_a1 = orient2d_f64(pa, pb, pv);
+                let new_a2 = orient2d_f64(pb, pa, pu);
+                if new_a1 > 1e-9 && new_a2 > 1e-9 && new_a1.min(new_a2) > area_abs {
+                    tris[ti] = [a, b, v];
+                    tris[tj] = [b, a, u];
+                    flipped[ti] = true;
+                    flipped[tj] = true;
+                    any_flip = true;
+                    break;
+                }
+            }
+        }
+
+        if !any_flip {
+            break;
+        }
+    }
+}
+
+fn lawson_flip_collar(
+    verts: &[Vec2],
+    tris: &mut Vec<[usize; 3]>,
+    locked_edges: &HashSet<(usize, usize)>,
+) {
+    if tris.len() < 2 {
+        return;
+    }
+    for _pass in 0..1024 {
+        let mut edge_map: HashMap<(usize, usize), (usize, usize)> =
+            HashMap::with_capacity(tris.len() * 3);
+        for (ti, &[i0, i1, i2]) in tris.iter().enumerate() {
+            edge_map.insert((i0, i1), (ti, i2));
+            edge_map.insert((i1, i2), (ti, i0));
+            edge_map.insert((i2, i0), (ti, i1));
+        }
+
+        let mut flipped = vec![false; tris.len()];
+        let mut any_flip = false;
+
+        for ti in 0..tris.len() {
+            if flipped[ti] {
+                continue;
+            }
+            let [i0, i1, i2] = tris[ti];
+            let edges = [(i0, i1, i2), (i1, i2, i0), (i2, i0, i1)];
+            for &(u, v, a) in &edges {
+                let key = if u < v { (u, v) } else { (v, u) };
+                if locked_edges.contains(&key) {
+                    continue;
+                }
+                let Some(&(tj, b)) = edge_map.get(&(v, u)) else {
+                    continue;
+                };
+                if tj == ti || flipped[tj] || a == b {
+                    continue;
+                }
+
+                let pu = verts[u];
+                let pv = verts[v];
+                let pa = verts[a];
+                let pb = verts[b];
+
+                // Ensure existing triangle (u, v, a) and flipped triangles [a, b, v], [b, a, u] are strictly CCW
+                if orient2d_f64(pu, pv, pa) <= 1e-8
+                    || orient2d_f64(pa, pb, pv) <= 1e-8
+                    || orient2d_f64(pb, pa, pu) <= 1e-8
+                {
+                    continue;
+                }
+
+                let scale_sq = (pu.distance_squared(pv).max(pa.distance_squared(pb)) as f64).max(1.0);
+                if in_circle_f64(pu, pv, pa, pb) > 1e-7 * scale_sq * scale_sq {
+                    tris[ti] = [a, b, v];
+                    tris[tj] = [b, a, u];
+                    flipped[ti] = true;
+                    flipped[tj] = true;
+                    any_flip = true;
+                    break;
+                }
+            }
+        }
+
+        if !any_flip {
+            break;
+        }
+    }
+}
+
+fn point_in_footprint(p: Vec2, fp: &Footprint2D) -> bool {
+    if !point_in_polygon(p, &fp.outer_ccw) {
+        return false;
+    }
+    for hole in &fp.holes_cw {
+        if point_in_polygon(p, hole) {
+            return false;
+        }
+    }
+    true
+}
+
+fn min_dist_to_fp(p: Vec2, fp: &Footprint2D) -> f32 {
+    let mut best = f32::MAX;
+    let n = fp.outer_ccw.len();
+    for i in 0..n {
+        let d = dist_point_to_segment(p, fp.outer_ccw[i], fp.outer_ccw[(i + 1) % n]);
+        if d < best {
+            best = d;
+        }
+    }
+    for hole in &fp.holes_cw {
+        let m = hole.len();
+        for i in 0..m {
+            let d = dist_point_to_segment(p, hole[i], hole[(i + 1) % m]);
+            if d < best {
+                best = d;
+            }
+        }
+    }
+    best
+}
+
+fn segments_intersect_or_touch(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let min_ab = a.min(b);
+    let max_ab = a.max(b);
+    let min_cd = c.min(d);
+    let max_cd = c.max(d);
+    if max_ab.x < min_cd.x - 1e-4
+        || max_cd.x < min_ab.x - 1e-4
+        || max_ab.y < min_cd.y - 1e-4
+        || max_cd.y < min_ab.y - 1e-4
+    {
+        return false;
+    }
+    let o1 = orient2d_f64(a, b, c);
+    let o2 = orient2d_f64(a, b, d);
+    let o3 = orient2d_f64(c, d, a);
+    let o4 = orient2d_f64(c, d, b);
+    (o1 * o2 <= 1e-6) && (o3 * o4 <= 1e-6)
+}
+
+fn segment_intersects_fp(a: Vec2, b: Vec2, fp: &Footprint2D) -> bool {
+    let n = fp.outer_ccw.len();
+    for i in 0..n {
+        if segments_intersect_or_touch(a, b, fp.outer_ccw[i], fp.outer_ccw[(i + 1) % n]) {
+            return true;
+        }
+    }
+    for hole in &fp.holes_cw {
+        let m = hole.len();
+        for i in 0..m {
+            if segments_intersect_or_touch(a, b, hole[i], hole[(i + 1) % m]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn add_contour_to_path(builder: &mut lyon_path::path::Builder, pts: &[Vec2]) {
+    if pts.len() < 3 {
+        return;
+    }
+    builder.begin(Point2D::new(pts[0].x, pts[0].y));
+    for p in &pts[1..] {
+        builder.line_to(Point2D::new(p.x, p.y));
+    }
+    builder.end(true);
+}
+
+/// Split any triangle edge that matches a subdivided collinear chain `(a, b)`
+/// in case `lyon_tessellation` simplified across collinear intermediate points.
+fn restore_subdivided_edges(
+    chains: &[(usize, usize, Vec<usize>)],
+    tris: &mut Vec<[usize; 3]>,
+) {
+    if chains.is_empty() {
+        return;
+    }
+    let mut chain_map: HashMap<(usize, usize), Vec<usize>> = HashMap::with_capacity(chains.len() * 2);
+    for (ga, gb, fwd) in chains {
+        let rev: Vec<usize> = fwd.iter().rev().copied().collect();
+        chain_map.insert((*ga, *gb), fwd.clone());
+        chain_map.insert((*gb, *ga), rev);
+    }
+
+    for _pass in 0..8 {
+        let mut next_tris = Vec::with_capacity(tris.len());
+        let mut changed = false;
+
+        for &[i0, i1, i2] in tris.iter() {
+            let split = if let Some(mids) = chain_map.get(&(i0, i1)) {
+                Some((i0, i1, i2, mids))
+            } else if let Some(mids) = chain_map.get(&(i1, i2)) {
+                Some((i1, i2, i0, mids))
+            } else if let Some(mids) = chain_map.get(&(i2, i0)) {
+                Some((i2, i0, i1, mids))
+            } else {
+                None
+            };
+
+            if let Some((a, b, opp, mids)) = split {
+                changed = true;
+                let mut prev = a;
+                for &v in mids {
+                    next_tris.push([prev, v, opp]);
+                    prev = v;
+                }
+                next_tris.push([prev, b, opp]);
+            } else {
+                next_tris.push([i0, i1, i2]);
+            }
+        }
+
+        *tris = next_tris;
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn append_box_mesh(
+    out: &mut WallMesh,
+    min: Vec3,
+    max: Vec3,
+    material_id: f32,
+    object_id: f32,
+) {
+    let corners = [
+        [min.x, min.y, min.z], // 0
+        [max.x, min.y, min.z], // 1
+        [max.x, max.y, min.z], // 2
+        [min.x, max.y, min.z], // 3
+        [min.x, min.y, max.z], // 4
+        [max.x, min.y, max.z], // 5
+        [max.x, max.y, max.z], // 6
+        [min.x, max.y, max.z], // 7
+    ];
+
+    let faces: [([usize; 4], [f32; 3]); 6] = [
+        ([0, 3, 2, 1], [0.0, 0.0, -1.0]), // bottom (-Z)
+        ([4, 5, 6, 7], [0.0, 0.0, 1.0]),  // top (+Z)
+        ([0, 1, 5, 4], [0.0, -1.0, 0.0]), // front (-Y)
+        ([1, 2, 6, 5], [1.0, 0.0, 0.0]),  // right (+X)
+        ([2, 3, 7, 6], [0.0, 1.0, 0.0]),  // back (+Y)
+        ([3, 0, 4, 7], [-1.0, 0.0, 0.0]), // left (-X)
+    ];
+
+    for (q, n) in faces {
+        let base = out.vertices.len() as u32;
+        for idx in q {
+            out.vertices.push(MeshVertex {
+                position: corners[idx],
+                normal: n,
+                material_id,
+                object_id,
+            });
+        }
+        out.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}

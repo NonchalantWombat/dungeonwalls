@@ -1,0 +1,14 @@
+# Rust build artifacts
+/target/
+
+# Trunk WebAssembly bundle output
+/dist/
+
+# Exported 3D models & archives
+*.stl
+*.zip
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.swp

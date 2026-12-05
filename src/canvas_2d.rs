@@ -1,0 +1,1403 @@
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2 as EguiVec2};
+use glam::Vec2;
+use lyon_path::geom::euclid::Point2D;
+use lyon_path::Path;
+use lyon_tessellation::{
+    BuffersBuilder, FillOptions, FillRule, FillTessellator, FillVertex, VertexBuffers,
+};
+
+use crate::geometry_2d::{
+    build_shape_footprint, hit_test_object, object_bounds_grid, rdp_simplify,
+    shape_centerline_points_grid, snap_point, snap_scalar, translate_object,
+};
+use crate::model::{
+    DrawTool, PolygonToolMode, RegularPolyInfo, SceneConfig, ShapeKind, VectorObject,
+};
+
+#[derive(Debug, Clone)]
+pub enum Canvas2DAction {
+    None,
+    SelectionChanged,
+    SceneModified { status: Option<String> },
+}
+
+#[derive(Debug, Clone)]
+enum DragOperation {
+    MoveObjects {
+        obj_ids: Vec<u64>,
+        start_world: Vec2,
+        last_applied_delta: Vec2,
+        undo_pushed: bool,
+    },
+    MoveVertex {
+        obj_id: u64,
+        vertex_idx: usize,
+        undo_pushed: bool,
+    },
+    ResizeRectCorner {
+        obj_id: u64,
+        corner_idx: usize, // 0:(min.x,min.y), 1:(max.x,min.y), 2:(max.x,max.y), 3:(min.x,max.y)
+        undo_pushed: bool,
+    },
+    ResizeCircleRadius {
+        obj_id: u64,
+        undo_pushed: bool,
+    },
+    MarqueeSelect {
+        start_world: Vec2,
+        current_world: Vec2,
+        additive: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum ActiveDraft {
+    None,
+    Polyline { points: Vec<Vec2>, is_polygon: bool },
+    Freehand { points: Vec<Vec2> },
+    Rectangle { start: Vec2, current: Vec2 },
+    Circle { center: Vec2, radius: f32 },
+    RegularPolygon { center: Vec2, radius: f32, rotation_rad: f32, sides: u32 },
+}
+
+pub struct Canvas2DState {
+    /// Center of the 2D view in grid squares
+    pub center_grid: Vec2,
+    /// Pixels per grid square
+    pub px_per_sq: f32,
+    pub initialized_fit: bool,
+    draft: ActiveDraft,
+    drag_op: Option<DragOperation>,
+}
+
+impl Default for Canvas2DState {
+    fn default() -> Self {
+        Self {
+            center_grid: Vec2::new(4.0, 4.0),
+            px_per_sq: 64.0,
+            initialized_fit: false,
+            draft: ActiveDraft::None,
+            drag_op: None,
+        }
+    }
+}
+
+impl Canvas2DState {
+    pub fn fit_grid(&mut self, scene: &SceneConfig, rect: Rect) {
+        let gw = scene.grid.width_squares.max(1) as f32;
+        let gh = scene.grid.height_squares.max(1) as f32;
+        self.center_grid = Vec2::new(gw * 0.5, gh * 0.5);
+        let pad = 72.0_f32;
+        let zx = (rect.width() - pad).max(120.0) / gw;
+        let zy = (rect.height() - pad).max(120.0) / gh;
+        self.px_per_sq = zx.min(zy).clamp(18.0, 220.0);
+        self.initialized_fit = true;
+    }
+
+    pub fn cancel_draft(&mut self) {
+        self.draft = ActiveDraft::None;
+        self.drag_op = None;
+    }
+
+    fn grid_to_screen(&self, p: Vec2, rect: Rect) -> Pos2 {
+        let c = rect.center();
+        Pos2::new(
+            c.x + (p.x - self.center_grid.x) * self.px_per_sq,
+            c.y - (p.y - self.center_grid.y) * self.px_per_sq,
+        )
+    }
+
+    fn screen_to_grid(&self, pos: Pos2, rect: Rect) -> Vec2 {
+        let c = rect.center();
+        Vec2::new(
+            self.center_grid.x + (pos.x - c.x) / self.px_per_sq,
+            self.center_grid.y - (pos.y - c.y) / self.px_per_sq,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        scene: &mut SceneConfig,
+        tool: DrawTool,
+        polygon_mode: PolygonToolMode,
+        selected_ids: &mut Vec<u64>,
+        ref_tex: Option<(&egui::TextureHandle, u32, u32)>,
+        undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
+    ) -> Canvas2DAction {
+        let (rect, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+
+        if !self.initialized_fit && rect.width() > 20.0 && rect.height() > 20.0 {
+            self.fit_grid(scene, rect);
+        }
+
+        let mut action = Canvas2DAction::None;
+
+        // Zoom around mouse cursor
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.01 {
+                let hover_pos = ui.input(|i| i.pointer.hover_pos()).unwrap_or(rect.center());
+                let before_grid = self.screen_to_grid(hover_pos, rect);
+                let factor = (1.0 + scroll * 0.0022).clamp(0.75, 1.35);
+                self.px_per_sq = (self.px_per_sq * factor).clamp(16.0, 260.0);
+                let after_grid = self.screen_to_grid(hover_pos, rect);
+                self.center_grid += before_grid - after_grid;
+            }
+        }
+
+        // Pan with Middle-drag, or Right-drag when not placing multi-click polyline/polygon points
+        let is_multi_click_draft = matches!(self.draft, ActiveDraft::Polyline { .. });
+        if response.dragged_by(egui::PointerButton::Middle)
+            || (!is_multi_click_draft && response.dragged_by(egui::PointerButton::Secondary))
+        {
+            let delta = response.drag_delta();
+            self.center_grid.x -= delta.x / self.px_per_sq;
+            self.center_grid.y += delta.y / self.px_per_sq;
+        }
+
+        // Keyboard shortcuts during active draft
+        if !ui.ctx().wants_keyboard_input() {
+            let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc_pressed && !matches!(self.draft, ActiveDraft::None) {
+                self.draft = ActiveDraft::None;
+                action = Canvas2DAction::SceneModified {
+                    status: Some("Cancelled drawing.".into()),
+                };
+            } else if enter_pressed {
+                if let Some(a) = self.commit_polyline_draft(scene, selected_ids, undo_snapshot_cb) {
+                    action = a;
+                }
+            }
+        }
+
+        let pointer_pos = response
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.hover_pos()));
+        let world_raw = pointer_pos.map(|p| self.screen_to_grid(p, rect));
+        let world_snapped = world_raw.map(|w| snap_point(w, scene.grid.snap_increment));
+
+        // Handle tool interactions
+        if let (Some(p_screen), Some(w_raw), Some(w_snap)) =
+            (pointer_pos, world_raw, world_snapped)
+        {
+            match tool {
+                DrawTool::Select => {
+                    let a = self.handle_select_tool(
+                        ui,
+                        &response,
+                        rect,
+                        p_screen,
+                        w_raw,
+                        w_snap,
+                        scene,
+                        selected_ids,
+                        undo_snapshot_cb,
+                    );
+                    if !matches!(a, Canvas2DAction::None) {
+                        action = a;
+                    }
+                }
+                DrawTool::StraightLine => {
+                    let a = self.handle_polyline_tool(
+                        &response,
+                        w_snap,
+                        false,
+                        scene,
+                        selected_ids,
+                        undo_snapshot_cb,
+                    );
+                    if !matches!(a, Canvas2DAction::None) {
+                        action = a;
+                    }
+                }
+                DrawTool::Polygon => match polygon_mode {
+                    PolygonToolMode::FreeClick => {
+                        let a = self.handle_polyline_tool(
+                            &response,
+                            w_snap,
+                            true,
+                            scene,
+                            selected_ids,
+                            undo_snapshot_cb,
+                        );
+                        if !matches!(a, Canvas2DAction::None) {
+                            action = a;
+                        }
+                    }
+                    PolygonToolMode::Regular { sides } => {
+                        let a = self.handle_regular_poly_tool(
+                            &response,
+                            w_raw,
+                            w_snap,
+                            sides,
+                            scene,
+                            selected_ids,
+                            undo_snapshot_cb,
+                        );
+                        if !matches!(a, Canvas2DAction::None) {
+                            action = a;
+                        }
+                    }
+                },
+                DrawTool::Freehand => {
+                    let a = self.handle_freehand_tool(
+                        &response,
+                        w_raw,
+                        scene,
+                        selected_ids,
+                        undo_snapshot_cb,
+                    );
+                    if !matches!(a, Canvas2DAction::None) {
+                        action = a;
+                    }
+                }
+                DrawTool::Rectangle => {
+                    let a = self.handle_rectangle_tool(
+                        &response,
+                        w_snap,
+                        scene,
+                        selected_ids,
+                        undo_snapshot_cb,
+                    );
+                    if !matches!(a, Canvas2DAction::None) {
+                        action = a;
+                    }
+                }
+                DrawTool::Circle => {
+                    let a = self.handle_circle_tool(
+                        &response,
+                        w_raw,
+                        w_snap,
+                        scene,
+                        selected_ids,
+                        undo_snapshot_cb,
+                    );
+                    if !matches!(a, Canvas2DAction::None) {
+                        action = a;
+                    }
+                }
+            }
+        }
+
+        // Draw everything
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(24, 27, 34));
+        self.draw_grid(&painter, rect, scene, ref_tex);
+        self.draw_objects(&painter, rect, scene, selected_ids);
+        self.draw_draft_and_cursor(&painter, rect, scene, tool, world_snapped, world_raw);
+
+        action
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_select_tool(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        rect: Rect,
+        p_screen: Pos2,
+        w_raw: Vec2,
+        _w_snap: Vec2,
+        scene: &mut SceneConfig,
+        selected_ids: &mut Vec<u64>,
+        undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
+    ) -> Canvas2DAction {
+        let mut action = Canvas2DAction::None;
+        let shift_or_ctrl = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+
+        if response.drag_started_by(egui::PointerButton::Primary) || response.clicked() {
+            let press_pos = ui
+                .input(|i| i.pointer.press_origin())
+                .unwrap_or(p_screen);
+            let press_world = self.screen_to_grid(press_pos, rect);
+
+            // First check handles when a single object is selected
+            let mut started_handle = false;
+            if selected_ids.len() == 1 && !shift_or_ctrl {
+                let sel_id = selected_ids[0];
+                if let Some(obj) = scene.objects.iter().find(|o| o.id == sel_id && o.visible) {
+                    if let Some(op) = self.find_handle_hit(obj, press_pos, rect) {
+                        self.drag_op = Some(op);
+                        started_handle = true;
+                    }
+                }
+            }
+
+            if !started_handle {
+                let tol = (12.0 / self.px_per_sq).max(0.18);
+                let hit_id = scene
+                    .objects
+                    .iter()
+                    .rev()
+                    .find(|o| o.visible && hit_test_object(press_world, o, tol))
+                    .map(|o| o.id);
+
+                if response.clicked() {
+                    match hit_id {
+                        Some(id) => {
+                            if shift_or_ctrl {
+                                if let Some(pos) = selected_ids.iter().position(|&x| x == id) {
+                                    selected_ids.remove(pos);
+                                } else {
+                                    selected_ids.push(id);
+                                }
+                            } else {
+                                *selected_ids = vec![id];
+                            }
+                        }
+                        None => {
+                            if !shift_or_ctrl {
+                                selected_ids.clear();
+                            }
+                        }
+                    }
+                    action = Canvas2DAction::SelectionChanged;
+                } else if response.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(id) = hit_id {
+                        if !selected_ids.contains(&id) {
+                            if shift_or_ctrl {
+                                selected_ids.push(id);
+                            } else {
+                                *selected_ids = vec![id];
+                            }
+                            action = Canvas2DAction::SelectionChanged;
+                        }
+                        self.drag_op = Some(DragOperation::MoveObjects {
+                            obj_ids: selected_ids.clone(),
+                            start_world: press_world,
+                            last_applied_delta: Vec2::ZERO,
+                            undo_pushed: false,
+                        });
+                    } else {
+                        self.drag_op = Some(DragOperation::MarqueeSelect {
+                            start_world: press_world,
+                            current_world: press_world,
+                            additive: shift_or_ctrl,
+                        });
+                    }
+                }
+            }
+        }
+
+        if response.dragged_by(egui::PointerButton::Primary) {
+            let snap = scene.grid.snap_increment;
+            let snapped_w = snap_point(w_raw, snap);
+            if let Some(op) = &mut self.drag_op {
+                match op {
+                    DragOperation::MoveObjects {
+                        obj_ids,
+                        start_world,
+                        last_applied_delta,
+                        undo_pushed,
+                    } => {
+                        let total_delta = snap_point(w_raw - *start_world, snap);
+                        let step = total_delta - *last_applied_delta;
+                        if step.length_squared() > 1e-6 {
+                            if !*undo_pushed {
+                                undo_snapshot_cb(scene);
+                                *undo_pushed = true;
+                            }
+                            for obj in scene.objects.iter_mut() {
+                                if obj_ids.contains(&obj.id) {
+                                    translate_object(obj, step);
+                                }
+                            }
+                            *last_applied_delta = total_delta;
+                            action = Canvas2DAction::SceneModified { status: None };
+                        }
+                    }
+                    DragOperation::MoveVertex {
+                        obj_id,
+                        vertex_idx,
+                        undo_pushed,
+                    } => {
+                        if !*undo_pushed {
+                            undo_snapshot_cb(scene);
+                            *undo_pushed = true;
+                        }
+                        if let Some(obj) = scene.objects.iter_mut().find(|o| o.id == *obj_id) {
+                            match &mut obj.kind {
+                                ShapeKind::StraightPolyline { points, .. }
+                                | ShapeKind::FreehandSquiggle { points, .. } => {
+                                    if let Some(pt) = points.get_mut(*vertex_idx) {
+                                        *pt = snapped_w.to_array();
+                                    }
+                                }
+                                ShapeKind::Polygon {
+                                    points,
+                                    regular_info,
+                                } => {
+                                    *regular_info = None;
+                                    if let Some(pt) = points.get_mut(*vertex_idx) {
+                                        *pt = snapped_w.to_array();
+                                    }
+                                }
+                                _ => {}
+                            }
+                            action = Canvas2DAction::SceneModified {
+                                status: None,
+                            };
+                        }
+                    }
+                    DragOperation::ResizeRectCorner {
+                        obj_id,
+                        corner_idx,
+                        undo_pushed,
+                    } => {
+                        if !*undo_pushed {
+                            undo_snapshot_cb(scene);
+                            *undo_pushed = true;
+                        }
+                        if let Some(obj) = scene.objects.iter_mut().find(|o| o.id == *obj_id) {
+                            if let ShapeKind::Rectangle { min, max } = &mut obj.kind {
+                                match *corner_idx {
+                                    0 => {
+                                        min[0] = snapped_w.x;
+                                        min[1] = snapped_w.y;
+                                    }
+                                    1 => {
+                                        max[0] = snapped_w.x;
+                                        min[1] = snapped_w.y;
+                                    }
+                                    2 => {
+                                        max[0] = snapped_w.x;
+                                        max[1] = snapped_w.y;
+                                    }
+                                    _ => {
+                                        min[0] = snapped_w.x;
+                                        max[1] = snapped_w.y;
+                                    }
+                                }
+                                let x0 = min[0].min(max[0]);
+                                let x1 = min[0].max(max[0]);
+                                let y0 = min[1].min(max[1]);
+                                let y1 = min[1].max(max[1]);
+                                if (x1 - x0) >= 0.2 && (y1 - y0) >= 0.2 {
+                                    *min = [x0, y0];
+                                    *max = [x1, y1];
+                                }
+                            }
+                            action = Canvas2DAction::SceneModified {
+                                status: None,
+                            };
+                        }
+                    }
+                    DragOperation::ResizeCircleRadius {
+                        obj_id,
+                        undo_pushed,
+                    } => {
+                        if !*undo_pushed {
+                            undo_snapshot_cb(scene);
+                            *undo_pushed = true;
+                        }
+                        if let Some(obj) = scene.objects.iter_mut().find(|o| o.id == *obj_id) {
+                            if let ShapeKind::Circle { center, radius, .. } = &mut obj.kind {
+                                let c = Vec2::from_array(*center);
+                                let inc = if snap > 0.0 { snap } else { 0.05 };
+                                *radius = snap_scalar(c.distance(w_raw), inc).max(0.25);
+                            }
+                            action = Canvas2DAction::SceneModified {
+                                status: None,
+                            };
+                        }
+                    }
+                    DragOperation::MarqueeSelect { current_world, .. } => {
+                        *current_world = w_raw;
+                    }
+                }
+            }
+        }
+
+        if response.drag_stopped() {
+            if let Some(DragOperation::MarqueeSelect {
+                start_world,
+                current_world,
+                additive,
+            }) = self.drag_op.take()
+            {
+                let box_min = start_world.min(current_world);
+                let box_max = start_world.max(current_world);
+                if !additive {
+                    selected_ids.clear();
+                }
+                for obj in &scene.objects {
+                    if !obj.visible {
+                        continue;
+                    }
+                    if let Some((bmin, bmax)) = object_bounds_grid(obj) {
+                        let overlaps = bmax.x >= box_min.x
+                            && bmin.x <= box_max.x
+                            && bmax.y >= box_min.y
+                            && bmin.y <= box_max.y;
+                        if overlaps && !selected_ids.contains(&obj.id) {
+                            selected_ids.push(obj.id);
+                        }
+                    }
+                }
+                action = Canvas2DAction::SelectionChanged;
+            } else {
+                self.drag_op = None;
+            }
+        }
+
+        action
+    }
+
+    fn find_handle_hit(
+        &self,
+        obj: &VectorObject,
+        p_screen: Pos2,
+        rect: Rect,
+    ) -> Option<DragOperation> {
+        let hit_r = 9.0_f32;
+        match &obj.kind {
+            ShapeKind::StraightPolyline { points, .. }
+            | ShapeKind::FreehandSquiggle { points, .. }
+            | ShapeKind::Polygon { points, .. } => {
+                for (i, &p) in points.iter().enumerate() {
+                    let sp = self.grid_to_screen(Vec2::from_array(p), rect);
+                    if sp.distance(p_screen) <= hit_r {
+                        return Some(DragOperation::MoveVertex {
+                            obj_id: obj.id,
+                            vertex_idx: i,
+                            undo_pushed: false,
+                        });
+                    }
+                }
+            }
+            ShapeKind::Rectangle { min, max } => {
+                let corners = [
+                    Vec2::new(min[0], min[1]),
+                    Vec2::new(max[0], min[1]),
+                    Vec2::new(max[0], max[1]),
+                    Vec2::new(min[0], max[1]),
+                ];
+                for (i, &c) in corners.iter().enumerate() {
+                    if self.grid_to_screen(c, rect).distance(p_screen) <= hit_r {
+                        return Some(DragOperation::ResizeRectCorner {
+                            obj_id: obj.id,
+                            corner_idx: i,
+                            undo_pushed: false,
+                        });
+                    }
+                }
+            }
+            ShapeKind::Circle { center, radius, .. } => {
+                let c = Vec2::from_array(*center);
+                let handles = [
+                    c + Vec2::new(*radius, 0.0),
+                    c + Vec2::new(-*radius, 0.0),
+                    c + Vec2::new(0.0, *radius),
+                    c + Vec2::new(0.0, -*radius),
+                ];
+                for h in handles {
+                    if self.grid_to_screen(h, rect).distance(p_screen) <= hit_r {
+                        return Some(DragOperation::ResizeCircleRadius {
+                            obj_id: obj.id,
+                            undo_pushed: false,
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn handle_polyline_tool(
+        &mut self,
+        response: &egui::Response,
+        w_snap: Vec2,
+        is_polygon: bool,
+        scene: &mut SceneConfig,
+        selected_ids: &mut Vec<u64>,
+        undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
+    ) -> Canvas2DAction {
+        if response.double_clicked() || response.secondary_clicked() {
+            if let Some(a) = self.commit_polyline_draft(scene, selected_ids, undo_snapshot_cb) {
+                return a;
+            }
+            return Canvas2DAction::None;
+        }
+
+        if response.clicked_by(egui::PointerButton::Primary) {
+            match &mut self.draft {
+                ActiveDraft::Polyline { points, is_polygon: poly_flag }
+                    if *poly_flag == is_polygon =>
+                {
+                    if points.len() >= 3 && w_snap.distance(points[0]) < 0.25 {
+                        // Close shape!
+                        let pts: Vec<[f32; 2]> = points.iter().map(|p| p.to_array()).collect();
+                        self.draft = ActiveDraft::None;
+                        undo_snapshot_cb(scene);
+                        let id = if is_polygon {
+                            let n = scene.objects.len() + 1;
+                            scene.add_object(
+                                format!("Polygon {n}"),
+                                ShapeKind::Polygon {
+                                    points: pts,
+                                    regular_info: None,
+                                },
+                                crate::model::FillMode::Hollow,
+                            )
+                        } else {
+                            let n = scene.objects.len() + 1;
+                            scene.add_object(
+                                format!("Wall Loop {n}"),
+                                ShapeKind::StraightPolyline {
+                                    points: pts,
+                                    closed: true,
+                                },
+                                crate::model::FillMode::Hollow,
+                            )
+                        };
+                        *selected_ids = vec![id];
+                        return Canvas2DAction::SceneModified {
+                            status: Some("Created enclosed shape.".into()),
+                        };
+                    }
+                    if points.last().map_or(true, |last| last.distance(w_snap) > 0.02) {
+                        points.push(w_snap);
+                    }
+                }
+                _ => {
+                    self.draft = ActiveDraft::Polyline {
+                        points: vec![w_snap],
+                        is_polygon,
+                    };
+                }
+            }
+        }
+        Canvas2DAction::None
+    }
+
+    fn commit_polyline_draft(
+        &mut self,
+        scene: &mut SceneConfig,
+        selected_ids: &mut Vec<u64>,
+        undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
+    ) -> Option<Canvas2DAction> {
+        let draft = std::mem::replace(&mut self.draft, ActiveDraft::None);
+        if let ActiveDraft::Polyline { points, is_polygon } = draft {
+            if is_polygon {
+                if points.len() >= 3 {
+                    undo_snapshot_cb(scene);
+                    let pts: Vec<[f32; 2]> = points.iter().map(|p| p.to_array()).collect();
+                    let n = scene.objects.len() + 1;
+                    let id = scene.add_object(
+                        format!("Polygon {n}"),
+                        ShapeKind::Polygon {
+                            points: pts,
+                            regular_info: None,
+                        },
+                        crate::model::FillMode::Hollow,
+                    );
+                    *selected_ids = vec![id];
+                    return Some(Canvas2DAction::SceneModified {
+                        status: Some("Added Polygon.".into()),
+                    });
+                }
+            } else if points.len() >= 2 {
+                undo_snapshot_cb(scene);
+                let pts: Vec<[f32; 2]> = points.iter().map(|p| p.to_array()).collect();
+                let n = scene.objects.len() + 1;
+                let id = scene.add_object(
+                    format!("Wall Line {n}"),
+                    ShapeKind::StraightPolyline {
+                        points: pts,
+                        closed: false,
+                    },
+                    crate::model::FillMode::Hollow,
+                );
+                *selected_ids = vec![id];
+                return Some(Canvas2DAction::SceneModified {
+                    status: Some("Added Straight Wall Line.".into()),
+                });
+            }
+        } else {
+            self.draft = draft;
+        }
+        None
+    }
+
+    fn handle_freehand_tool(
+        &mut self,
+        response: &egui::Response,
+        w_raw: Vec2,
+        scene: &mut SceneConfig,
+        selected_ids: &mut Vec<u64>,
+        undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
+    ) -> Canvas2DAction {
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            let start = snap_point(w_raw, scene.grid.snap_increment);
+            self.draft = ActiveDraft::Freehand {
+                points: vec![start],
+            };
+        } else if response.dragged_by(egui::PointerButton::Primary) {
+            if let ActiveDraft::Freehand { points } = &mut self.draft {
+                if points.last().map_or(true, |last| last.distance(w_raw) >= 0.08) {
+                    points.push(w_raw);
+                }
+            }
+        } else if response.drag_stopped() {
+            let draft = std::mem::replace(&mut self.draft, ActiveDraft::None);
+            if let ActiveDraft::Freehand { points } = draft {
+                if points.len() >= 2 {
+                    let mut simp = rdp_simplify(&points, 0.045);
+                    if simp.len() >= 2 {
+                        let start = simp[0];
+                        let end = *simp.last().unwrap();
+                        let closed = simp.len() >= 4 && start.distance(end) <= 0.45;
+                        if closed {
+                            if start.distance(end) < 0.25 {
+                                simp.pop();
+                            }
+                        } else {
+                            let inc = scene.grid.snap_increment;
+                            simp[0] = snap_point(simp[0], inc);
+                            let last = simp.len() - 1;
+                            simp[last] = snap_point(simp[last], inc);
+                        }
+                        if (closed && simp.len() >= 3) || (!closed && simp.len() >= 2) {
+                            undo_snapshot_cb(scene);
+                            let pts: Vec<[f32; 2]> = simp.iter().map(|p| p.to_array()).collect();
+                            let n = scene.objects.len() + 1;
+                            let id = scene.add_object(
+                                format!("Freehand Wall {n}"),
+                                ShapeKind::FreehandSquiggle {
+                                    points: pts,
+                                    closed,
+                                    smooth_passes: 2,
+                                    snap_points: false,
+                                },
+                                crate::model::FillMode::Hollow,
+                            );
+                            *selected_ids = vec![id];
+                            return Canvas2DAction::SceneModified {
+                                status: Some(if closed {
+                                    "Added closed Freehand curve.".into()
+                                } else {
+                                    "Added Freehand squiggle wall.".into()
+                                }),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        Canvas2DAction::None
+    }
+
+    fn handle_rectangle_tool(
+        &mut self,
+        response: &egui::Response,
+        w_snap: Vec2,
+        scene: &mut SceneConfig,
+        selected_ids: &mut Vec<u64>,
+        undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
+    ) -> Canvas2DAction {
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            self.draft = ActiveDraft::Rectangle {
+                start: w_snap,
+                current: w_snap,
+            };
+        } else if response.dragged_by(egui::PointerButton::Primary) {
+            if let ActiveDraft::Rectangle { current, .. } = &mut self.draft {
+                *current = w_snap;
+            }
+        } else if response.drag_stopped() {
+            let draft = std::mem::replace(&mut self.draft, ActiveDraft::None);
+            if let ActiveDraft::Rectangle { start, current } = draft {
+                let min = [start.x.min(current.x), start.y.min(current.y)];
+                let max = [start.x.max(current.x), start.y.max(current.y)];
+                if (max[0] - min[0]) >= 0.2 && (max[1] - min[1]) >= 0.2 {
+                    undo_snapshot_cb(scene);
+                    let n = scene.objects.len() + 1;
+                    let id = scene.add_object(
+                        format!("Room {n}"),
+                        ShapeKind::Rectangle { min, max },
+                        crate::model::FillMode::Hollow,
+                    );
+                    *selected_ids = vec![id];
+                    return Canvas2DAction::SceneModified {
+                        status: Some("Added Rectangle.".into()),
+                    };
+                }
+            }
+        }
+        Canvas2DAction::None
+    }
+
+    fn handle_circle_tool(
+        &mut self,
+        response: &egui::Response,
+        w_raw: Vec2,
+        w_snap: Vec2,
+        scene: &mut SceneConfig,
+        selected_ids: &mut Vec<u64>,
+        undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
+    ) -> Canvas2DAction {
+        let inc = if scene.grid.snap_increment > 0.0 {
+            scene.grid.snap_increment
+        } else {
+            0.05
+        };
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            self.draft = ActiveDraft::Circle {
+                center: w_snap,
+                radius: inc,
+            };
+        } else if response.dragged_by(egui::PointerButton::Primary) {
+            if let ActiveDraft::Circle { center, radius } = &mut self.draft {
+                *radius = snap_scalar(center.distance(w_raw), inc).max(inc);
+            }
+        } else if response.drag_stopped() {
+            let draft = std::mem::replace(&mut self.draft, ActiveDraft::None);
+            if let ActiveDraft::Circle { center, radius } = draft {
+                if radius >= 0.2 {
+                    undo_snapshot_cb(scene);
+                    let n = scene.objects.len() + 1;
+                    let id = scene.add_object(
+                        format!("Circle {n}"),
+                        ShapeKind::Circle {
+                            center: center.to_array(),
+                            radius,
+                            segments: 32,
+                        },
+                        crate::model::FillMode::Hollow,
+                    );
+                    *selected_ids = vec![id];
+                    return Canvas2DAction::SceneModified {
+                        status: Some("Added Circle.".into()),
+                    };
+                }
+            }
+        }
+        Canvas2DAction::None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_regular_poly_tool(
+        &mut self,
+        response: &egui::Response,
+        w_raw: Vec2,
+        w_snap: Vec2,
+        sides: u32,
+        scene: &mut SceneConfig,
+        selected_ids: &mut Vec<u64>,
+        undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
+    ) -> Canvas2DAction {
+        let inc = if scene.grid.snap_increment > 0.0 {
+            scene.grid.snap_increment
+        } else {
+            0.05
+        };
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            self.draft = ActiveDraft::RegularPolygon {
+                center: w_snap,
+                radius: inc,
+                rotation_rad: 0.0,
+                sides: sides.clamp(3, 12),
+            };
+        } else if response.dragged_by(egui::PointerButton::Primary) {
+            if let ActiveDraft::RegularPolygon {
+                center,
+                radius,
+                rotation_rad,
+                ..
+            } = &mut self.draft
+            {
+                let d = w_raw - *center;
+                *radius = snap_scalar(d.length(), inc).max(inc);
+                if d.length_squared() > 1e-4 {
+                    *rotation_rad = d.y.atan2(d.x);
+                }
+            }
+        } else if response.drag_stopped() {
+            let draft = std::mem::replace(&mut self.draft, ActiveDraft::None);
+            if let ActiveDraft::RegularPolygon {
+                center,
+                radius,
+                rotation_rad,
+                sides,
+            } = draft
+            {
+                if radius >= 0.2 {
+                    undo_snapshot_cb(scene);
+                    let info = RegularPolyInfo {
+                        center: center.to_array(),
+                        radius,
+                        sides,
+                        rotation_rad,
+                    };
+                    let points = info.compute_points();
+                    let n = scene.objects.len() + 1;
+                    let id = scene.add_object(
+                        format!("{sides}-Gon {n}"),
+                        ShapeKind::Polygon {
+                            points,
+                            regular_info: Some(info),
+                        },
+                        crate::model::FillMode::Hollow,
+                    );
+                    *selected_ids = vec![id];
+                    return Canvas2DAction::SceneModified {
+                        status: Some(format!("Added {sides}-sided Polygon.")),
+                    };
+                }
+            }
+        }
+        Canvas2DAction::None
+    }
+
+    fn draw_grid(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        scene: &SceneConfig,
+        ref_tex: Option<(&egui::TextureHandle, u32, u32)>,
+    ) {
+        let gw = scene.grid.width_squares as f32;
+        let gh = scene.grid.height_squares as f32;
+
+        let p_bl = self.grid_to_screen(Vec2::new(0.0, 0.0), rect);
+        let p_tr = self.grid_to_screen(Vec2::new(gw, gh), rect);
+        let board_rect = Rect::from_two_pos(
+            Pos2::new(p_bl.x, p_tr.y),
+            Pos2::new(p_tr.x, p_bl.y),
+        );
+        painter.rect_filled(board_rect, 0.0, Color32::from_rgb(30, 35, 46));
+
+        // Optional 2D Battlemap Reference Image beneath grid lines & walls
+        if scene.reference_image.visible && scene.reference_image.show_in_2d {
+            if let Some((tex, iw, ih)) = ref_tex {
+                let (gmin, gmax) = scene.reference_image.world_bounds_grid(&scene.grid, iw, ih);
+                let p_min = self.grid_to_screen(Vec2::from_array(gmin), rect);
+                let p_max = self.grid_to_screen(Vec2::from_array(gmax), rect);
+                let img_rect = Rect::from_two_pos(
+                    Pos2::new(p_min.x, p_max.y),
+                    Pos2::new(p_max.x, p_min.y),
+                );
+                let alpha = (scene.reference_image.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                painter.image(
+                    tex.id(),
+                    img_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+                );
+            }
+        }
+
+        let minor_stroke = Stroke::new(1.0_f32, Color32::from_rgb(39, 46, 59));
+        let major_stroke = Stroke::new(1.0_f32, Color32::from_rgb(58, 70, 92));
+        let border_stroke = Stroke::new(1.8_f32, Color32::from_rgb(95, 138, 196));
+
+        if self.px_per_sq >= 28.0 {
+            for ix in 1..(scene.grid.width_squares * 4) {
+                if ix % 4 == 0 {
+                    continue;
+                }
+                let x = ix as f32 * 0.25;
+                let a = self.grid_to_screen(Vec2::new(x, 0.0), rect);
+                let b = self.grid_to_screen(Vec2::new(x, gh), rect);
+                painter.line_segment([a, b], minor_stroke);
+            }
+            for iy in 1..(scene.grid.height_squares * 4) {
+                if iy % 4 == 0 {
+                    continue;
+                }
+                let y = iy as f32 * 0.25;
+                let a = self.grid_to_screen(Vec2::new(0.0, y), rect);
+                let b = self.grid_to_screen(Vec2::new(gw, y), rect);
+                painter.line_segment([a, b], minor_stroke);
+            }
+        }
+
+        for ix in 1..scene.grid.width_squares {
+            let x = ix as f32;
+            let a = self.grid_to_screen(Vec2::new(x, 0.0), rect);
+            let b = self.grid_to_screen(Vec2::new(x, gh), rect);
+            painter.line_segment([a, b], major_stroke);
+        }
+        for iy in 1..scene.grid.height_squares {
+            let y = iy as f32;
+            let a = self.grid_to_screen(Vec2::new(0.0, y), rect);
+            let b = self.grid_to_screen(Vec2::new(gw, y), rect);
+            painter.line_segment([a, b], major_stroke);
+        }
+
+        painter.rect_stroke(board_rect, 0.0, border_stroke);
+
+        // Axis labels (inches)
+        let label_col = Color32::from_rgb(138, 152, 176);
+        let sq_in = scene.grid.square_size_in;
+        for ix in 0..=scene.grid.width_squares {
+            let p = self.grid_to_screen(Vec2::new(ix as f32, 0.0), rect);
+            painter.text(
+                p + EguiVec2::new(0.0, 6.0),
+                Align2::CENTER_TOP,
+                format!("{:.0}\"", ix as f32 * sq_in),
+                FontId::proportional(11.0),
+                label_col,
+            );
+        }
+        for iy in 0..=scene.grid.height_squares {
+            let p = self.grid_to_screen(Vec2::new(0.0, iy as f32), rect);
+            painter.text(
+                p + EguiVec2::new(-6.0, 0.0),
+                Align2::RIGHT_CENTER,
+                format!("{:.0}\"", iy as f32 * sq_in),
+                FontId::proportional(11.0),
+                label_col,
+            );
+        }
+    }
+
+    fn draw_objects(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        scene: &SceneConfig,
+        selected_ids: &[u64],
+    ) {
+        let sq_mm = scene.grid.square_size_mm().max(1.0);
+        let show_handles = selected_ids.len() == 1;
+
+        for obj in &scene.objects {
+            if !obj.visible {
+                continue;
+            }
+            let is_sel = selected_ids.contains(&obj.id);
+
+            // 1. Draw exact wall footprint fill & outline
+            if let Some(fp) = build_shape_footprint(obj, &scene.grid, &scene.wall) {
+                let fill_col = if is_sel {
+                    Color32::from_rgba_unmultiplied(105, 195, 255, 78)
+                } else {
+                    Color32::from_rgba_unmultiplied(92, 138, 196, 52)
+                };
+                self.paint_footprint_fill(painter, rect, &fp.outer_ccw, &fp.holes_cw, sq_mm, fill_col);
+
+                let wall_outline_col = if is_sel {
+                    Color32::from_rgb(130, 215, 255)
+                } else {
+                    Color32::from_rgb(95, 130, 175)
+                };
+                let wall_stroke = Stroke::new(1.1_f32, wall_outline_col);
+                let outer_screen: Vec<Pos2> = fp
+                    .outer_ccw
+                    .iter()
+                    .map(|p| self.grid_to_screen(*p / sq_mm, rect))
+                    .collect();
+                painter.add(egui::Shape::closed_line(outer_screen, wall_stroke));
+                for hole in &fp.holes_cw {
+                    let hole_screen: Vec<Pos2> = hole
+                        .iter()
+                        .map(|p| self.grid_to_screen(*p / sq_mm, rect))
+                        .collect();
+                    painter.add(egui::Shape::closed_line(hole_screen, wall_stroke));
+                }
+            }
+
+            // 2. Draw vector centerline (distinguishing Straight/Shapes vs Freehand)
+            let (pts, closed, is_freehand) = shape_centerline_points_grid(&obj.kind);
+            if pts.len() >= 2 {
+                let screen_pts: Vec<Pos2> =
+                    pts.iter().map(|&p| self.grid_to_screen(p, rect)).collect();
+                let line_col = if is_sel {
+                    Color32::WHITE
+                } else if is_freehand {
+                    Color32::from_rgb(242, 193, 90)
+                } else {
+                    Color32::from_rgb(107, 200, 255)
+                };
+                let width = if is_sel { 2.4_f32 } else { 1.8_f32 };
+                if closed {
+                    painter.add(egui::Shape::closed_line(screen_pts, Stroke::new(width, line_col)));
+                } else {
+                    painter.add(egui::Shape::line(screen_pts, Stroke::new(width, line_col)));
+                }
+            }
+
+            // 3. Draw Hollow / Filled badge on enclosed objects
+            if obj.kind.is_enclosed() && !pts.is_empty() {
+                let centroid = pts.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / pts.len() as f32;
+                let c_pos = self.grid_to_screen(centroid, rect);
+                painter.text(
+                    c_pos,
+                    Align2::CENTER_CENTER,
+                    obj.fill_mode.badge(),
+                    FontId::proportional(11.0),
+                    if is_sel {
+                        Color32::from_rgb(245, 214, 112)
+                    } else {
+                        Color32::from_rgb(180, 195, 220)
+                    },
+                );
+            }
+
+            // 4. Draw draggable handles on single selected object
+            if is_sel && show_handles {
+                let handle_fill = Color32::from_rgb(245, 214, 112);
+                let handle_stroke = Stroke::new(1.3_f32, Color32::from_rgb(20, 24, 32));
+                match &obj.kind {
+                    ShapeKind::StraightPolyline { points, .. }
+                    | ShapeKind::Polygon { points, .. } => {
+                        for &p in points {
+                            let sp = self.grid_to_screen(Vec2::from_array(p), rect);
+                            let r = Rect::from_center_size(sp, EguiVec2::splat(8.0));
+                            painter.rect(r, 1.0, handle_fill, handle_stroke);
+                        }
+                    }
+                    ShapeKind::FreehandSquiggle { points, .. } => {
+                        for &p in points {
+                            let sp = self.grid_to_screen(Vec2::from_array(p), rect);
+                            painter.circle(sp, 4.0, handle_fill, handle_stroke);
+                        }
+                    }
+                    ShapeKind::Rectangle { min, max } => {
+                        let corners = [
+                            Vec2::new(min[0], min[1]),
+                            Vec2::new(max[0], min[1]),
+                            Vec2::new(max[0], max[1]),
+                            Vec2::new(min[0], max[1]),
+                        ];
+                        for c in corners {
+                            let sp = self.grid_to_screen(c, rect);
+                            let r = Rect::from_center_size(sp, EguiVec2::splat(8.5));
+                            painter.rect(r, 1.0, handle_fill, handle_stroke);
+                        }
+                    }
+                    ShapeKind::Circle { center, radius, .. } => {
+                        let c = Vec2::from_array(*center);
+                        let handles = [
+                            c + Vec2::new(*radius, 0.0),
+                            c + Vec2::new(-*radius, 0.0),
+                            c + Vec2::new(0.0, *radius),
+                            c + Vec2::new(0.0, -*radius),
+                        ];
+                        for h in handles {
+                            let sp = self.grid_to_screen(h, rect);
+                            painter.circle(sp, 4.5, handle_fill, handle_stroke);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn paint_footprint_fill(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        outer: &[Vec2],
+        holes: &[Vec<Vec2>],
+        sq_mm: f32,
+        color: Color32,
+    ) {
+        if outer.len() < 3 {
+            return;
+        }
+        let mut builder = Path::builder();
+        builder.begin(Point2D::new(outer[0].x, outer[0].y));
+        for p in &outer[1..] {
+            builder.line_to(Point2D::new(p.x, p.y));
+        }
+        builder.end(true);
+        for hole in holes {
+            if hole.len() >= 3 {
+                builder.begin(Point2D::new(hole[0].x, hole[0].y));
+                for p in &hole[1..] {
+                    builder.line_to(Point2D::new(p.x, p.y));
+                }
+                builder.end(true);
+            }
+        }
+        let path = builder.build();
+        let mut geom: VertexBuffers<Vec2, u32> = VertexBuffers::new();
+        let mut tess = FillTessellator::new();
+        let opts = FillOptions::default()
+            .with_fill_rule(FillRule::EvenOdd)
+            .with_tolerance(0.05);
+        if tess
+            .tessellate_path(
+                &path,
+                &opts,
+                &mut BuffersBuilder::new(&mut geom, |v: FillVertex| {
+                    let p = v.position();
+                    Vec2::new(p.x, p.y)
+                }),
+            )
+            .is_err()
+        {
+            return;
+        }
+        if geom.indices.is_empty() {
+            return;
+        }
+        let mut mesh = egui::Mesh::default();
+        for p in &geom.vertices {
+            mesh.colored_vertex(self.grid_to_screen(*p / sq_mm, rect), color);
+        }
+        mesh.indices.extend_from_slice(&geom.indices);
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
+    fn draw_draft_and_cursor(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        scene: &SceneConfig,
+        tool: DrawTool,
+        world_snapped: Option<Vec2>,
+        world_raw: Option<Vec2>,
+    ) {
+        let draft_stroke = Stroke::new(2.0_f32, Color32::from_rgb(125, 225, 255));
+        let sq_in = scene.grid.square_size_in;
+        let mut measure_label: Option<String> = None;
+
+        match &self.draft {
+            ActiveDraft::None => {}
+            ActiveDraft::Polyline { points, is_polygon: _ } => {
+                let mut screen_pts: Vec<Pos2> =
+                    points.iter().map(|&p| self.grid_to_screen(p, rect)).collect();
+                if let Some(ws) = world_snapped {
+                    if let Some(&last) = points.last() {
+                        let len = last.distance(ws);
+                        measure_label = Some(format!("{:.2}\"", len * sq_in));
+                    }
+                    screen_pts.push(self.grid_to_screen(ws, rect));
+                }
+                if screen_pts.len() >= 2 {
+                    painter.add(egui::Shape::line(screen_pts, draft_stroke));
+                }
+                for &p in points {
+                    painter.circle_filled(
+                        self.grid_to_screen(p, rect),
+                        4.0,
+                        Color32::from_rgb(245, 214, 112),
+                    );
+                }
+                if points.len() >= 3 {
+                    painter.circle_stroke(
+                        self.grid_to_screen(points[0], rect),
+                        8.0,
+                        Stroke::new(1.5_f32, Color32::from_rgb(120, 240, 160)),
+                    );
+                }
+            }
+            ActiveDraft::Freehand { points } => {
+                let screen_pts: Vec<Pos2> =
+                    points.iter().map(|&p| self.grid_to_screen(p, rect)).collect();
+                if screen_pts.len() >= 2 {
+                    painter.add(egui::Shape::line(
+                        screen_pts,
+                        Stroke::new(2.2_f32, Color32::from_rgb(242, 193, 90)),
+                    ));
+                }
+            }
+            ActiveDraft::Rectangle { start, current } => {
+                let a = self.grid_to_screen(*start, rect);
+                let b = self.grid_to_screen(*current, rect);
+                let r = Rect::from_two_pos(a, b);
+                painter.rect(
+                    r,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(105, 195, 255, 45),
+                    draft_stroke,
+                );
+                let w = (current.x - start.x).abs() * sq_in;
+                let h = (current.y - start.y).abs() * sq_in;
+                measure_label = Some(format!("{w:.2}\" × {h:.2}\""));
+            }
+            ActiveDraft::Circle { center, radius } => {
+                let c = self.grid_to_screen(*center, rect);
+                let r_px = *radius * self.px_per_sq;
+                painter.circle(
+                    c,
+                    r_px,
+                    Color32::from_rgba_unmultiplied(105, 195, 255, 45),
+                    draft_stroke,
+                );
+                measure_label = Some(format!("R {:.2}\"", *radius * sq_in));
+            }
+            ActiveDraft::RegularPolygon {
+                center,
+                radius,
+                rotation_rad,
+                sides,
+            } => {
+                let info = RegularPolyInfo {
+                    center: center.to_array(),
+                    radius: *radius,
+                    sides: *sides,
+                    rotation_rad: *rotation_rad,
+                };
+                let pts: Vec<Pos2> = info
+                    .compute_points()
+                    .into_iter()
+                    .map(|p| self.grid_to_screen(Vec2::from_array(p), rect))
+                    .collect();
+                painter.add(egui::Shape::closed_line(pts, draft_stroke));
+                measure_label = Some(format!("{sides}-gon R {:.2}\"", *radius * sq_in));
+            }
+        }
+
+        if let Some(DragOperation::MarqueeSelect {
+            start_world,
+            current_world,
+            ..
+        }) = &self.drag_op
+        {
+            let a = self.grid_to_screen(*start_world, rect);
+            let b = self.grid_to_screen(*current_world, rect);
+            let r = Rect::from_two_pos(a, b);
+            painter.rect(
+                r,
+                0.0,
+                Color32::from_rgba_unmultiplied(115, 200, 255, 36),
+                Stroke::new(1.4_f32, Color32::from_rgb(115, 200, 255)),
+            );
+        }
+
+        // Snap crosshair reticle
+        if tool != DrawTool::Select && tool != DrawTool::Freehand {
+            if let Some(ws) = world_snapped {
+                let sp = self.grid_to_screen(ws, rect);
+                if rect.contains(sp) {
+                    let cross_stroke = Stroke::new(1.2_f32, Color32::from_rgb(245, 214, 112));
+                    painter.line_segment(
+                        [sp - EguiVec2::new(7.0, 0.0), sp + EguiVec2::new(7.0, 0.0)],
+                        cross_stroke,
+                    );
+                    painter.line_segment(
+                        [sp - EguiVec2::new(0.0, 7.0), sp + EguiVec2::new(0.0, 7.0)],
+                        cross_stroke,
+                    );
+                    let coord = measure_label.unwrap_or_else(|| {
+                        format!("({:.2}\", {:.2}\")", ws.x * sq_in, ws.y * sq_in)
+                    });
+                    painter.text(
+                        sp + EguiVec2::new(10.0, -10.0),
+                        Align2::LEFT_BOTTOM,
+                        coord,
+                        FontId::proportional(11.5),
+                        Color32::from_rgb(245, 214, 112),
+                    );
+                }
+            }
+        } else if let (Some(raw), Some(label)) = (world_raw, measure_label) {
+            let sp = self.grid_to_screen(raw, rect);
+            painter.text(
+                sp + EguiVec2::new(10.0, -10.0),
+                Align2::LEFT_BOTTOM,
+                label,
+                FontId::proportional(11.5),
+                Color32::from_rgb(245, 214, 112),
+            );
+        }
+    }
+}

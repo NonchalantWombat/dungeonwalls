@@ -1,0 +1,693 @@
+use eframe::glow::{self, HasContext};
+use glam::{Mat4, Vec3};
+
+use crate::heightmap::ReferenceImageData;
+use crate::mesh_gen::{MeshVertex, WallMesh};
+use crate::model::GridConfig;
+
+#[derive(Debug, Clone, Copy)]
+pub struct RefPlaneQuad {
+    pub min_mm: [f32; 2],
+    pub max_mm: [f32; 2],
+    pub opacity: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OrbitCamera {
+    pub target: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+}
+
+impl Default for OrbitCamera {
+    fn default() -> Self {
+        Self::for_grid(203.2, 203.2, 50.8)
+    }
+}
+
+impl OrbitCamera {
+    pub fn for_grid(grid_w_mm: f32, grid_h_mm: f32, wall_h_mm: f32) -> Self {
+        let diag = (grid_w_mm * grid_w_mm + grid_h_mm * grid_h_mm).sqrt();
+        Self {
+            target: Vec3::new(grid_w_mm * 0.5, grid_h_mm * 0.5, wall_h_mm * 0.35),
+            yaw: 0.55,
+            pitch: 0.62,
+            distance: (diag * 1.15).clamp(80.0, 1500.0),
+        }
+    }
+
+    pub fn eye_position(&self) -> Vec3 {
+        let cp = self.pitch.cos();
+        self.target
+            + Vec3::new(
+                self.distance * cp * self.yaw.sin(),
+                -self.distance * cp * self.yaw.cos(),
+                self.distance * self.pitch.sin(),
+            )
+    }
+
+    pub fn view_matrix(&self) -> Mat4 {
+        Mat4::look_at_rh(self.eye_position(), self.target, Vec3::Z)
+    }
+
+    pub fn projection_matrix(&self, aspect: f32) -> Mat4 {
+        Mat4::perspective_rh_gl(40.0_f32.to_radians(), aspect.max(0.01), 1.0, 5000.0)
+    }
+
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        let eye = self.eye_position();
+        let forward = (self.target - eye).normalize_or_zero();
+        let right = forward.cross(Vec3::Z).normalize_or_zero();
+        let cam_up = right.cross(forward).normalize_or_zero();
+        let scale = self.distance * 0.0014;
+        self.target -= right * (dx * scale);
+        self.target += cam_up * (dy * scale);
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GridVertex {
+    pos: [f32; 3],
+    color: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RefVertex {
+    pos: [f32; 3],
+    uv: [f32; 2],
+}
+
+pub struct WallGlRenderer {
+    mesh_program: glow::Program,
+    mesh_vao: glow::VertexArray,
+    mesh_vbo: glow::Buffer,
+    mesh_ebo: glow::Buffer,
+    mesh_index_count: i32,
+    uploaded_mesh_gen: u64,
+
+    grid_program: glow::Program,
+    grid_vao: glow::VertexArray,
+    grid_vbo: glow::Buffer,
+    grid_vertex_count: i32,
+    uploaded_grid_gen: u64,
+
+    ref_program: glow::Program,
+    ref_vao: glow::VertexArray,
+    ref_vbo: glow::Buffer,
+    ref_tex: Option<glow::Texture>,
+    uploaded_ref_gen: u64,
+}
+
+impl WallGlRenderer {
+    pub fn new(gl: &glow::Context) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let shader_header = "#version 300 es\nprecision highp float;\n";
+        #[cfg(not(target_arch = "wasm32"))]
+        let shader_header = "#version 330 core\n";
+
+        let mesh_vert = format!(
+            r#"{shader_header}
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in float a_material_id;
+layout(location = 3) in float a_object_id;
+
+uniform mat4 u_mvp;
+uniform mat4 u_model;
+
+out vec3 v_world_pos;
+out vec3 v_normal;
+out float v_material_id;
+out float v_object_id;
+
+void main() {{
+    vec4 wp = u_model * vec4(a_pos, 1.0);
+    v_world_pos = wp.xyz;
+    v_normal = mat3(u_model) * a_normal;
+    v_material_id = a_material_id;
+    v_object_id = a_object_id;
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+}}
+"#
+        );
+
+        let mesh_frag = format!(
+            r#"{shader_header}
+in vec3 v_world_pos;
+in vec3 v_normal;
+in float v_material_id;
+in float v_object_id;
+
+uniform vec3 u_camera_pos;
+uniform vec3 u_wall_color;
+uniform vec3 u_top_color;
+uniform int u_selected_count;
+uniform float u_selected_ids[16];
+uniform float u_wireframe_tint;
+
+out vec4 o_color;
+
+void main() {{
+    vec3 N = normalize(v_normal);
+    vec3 V = normalize(u_camera_pos - v_world_pos);
+
+    vec3 base = u_wall_color;
+    if (v_material_id > 0.5 && v_material_id < 1.5) {{
+        base = u_top_color;
+    }} else if (v_material_id >= 1.5) {{
+        base = vec3(0.26, 0.29, 0.34);
+    }}
+
+    bool is_sel = false;
+    for (int i = 0; i < 16; i++) {{
+        if (i < u_selected_count && abs(v_object_id - u_selected_ids[i]) < 0.25) {{
+            is_sel = true;
+            break;
+        }}
+    }}
+    if (is_sel) {{
+        base = mix(base, vec3(0.35, 0.80, 1.0), 0.24);
+    }}
+
+    // 3-point studio lighting (Z-up)
+    vec3 L1 = normalize(vec3(0.55, -0.45, 0.85));
+    vec3 L2 = normalize(vec3(-0.75, 0.65, 0.35));
+    vec3 L3 = normalize(vec3(0.15, 0.40, -0.75));
+
+    float diff1 = max(dot(N, L1), 0.0);
+    float diff2 = max(dot(N, L2), 0.0) * 0.36;
+    float diff3 = max(dot(N, L3), 0.0) * 0.16;
+
+    vec3 H1 = normalize(L1 + V);
+    float spec = pow(max(dot(N, H1), 0.0), 36.0) * 0.18;
+
+    vec3 color = base * (0.25 + diff1 * 0.78 + diff2 + diff3) + vec3(spec);
+
+    if (u_wireframe_tint > 0.5) {{
+        color = vec3(0.92, 0.96, 1.0);
+    }}
+
+    o_color = vec4(color, 1.0);
+}}
+"#
+        );
+
+        let grid_vert = format!(
+            r#"{shader_header}
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_color;
+
+uniform mat4 u_mvp;
+out vec3 v_color;
+
+void main() {{
+    v_color = a_color;
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+}}
+"#
+        );
+
+        let grid_frag = format!(
+            r#"{shader_header}
+in vec3 v_color;
+out vec4 o_color;
+
+void main() {{
+    o_color = vec4(v_color, 1.0);
+}}
+"#
+        );
+
+        let ref_vert = format!(
+            r#"{shader_header}
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec2 a_uv;
+
+uniform mat4 u_mvp;
+out vec2 v_uv;
+
+void main() {{
+    v_uv = a_uv;
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+}}
+"#
+        );
+
+        let ref_frag = format!(
+            r#"{shader_header}
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform float u_opacity;
+out vec4 o_color;
+
+void main() {{
+    vec4 c = texture(u_tex, v_uv);
+    o_color = vec4(c.rgb, c.a * u_opacity);
+}}
+"#
+        );
+
+        unsafe {
+            let mesh_program = link_program(gl, &mesh_vert, &mesh_frag);
+            let mesh_vao = gl.create_vertex_array().expect("Cannot create mesh VAO");
+            let mesh_vbo = gl.create_buffer().expect("Cannot create mesh VBO");
+            let mesh_ebo = gl.create_buffer().expect("Cannot create mesh EBO");
+
+            gl.bind_vertex_array(Some(mesh_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(mesh_vbo));
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(mesh_ebo));
+
+            let stride = std::mem::size_of::<MeshVertex>() as i32;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
+            gl.enable_vertex_attrib_array(2);
+            gl.vertex_attrib_pointer_f32(2, 1, glow::FLOAT, false, stride, 24);
+            gl.enable_vertex_attrib_array(3);
+            gl.vertex_attrib_pointer_f32(3, 1, glow::FLOAT, false, stride, 28);
+            gl.bind_vertex_array(None);
+
+            let grid_program = link_program(gl, &grid_vert, &grid_frag);
+            let grid_vao = gl.create_vertex_array().expect("Cannot create grid VAO");
+            let grid_vbo = gl.create_buffer().expect("Cannot create grid VBO");
+
+            gl.bind_vertex_array(Some(grid_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(grid_vbo));
+            let g_stride = std::mem::size_of::<GridVertex>() as i32;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, g_stride, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, g_stride, 12);
+            gl.bind_vertex_array(None);
+
+            let ref_program = link_program(gl, &ref_vert, &ref_frag);
+            let ref_vao = gl.create_vertex_array().expect("Cannot create ref VAO");
+            let ref_vbo = gl.create_buffer().expect("Cannot create ref VBO");
+
+            gl.bind_vertex_array(Some(ref_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(ref_vbo));
+            let r_stride = std::mem::size_of::<RefVertex>() as i32;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, r_stride, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, r_stride, 12);
+            gl.bind_vertex_array(None);
+
+            Self {
+                mesh_program,
+                mesh_vao,
+                mesh_vbo,
+                mesh_ebo,
+                mesh_index_count: 0,
+                uploaded_mesh_gen: 0,
+                grid_program,
+                grid_vao,
+                grid_vbo,
+                grid_vertex_count: 0,
+                uploaded_grid_gen: 0,
+                ref_program,
+                ref_vao,
+                ref_vbo,
+                ref_tex: None,
+                uploaded_ref_gen: 0,
+            }
+        }
+    }
+
+    pub fn upload_mesh_if_needed(&mut self, gl: &glow::Context, mesh: &WallMesh, generation: u64) {
+        if self.uploaded_mesh_gen == generation {
+            return;
+        }
+        unsafe {
+            gl.bind_vertex_array(Some(self.mesh_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.mesh_vbo));
+            let v_bytes = std::slice::from_raw_parts(
+                mesh.vertices.as_ptr() as *const u8,
+                mesh.vertices.len() * std::mem::size_of::<MeshVertex>(),
+            );
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, v_bytes, glow::DYNAMIC_DRAW);
+
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.mesh_ebo));
+            let i_bytes = std::slice::from_raw_parts(
+                mesh.indices.as_ptr() as *const u8,
+                mesh.indices.len() * std::mem::size_of::<u32>(),
+            );
+            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, i_bytes, glow::DYNAMIC_DRAW);
+
+            gl.bind_vertex_array(None);
+        }
+        self.mesh_index_count = mesh.indices.len() as i32;
+        self.uploaded_mesh_gen = generation;
+    }
+
+    pub fn upload_grid_if_needed(
+        &mut self,
+        gl: &glow::Context,
+        grid: &GridConfig,
+        generation: u64,
+    ) {
+        if self.uploaded_grid_gen == generation {
+            return;
+        }
+        let sq = grid.square_size_mm();
+        let w = grid.width_mm();
+        let h = grid.height_mm();
+        let mut verts: Vec<GridVertex> = Vec::new();
+
+        let minor_col = [0.18, 0.21, 0.27];
+        let major_col = [0.30, 0.36, 0.46];
+        let border_col = [0.46, 0.65, 0.88];
+
+        let sub_x = grid.width_squares * 4;
+        for i in 1..sub_x {
+            if i % 4 == 0 {
+                continue;
+            }
+            let x = (i as f32 * 0.25) * sq;
+            verts.push(GridVertex {
+                pos: [x, 0.0, 0.0],
+                color: minor_col,
+            });
+            verts.push(GridVertex {
+                pos: [x, h, 0.0],
+                color: minor_col,
+            });
+        }
+        let sub_y = grid.height_squares * 4;
+        for j in 1..sub_y {
+            if j % 4 == 0 {
+                continue;
+            }
+            let y = (j as f32 * 0.25) * sq;
+            verts.push(GridVertex {
+                pos: [0.0, y, 0.0],
+                color: minor_col,
+            });
+            verts.push(GridVertex {
+                pos: [w, y, 0.0],
+                color: minor_col,
+            });
+        }
+
+        for i in 1..grid.width_squares {
+            let x = i as f32 * sq;
+            verts.push(GridVertex {
+                pos: [x, 0.0, 0.02],
+                color: major_col,
+            });
+            verts.push(GridVertex {
+                pos: [x, h, 0.02],
+                color: major_col,
+            });
+        }
+        for j in 1..grid.height_squares {
+            let y = j as f32 * sq;
+            verts.push(GridVertex {
+                pos: [0.0, y, 0.02],
+                color: major_col,
+            });
+            verts.push(GridVertex {
+                pos: [w, y, 0.02],
+                color: major_col,
+            });
+        }
+
+        // Border rectangle slightly above Z=0
+        let border_pts = [
+            ([0.0, 0.0, 0.04], [w, 0.0, 0.04]),
+            ([w, 0.0, 0.04], [w, h, 0.04]),
+            ([w, h, 0.04], [0.0, h, 0.04]),
+            ([0.0, h, 0.04], [0.0, 0.0, 0.04]),
+        ];
+        for (a, b) in border_pts {
+            verts.push(GridVertex {
+                pos: a,
+                color: border_col,
+            });
+            verts.push(GridVertex {
+                pos: b,
+                color: border_col,
+            });
+        }
+
+        unsafe {
+            gl.bind_vertex_array(Some(self.grid_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.grid_vbo));
+            let bytes = std::slice::from_raw_parts(
+                verts.as_ptr() as *const u8,
+                verts.len() * std::mem::size_of::<GridVertex>(),
+            );
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::DYNAMIC_DRAW);
+            gl.bind_vertex_array(None);
+        }
+        self.grid_vertex_count = verts.len() as i32;
+        self.uploaded_grid_gen = generation;
+    }
+
+    pub fn upload_reference_image_if_needed(
+        &mut self,
+        gl: &glow::Context,
+        img: Option<&ReferenceImageData>,
+        generation: u64,
+    ) {
+        if self.uploaded_ref_gen == generation {
+            return;
+        }
+        unsafe {
+            match img {
+                None => {
+                    if let Some(tex) = self.ref_tex.take() {
+                        gl.delete_texture(tex);
+                    }
+                }
+                Some(data) => {
+                    let tex = match self.ref_tex {
+                        Some(t) => t,
+                        None => {
+                            let t = gl.create_texture().expect("Cannot create reference texture");
+                            self.ref_tex = Some(t);
+                            t
+                        }
+                    };
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MIN_FILTER,
+                        glow::LINEAR as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MAG_FILTER,
+                        glow::LINEAR as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_WRAP_S,
+                        glow::CLAMP_TO_EDGE as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_WRAP_T,
+                        glow::CLAMP_TO_EDGE as i32,
+                    );
+                    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA8 as i32,
+                        data.width as i32,
+                        data.height as i32,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        Some(&data.rgba),
+                    );
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                }
+            }
+        }
+        self.uploaded_ref_gen = generation;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        &self,
+        gl: &glow::Context,
+        aspect: f32,
+        camera: OrbitCamera,
+        wall_color: [f32; 3],
+        top_color: [f32; 3],
+        selected_ids: &[u64],
+        ref_plane: Option<RefPlaneQuad>,
+        wireframe: bool,
+    ) {
+        let view = camera.view_matrix();
+        let proj = camera.projection_matrix(aspect);
+        let model = Mat4::IDENTITY;
+        let mvp = proj * view * model;
+        let eye = camera.eye_position();
+
+        unsafe {
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LESS);
+            gl.clear(glow::DEPTH_BUFFER_BIT);
+
+            // Draw optional 3D reference battlemap quad beneath the grid & walls
+            if let (Some(tex), Some(quad)) = (self.ref_tex, ref_plane) {
+                let z = -0.05_f32;
+                let [x0, y0] = quad.min_mm;
+                let [x1, y1] = quad.max_mm;
+                let verts = [
+                    RefVertex { pos: [x0, y0, z], uv: [0.0, 1.0] },
+                    RefVertex { pos: [x1, y0, z], uv: [1.0, 1.0] },
+                    RefVertex { pos: [x1, y1, z], uv: [1.0, 0.0] },
+                    RefVertex { pos: [x0, y0, z], uv: [0.0, 1.0] },
+                    RefVertex { pos: [x1, y1, z], uv: [1.0, 0.0] },
+                    RefVertex { pos: [x0, y1, z], uv: [0.0, 0.0] },
+                ];
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                gl.use_program(Some(self.ref_program));
+                gl.bind_vertex_array(Some(self.ref_vao));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.ref_vbo));
+                let bytes = std::slice::from_raw_parts(
+                    verts.as_ptr() as *const u8,
+                    std::mem::size_of_val(&verts),
+                );
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::DYNAMIC_DRAW);
+
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+
+                let loc_mvp = gl.get_uniform_location(self.ref_program, "u_mvp");
+                let loc_tex = gl.get_uniform_location(self.ref_program, "u_tex");
+                let loc_op = gl.get_uniform_location(self.ref_program, "u_opacity");
+                gl.uniform_matrix_4_f32_slice(loc_mvp.as_ref(), false, mvp.as_ref());
+                gl.uniform_1_i32(loc_tex.as_ref(), 0);
+                gl.uniform_1_f32(loc_op.as_ref(), quad.opacity.clamp(0.0, 1.0));
+
+                gl.draw_arrays(glow::TRIANGLES, 0, 6);
+
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.bind_vertex_array(None);
+                gl.disable(glow::BLEND);
+            }
+
+            // Draw build plate floor grid
+            if self.grid_vertex_count > 0 {
+                gl.use_program(Some(self.grid_program));
+                gl.bind_vertex_array(Some(self.grid_vao));
+                let loc_mvp = gl.get_uniform_location(self.grid_program, "u_mvp");
+                gl.uniform_matrix_4_f32_slice(loc_mvp.as_ref(), false, mvp.as_ref());
+                gl.draw_arrays(glow::LINES, 0, self.grid_vertex_count);
+                gl.bind_vertex_array(None);
+            }
+
+            // Draw extruded 3D wall mesh
+            if self.mesh_index_count > 0 {
+                gl.enable(glow::CULL_FACE);
+                gl.cull_face(glow::BACK);
+
+                gl.use_program(Some(self.mesh_program));
+                gl.bind_vertex_array(Some(self.mesh_vao));
+
+                let loc_mvp = gl.get_uniform_location(self.mesh_program, "u_mvp");
+                let loc_model = gl.get_uniform_location(self.mesh_program, "u_model");
+                let loc_cam = gl.get_uniform_location(self.mesh_program, "u_camera_pos");
+                let loc_wall = gl.get_uniform_location(self.mesh_program, "u_wall_color");
+                let loc_top = gl.get_uniform_location(self.mesh_program, "u_top_color");
+                let loc_sel_cnt = gl.get_uniform_location(self.mesh_program, "u_selected_count");
+                let loc_sel_ids = gl.get_uniform_location(self.mesh_program, "u_selected_ids");
+                let loc_wire = gl.get_uniform_location(self.mesh_program, "u_wireframe_tint");
+
+                gl.uniform_matrix_4_f32_slice(loc_mvp.as_ref(), false, mvp.as_ref());
+                gl.uniform_matrix_4_f32_slice(loc_model.as_ref(), false, model.as_ref());
+                gl.uniform_3_f32(loc_cam.as_ref(), eye.x, eye.y, eye.z);
+                gl.uniform_3_f32(loc_wall.as_ref(), wall_color[0], wall_color[1], wall_color[2]);
+                gl.uniform_3_f32(loc_top.as_ref(), top_color[0], top_color[1], top_color[2]);
+
+                let mut sel_arr = [-1.0_f32; 16];
+                let count = selected_ids.len().min(16);
+                for (i, &id) in selected_ids.iter().take(count).enumerate() {
+                    sel_arr[i] = id as f32;
+                }
+                gl.uniform_1_i32(loc_sel_cnt.as_ref(), count as i32);
+                gl.uniform_1_f32_slice(loc_sel_ids.as_ref(), &sel_arr);
+                gl.uniform_1_f32(loc_wire.as_ref(), 0.0);
+
+                #[cfg(not(target_arch = "wasm32"))]
+                if wireframe {
+                    gl.polygon_mode(glow::FRONT_AND_BACK, glow::LINE);
+                    gl.uniform_1_f32(loc_wire.as_ref(), 1.0);
+                    gl.draw_elements(glow::TRIANGLES, self.mesh_index_count, glow::UNSIGNED_INT, 0);
+                    gl.polygon_mode(glow::FRONT_AND_BACK, glow::FILL);
+                } else {
+                    gl.draw_elements(glow::TRIANGLES, self.mesh_index_count, glow::UNSIGNED_INT, 0);
+                }
+
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = wireframe;
+                    gl.draw_elements(glow::TRIANGLES, self.mesh_index_count, glow::UNSIGNED_INT, 0);
+                }
+
+                gl.bind_vertex_array(None);
+                gl.disable(glow::CULL_FACE);
+            }
+
+            gl.use_program(None);
+            gl.disable(glow::DEPTH_TEST);
+        }
+    }
+
+    pub fn destroy(&self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_program(self.mesh_program);
+            gl.delete_vertex_array(self.mesh_vao);
+            gl.delete_buffer(self.mesh_vbo);
+            gl.delete_buffer(self.mesh_ebo);
+
+            gl.delete_program(self.grid_program);
+            gl.delete_vertex_array(self.grid_vao);
+            gl.delete_buffer(self.grid_vbo);
+
+            gl.delete_program(self.ref_program);
+            gl.delete_vertex_array(self.ref_vao);
+            gl.delete_buffer(self.ref_vbo);
+            if let Some(tex) = self.ref_tex {
+                gl.delete_texture(tex);
+            }
+        }
+    }
+}
+
+unsafe fn link_program(gl: &glow::Context, vert_src: &str, frag_src: &str) -> glow::Program {
+    let program = gl.create_program().expect("Cannot create GL program");
+    let vs = compile_shader(gl, glow::VERTEX_SHADER, vert_src);
+    let fs = compile_shader(gl, glow::FRAGMENT_SHADER, frag_src);
+    gl.attach_shader(program, vs);
+    gl.attach_shader(program, fs);
+    gl.link_program(program);
+    if !gl.get_program_link_status(program) {
+        panic!("Shader link failed: {}", gl.get_program_info_log(program));
+    }
+    gl.detach_shader(program, vs);
+    gl.detach_shader(program, fs);
+    gl.delete_shader(vs);
+    gl.delete_shader(fs);
+    program
+}
+
+unsafe fn compile_shader(gl: &glow::Context, shader_type: u32, src: &str) -> glow::Shader {
+    let shader = gl.create_shader(shader_type).expect("Cannot create shader");
+    gl.shader_source(shader, src);
+    gl.compile_shader(shader);
+    if !gl.get_shader_compile_status(shader) {
+        panic!("Shader compile failed: {}", gl.get_shader_info_log(shader));
+    }
+    shader
+}

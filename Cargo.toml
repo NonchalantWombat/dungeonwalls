@@ -1,0 +1,38 @@
+[package]
+name = "dungeonwalls"
+version = "1.0.0"
+edition = "2021"
+description = "Cross-platform 2D-to-3D tabletop dungeon wall and terrain generator with heightmap relief and STL export (Windows, Linux, WebAssembly)"
+license = "MIT OR Apache-2.0"
+homepage = "https://dungeonwalls.studio"
+repository = "https://github.com/NonchalantWombat/dungeonwalls"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+egui = "0.29"
+glam = { version = "0.29", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+lyon_tessellation = "1.0"
+lyon_path = "1.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp", "tga"] }
+rfd = "0.15"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+log = "0.4"
+
+# Native-only dependencies
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+env_logger = "0.11"
+
+# WebAssembly-only dependencies
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlAnchorElement", "Blob", "BlobPropertyBag", "Url"] }
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

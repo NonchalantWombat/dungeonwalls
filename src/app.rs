@@ -1,0 +1,2036 @@
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use eframe::egui;
+
+use crate::canvas_2d::{Canvas2DAction, Canvas2DState};
+use crate::export_zip::{build_scene_zip, sanitize_filename, StlFormat};
+use crate::geometry_2d::{merge_enclosed_objects, merge_open_lines, snap_scalar};
+use crate::heightmap::{Heightmap, ReferenceImageData};
+use crate::icon::draw_dungeonwalls_icon;
+use crate::mesh_gen::{build_scene_mesh, build_single_object_mesh, WallMesh};
+use crate::model::{
+    DrawTool, FillMode, PolygonToolMode, PresetTexture, SceneConfig, ShapeKind, TopStyle,
+    ViewMode, MM_PER_INCH,
+};
+use crate::stl::{to_ascii_stl, to_binary_stl};
+use crate::viewport::{OrbitCamera, RefPlaneQuad, WallGlRenderer};
+
+enum AsyncEvent {
+    LoadedImage { name: String, bytes: Vec<u8> },
+    LoadedReferenceImage { name: String, bytes: Vec<u8> },
+    LoadedScene(SceneConfig),
+    Status(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeKind {
+    EnclosedShapes,
+    OpenLines,
+}
+
+pub struct DungeonWallsApp {
+    scene: SceneConfig,
+    undo_stack: Vec<SceneConfig>,
+    redo_stack: Vec<SceneConfig>,
+
+    view_mode: ViewMode,
+    active_tool: DrawTool,
+    polygon_mode: PolygonToolMode,
+    selected_ids: Vec<u64>,
+
+    canvas_2d: Canvas2DState,
+    camera: OrbitCamera,
+    wireframe: bool,
+
+    custom_heightmap: Option<Heightmap>,
+    active_heightmap: Option<Heightmap>,
+    heightmap_preview_tex: Option<egui::TextureHandle>,
+
+    ref_image_data: Option<Arc<ReferenceImageData>>,
+    ref_image_tex: Option<egui::TextureHandle>,
+    ref_image_generation: u64,
+    dirty_ref_tex: bool,
+
+    mesh: Arc<WallMesh>,
+    mesh_generation: u64,
+    grid_generation: u64,
+    dirty_mesh: bool,
+    dirty_heightmap: bool,
+
+    show_export_zip_window: bool,
+    export_selected_ids: HashSet<u64>,
+    export_include_combined: bool,
+    export_stl_format: StlFormat,
+
+    status_message: String,
+    gl_renderer: Arc<Mutex<Option<WallGlRenderer>>>,
+    async_inbox: Arc<Mutex<Vec<AsyncEvent>>>,
+}
+
+impl DungeonWallsApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let scene = SceneConfig::demo_scene();
+        let mut export_selected_ids = HashSet::new();
+        for o in &scene.objects {
+            export_selected_ids.insert(o.id);
+        }
+
+        let mut active_heightmap = Heightmap::from_preset(scene.texture.preset);
+        if let Some(hm) = &mut active_heightmap {
+            hm.apply_processing(
+                scene.texture.contrast,
+                scene.texture.invert,
+                scene.texture.blur_passes,
+            );
+        }
+
+        let camera = OrbitCamera::for_grid(
+            scene.grid.width_mm(),
+            scene.grid.height_mm(),
+            scene.wall.height_mm,
+        );
+        let gl_renderer = cc.gl.as_ref().map(|gl| WallGlRenderer::new(gl));
+
+        Self {
+            scene,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            view_mode: ViewMode::View2D,
+            active_tool: DrawTool::Select,
+            polygon_mode: PolygonToolMode::default(),
+            selected_ids: Vec::new(),
+            canvas_2d: Canvas2DState::default(),
+            camera,
+            wireframe: false,
+            custom_heightmap: None,
+            active_heightmap,
+            heightmap_preview_tex: None,
+            ref_image_data: None,
+            ref_image_tex: None,
+            ref_image_generation: 1,
+            dirty_ref_tex: false,
+            mesh: Arc::new(WallMesh::default()),
+            mesh_generation: 1,
+            grid_generation: 1,
+            dirty_mesh: true,
+            dirty_heightmap: true,
+            show_export_zip_window: false,
+            export_selected_ids,
+            export_include_combined: true,
+            export_stl_format: StlFormat::Binary,
+            status_message:
+                "DungeonWalls v1.0 ready — draw in 2D Blueprint or switch to 3D Model to inspect & export."
+                    .into(),
+            gl_renderer: Arc::new(Mutex::new(gl_renderer)),
+            async_inbox: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn push_undo(&mut self, snapshot: SceneConfig) {
+        self.undo_stack.push(snapshot);
+        if self.undo_stack.len() > 50 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn perform_undo(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.scene.clone());
+            self.scene = prev;
+            self.sync_selection_and_export();
+            self.dirty_heightmap = true;
+            self.dirty_mesh = true;
+            self.grid_generation += 1;
+            self.status_message = "Undid last change.".into();
+        }
+    }
+
+    fn perform_redo(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.scene.clone());
+            self.scene = next;
+            self.sync_selection_and_export();
+            self.dirty_heightmap = true;
+            self.dirty_mesh = true;
+            self.grid_generation += 1;
+            self.status_message = "Redid change.".into();
+        }
+    }
+
+    fn primary_selected_id(&self) -> Option<u64> {
+        self.selected_ids.last().copied()
+    }
+
+    fn selected_merge_kind(&self) -> Option<MergeKind> {
+        let mut count = 0usize;
+        let mut all_enclosed = true;
+        let mut all_open_lines = true;
+        for obj in &self.scene.objects {
+            if self.selected_ids.contains(&obj.id) {
+                count += 1;
+                if !obj.kind.is_enclosed() {
+                    all_enclosed = false;
+                }
+                if !obj.kind.is_open_line() {
+                    all_open_lines = false;
+                }
+            }
+        }
+        if count < 2 {
+            None
+        } else if all_enclosed {
+            Some(MergeKind::EnclosedShapes)
+        } else if all_open_lines {
+            Some(MergeKind::OpenLines)
+        } else {
+            None
+        }
+    }
+
+    fn can_merge_selected(&self) -> bool {
+        self.selected_merge_kind().is_some()
+    }
+
+    fn perform_merge_selected(&mut self) {
+        let merge_kind = self.selected_merge_kind();
+        let selected_refs: Vec<&crate::model::VectorObject> = self
+            .scene
+            .objects
+            .iter()
+            .filter(|o| self.selected_ids.contains(&o.id))
+            .collect();
+        let src_count = selected_refs.len();
+        if src_count < 2 {
+            self.status_message =
+                "Select at least two enclosed shapes or open vector lines to merge.".into();
+            return;
+        }
+
+        match merge_kind {
+            Some(MergeKind::EnclosedShapes) => match merge_enclosed_objects(&selected_refs) {
+                Ok(merged_polys) => {
+                    let primary = self
+                        .primary_selected_id()
+                        .and_then(|id| selected_refs.iter().copied().find(|o| o.id == id))
+                        .unwrap_or(selected_refs[0]);
+                    let fill_mode = primary.fill_mode;
+                    let custom_h = primary.custom_height_mm;
+                    let custom_t = primary.custom_thickness_mm;
+                    let custom_top = primary.custom_top_style;
+
+                    self.push_undo(self.scene.clone());
+                    self.scene
+                        .objects
+                        .retain(|o| !self.selected_ids.contains(&o.id));
+
+                    let mut new_ids = Vec::with_capacity(merged_polys.len());
+                    for pts in merged_polys {
+                        let id = self.scene.alloc_id();
+                        let n = self.scene.objects.len() + 1;
+                        self.scene.objects.push(crate::model::VectorObject {
+                            id,
+                            name: format!("Merged Shape {n}"),
+                            visible: true,
+                            kind: ShapeKind::Polygon {
+                                points: pts,
+                                regular_info: None,
+                            },
+                            fill_mode,
+                            custom_height_mm: custom_h,
+                            custom_thickness_mm: custom_t,
+                            custom_top_style: custom_top,
+                        });
+                        self.export_selected_ids.insert(id);
+                        new_ids.push(id);
+                    }
+
+                    let out_count = new_ids.len();
+                    self.selected_ids = new_ids;
+                    self.dirty_mesh = true;
+                    self.status_message = format!(
+                        "Merged {src_count} overlapping shapes into {out_count} outer profile(s)."
+                    );
+                }
+                Err(msg) => {
+                    self.status_message = msg;
+                }
+            },
+            Some(MergeKind::OpenLines) => match merge_open_lines(&selected_refs) {
+                Ok(chains) => {
+                    let primary_id = self.primary_selected_id();
+                    let mut replaced_ids: HashSet<u64> = HashSet::new();
+                    let mut new_records = Vec::new();
+                    for chain in chains {
+                        if chain.source_indices.len() >= 2 {
+                            let donor = primary_id
+                                .and_then(|pid| {
+                                    chain
+                                        .source_indices
+                                        .iter()
+                                        .map(|&idx| selected_refs[idx])
+                                        .find(|o| o.id == pid)
+                                })
+                                .unwrap_or(selected_refs[chain.source_indices[0]]);
+                            for &idx in &chain.source_indices {
+                                replaced_ids.insert(selected_refs[idx].id);
+                            }
+                            new_records.push((
+                                chain.kind,
+                                donor.fill_mode,
+                                donor.custom_height_mm,
+                                donor.custom_thickness_mm,
+                                donor.custom_top_style,
+                            ));
+                        }
+                    }
+
+                    let merged_src_count = replaced_ids.len();
+                    let untouched = src_count.saturating_sub(merged_src_count);
+
+                    self.push_undo(self.scene.clone());
+                    self.scene
+                        .objects
+                        .retain(|o| !replaced_ids.contains(&o.id));
+
+                    let mut new_ids = Vec::with_capacity(new_records.len());
+                    for (kind, fill_mode, custom_h, custom_t, custom_top) in new_records {
+                        let id = self.scene.alloc_id();
+                        let n = self.scene.objects.len() + 1;
+                        let name = if kind.is_enclosed() {
+                            format!("Merged Loop {n}")
+                        } else {
+                            format!("Merged Chain {n}")
+                        };
+                        self.scene.objects.push(crate::model::VectorObject {
+                            id,
+                            name,
+                            visible: true,
+                            kind,
+                            fill_mode,
+                            custom_height_mm: custom_h,
+                            custom_thickness_mm: custom_t,
+                            custom_top_style: custom_top,
+                        });
+                        self.export_selected_ids.insert(id);
+                        new_ids.push(id);
+                    }
+
+                    let out_count = new_ids.len();
+                    self.selected_ids = new_ids;
+                    self.dirty_mesh = true;
+                    self.status_message = if untouched > 0 {
+                        format!(
+                            "Merged {merged_src_count} vector lines into {out_count} chain(s) ({untouched} unconnected or branching line(s) left separate)."
+                        )
+                    } else {
+                        format!(
+                            "Merged {merged_src_count} vector lines into {out_count} continuous chain(s)."
+                        )
+                    };
+                }
+                Err(msg) => {
+                    self.status_message = msg;
+                }
+            },
+            None => {
+                self.status_message =
+                    "Select 2+ enclosed shapes or 2+ open vector lines to merge.".into();
+            }
+        }
+    }
+
+    fn sync_selection_and_export(&mut self) {
+        self.selected_ids
+            .retain(|id| self.scene.objects.iter().any(|o| o.id == *id));
+        for o in &self.scene.objects {
+            self.export_selected_ids.insert(o.id);
+        }
+    }
+
+    fn rebuild_ref_tex_if_needed(&mut self, ctx: &egui::Context) {
+        if !self.dirty_ref_tex {
+            return;
+        }
+        if let Some(data) = &self.ref_image_data {
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [data.width as usize, data.height as usize],
+                &data.rgba,
+            );
+            self.ref_image_tex = Some(ctx.load_texture(
+                "dungeonwalls_ref_battlemap",
+                img,
+                egui::TextureOptions::LINEAR,
+            ));
+        } else {
+            self.ref_image_tex = None;
+        }
+        self.dirty_ref_tex = false;
+    }
+
+    fn rebuild_heightmap_if_needed(&mut self, ctx: &egui::Context) {
+        if !self.dirty_heightmap {
+            return;
+        }
+        let mut hm = match self.scene.texture.preset {
+            PresetTexture::None => None,
+            PresetTexture::Custom => self.custom_heightmap.clone(),
+            preset => Heightmap::from_preset(preset),
+        };
+        if let Some(h) = &mut hm {
+            h.apply_processing(
+                self.scene.texture.contrast,
+                self.scene.texture.invert,
+                self.scene.texture.blur_passes,
+            );
+            let sz = 112usize;
+            let rgba = h.to_preview_rgba(sz);
+            let img = egui::ColorImage::from_rgba_unmultiplied([sz, sz], &rgba);
+            self.heightmap_preview_tex = Some(ctx.load_texture(
+                "dungeonwalls_hm_preview",
+                img,
+                egui::TextureOptions::LINEAR,
+            ));
+        } else {
+            self.heightmap_preview_tex = None;
+        }
+        self.active_heightmap = hm;
+        self.dirty_heightmap = false;
+        self.dirty_mesh = true;
+    }
+
+    fn rebuild_mesh_now(&mut self) {
+        let mesh = build_scene_mesh(&self.scene, self.active_heightmap.as_ref());
+        if let Some(w) = mesh.warnings.first() {
+            self.status_message = format!("Note: {w}");
+        }
+        self.mesh = Arc::new(mesh);
+        self.mesh_generation += 1;
+        self.dirty_mesh = false;
+    }
+
+    fn poll_async_events(&mut self) {
+        let events: Vec<AsyncEvent> = {
+            let mut guard = self.async_inbox.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        for ev in events {
+            match ev {
+                AsyncEvent::LoadedImage { name, bytes } => {
+                    match Heightmap::from_image_bytes(&bytes) {
+                        Ok(hm) => {
+                            let w = hm.width;
+                            let h = hm.height;
+                            self.custom_heightmap = Some(hm);
+                            self.scene.texture.preset = PresetTexture::Custom;
+                            self.scene.texture.custom_name = Some(name.clone());
+                            self.dirty_heightmap = true;
+                            self.dirty_mesh = true;
+                            self.status_message =
+                                format!("Loaded heightmap image '{name}' ({w}×{h} px).");
+                        }
+                        Err(e) => {
+                            self.status_message = e;
+                        }
+                    }
+                }
+                AsyncEvent::LoadedReferenceImage { name, bytes } => {
+                    match ReferenceImageData::from_image_bytes(&bytes) {
+                        Ok(data) => {
+                            let w = data.width;
+                            let h = data.height;
+                            self.scene.reference_image.name = Some(name.clone());
+                            self.scene.reference_image.visible = true;
+                            self.scene.reference_image.fit_to_grid(&self.scene.grid, w, h);
+                            self.ref_image_data = Some(Arc::new(data));
+                            self.ref_image_generation += 1;
+                            self.dirty_ref_tex = true;
+                            self.status_message = format!(
+                                "Imported battlemap '{name}' ({w}×{h} px), centered & scaled to grid."
+                            );
+                        }
+                        Err(e) => {
+                            self.status_message = e;
+                        }
+                    }
+                }
+                AsyncEvent::LoadedScene(loaded) => {
+                    self.push_undo(self.scene.clone());
+                    self.scene = loaded;
+                    self.selected_ids = self
+                        .scene
+                        .objects
+                        .first()
+                        .map(|o| vec![o.id])
+                        .unwrap_or_default();
+                    self.export_selected_ids.clear();
+                    for o in &self.scene.objects {
+                        self.export_selected_ids.insert(o.id);
+                    }
+                    if self.scene.texture.preset == PresetTexture::Custom
+                        && self.custom_heightmap.is_none()
+                    {
+                        self.scene.texture.preset = PresetTexture::StoneBrick;
+                    }
+                    self.dirty_heightmap = true;
+                    self.dirty_mesh = true;
+                    self.grid_generation += 1;
+                    self.canvas_2d.initialized_fit = false;
+                    self.camera = OrbitCamera::for_grid(
+                        self.scene.grid.width_mm(),
+                        self.scene.grid.height_mm(),
+                        self.scene.wall.height_mm,
+                    );
+                    self.status_message = format!(
+                        "Loaded layout with {} object(s).",
+                        self.scene.objects.len()
+                    );
+                }
+                AsyncEvent::Status(msg) => {
+                    self.status_message = msg;
+                }
+            }
+        }
+    }
+
+    fn trigger_open_image(&self) {
+        let inbox = self.async_inbox.clone();
+        spawn_file_pick(
+            "Open Repeating Texture Image",
+            &["png", "jpg", "jpeg", "bmp", "webp", "tga"],
+            move |name, bytes| {
+                inbox
+                    .lock()
+                    .unwrap()
+                    .push(AsyncEvent::LoadedImage { name, bytes });
+            },
+        );
+    }
+
+    fn trigger_open_reference_image(&self) {
+        let inbox = self.async_inbox.clone();
+        spawn_file_pick(
+            "Import Battlemap / Reference Image",
+            &["png", "jpg", "jpeg", "bmp", "webp", "tga"],
+            move |name, bytes| {
+                inbox
+                    .lock()
+                    .unwrap()
+                    .push(AsyncEvent::LoadedReferenceImage { name, bytes });
+            },
+        );
+    }
+
+    fn trigger_export_stl(&mut self, format: StlFormat) {
+        if self.dirty_mesh {
+            self.rebuild_mesh_now();
+        }
+        let stem = "dungeonwalls_scene";
+        let default_name = format!("{stem}.stl");
+        let bytes = match format {
+            StlFormat::Binary => to_binary_stl(&self.mesh, "DungeonWalls v1.0 Scene (mm)"),
+            StlFormat::Ascii => to_ascii_stl(&self.mesh, stem).into_bytes(),
+        };
+        let inbox = self.async_inbox.clone();
+        spawn_file_save(&default_name, &["stl"], bytes, move |msg| {
+            inbox.lock().unwrap().push(AsyncEvent::Status(msg));
+        });
+    }
+
+    fn trigger_export_selected_zip(&mut self) {
+        if self.dirty_mesh {
+            self.rebuild_mesh_now();
+        }
+        let mut items: Vec<(String, WallMesh)> = Vec::new();
+        for obj in &self.scene.objects {
+            if self.export_selected_ids.contains(&obj.id) {
+                let m = build_single_object_mesh(
+                    &self.scene,
+                    obj,
+                    self.active_heightmap.as_ref(),
+                );
+                if m.triangle_count() > 0 {
+                    let stem = format!("{}_{}", sanitize_filename(&obj.name), obj.id);
+                    items.push((stem, m));
+                }
+            }
+        }
+        if self.export_include_combined && self.mesh.triangle_count() > 0 {
+            items.push(("dungeonwalls_combined_scene".into(), self.mesh.as_ref().clone()));
+        }
+        if items.is_empty() {
+            self.status_message = "No visible geometry selected for ZIP export.".into();
+            return;
+        }
+        match build_scene_zip(&items, self.export_stl_format) {
+            Ok(zip_bytes) => {
+                let count = items.len();
+                let fmt = self.export_stl_format.label();
+                let inbox = self.async_inbox.clone();
+                spawn_file_save("dungeonwalls_models.zip", &["zip"], zip_bytes, move |msg| {
+                    inbox
+                        .lock()
+                        .unwrap()
+                        .push(AsyncEvent::Status(format!("{msg} ({count} STL files, {fmt})")));
+                });
+            }
+            Err(e) => {
+                self.status_message = format!("ZIP export failed: {e}");
+            }
+        }
+    }
+
+    fn trigger_save_layout(&self) {
+        match serde_json::to_vec_pretty(&self.scene) {
+            Ok(bytes) => {
+                let inbox = self.async_inbox.clone();
+                spawn_file_save("dungeonwalls_layout.json", &["json"], bytes, move |msg| {
+                    inbox.lock().unwrap().push(AsyncEvent::Status(msg));
+                });
+            }
+            Err(e) => {
+                self.async_inbox
+                    .lock()
+                    .unwrap()
+                    .push(AsyncEvent::Status(format!("Serialize failed: {e}")));
+            }
+        }
+    }
+
+    fn trigger_load_layout(&self) {
+        let inbox = self.async_inbox.clone();
+        spawn_file_pick("Load DungeonWalls Layout", &["json"], move |_name, bytes| {
+            match serde_json::from_slice::<SceneConfig>(&bytes) {
+                Ok(scene) => inbox.lock().unwrap().push(AsyncEvent::LoadedScene(scene)),
+                Err(e) => inbox
+                    .lock()
+                    .unwrap()
+                    .push(AsyncEvent::Status(format!("Invalid layout JSON: {e}"))),
+            }
+        });
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        ctx.input(|i| {
+            if i.key_pressed(egui::Key::Tab) {
+                self.view_mode = match self.view_mode {
+                    ViewMode::View2D => ViewMode::View3D,
+                    ViewMode::View3D => ViewMode::View2D,
+                };
+            }
+            if i.modifiers.command && i.key_pressed(egui::Key::Z) {
+                if i.modifiers.shift {
+                    self.perform_redo();
+                } else {
+                    self.perform_undo();
+                }
+            } else if i.modifiers.command && i.key_pressed(egui::Key::Y) {
+                self.perform_redo();
+            } else if !i.modifiers.any() {
+                if i.key_pressed(egui::Key::V) {
+                    self.active_tool = DrawTool::Select;
+                    self.canvas_2d.cancel_draft();
+                } else if i.key_pressed(egui::Key::L) {
+                    self.active_tool = DrawTool::StraightLine;
+                    self.canvas_2d.cancel_draft();
+                } else if i.key_pressed(egui::Key::F) {
+                    self.active_tool = DrawTool::Freehand;
+                    self.canvas_2d.cancel_draft();
+                } else if i.key_pressed(egui::Key::R) {
+                    self.active_tool = DrawTool::Rectangle;
+                    self.canvas_2d.cancel_draft();
+                } else if i.key_pressed(egui::Key::C) {
+                    self.active_tool = DrawTool::Circle;
+                    self.canvas_2d.cancel_draft();
+                } else if i.key_pressed(egui::Key::P) {
+                    self.active_tool = DrawTool::Polygon;
+                    self.canvas_2d.cancel_draft();
+                } else if i.key_pressed(egui::Key::M) && self.can_merge_selected() {
+                    self.perform_merge_selected();
+                } else if (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+                    && self.view_mode == ViewMode::View2D
+                {
+                    if !self.selected_ids.is_empty() {
+                        self.push_undo(self.scene.clone());
+                        let del_count = self.selected_ids.len();
+                        self.scene
+                            .objects
+                            .retain(|o| !self.selected_ids.contains(&o.id));
+                        self.selected_ids.clear();
+                        self.dirty_mesh = true;
+                        self.status_message = format!("Deleted {del_count} selected object(s).");
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl eframe::App for DungeonWallsApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_async_events();
+        self.handle_shortcuts(ctx);
+        self.rebuild_heightmap_if_needed(ctx);
+        self.rebuild_ref_tex_if_needed(ctx);
+
+        if self.dirty_mesh && self.view_mode == ViewMode::View3D {
+            self.rebuild_mesh_now();
+        }
+
+        // Top toolbar (DiceCraft 2-row studio layout)
+        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                draw_dungeonwalls_icon(ui, 52.0);
+                ui.separator();
+
+                ui.vertical(|ui| {
+                    // Row 1: View Mode Switcher + 2D Vector Tools + Undo/Redo + Demo/Clear
+                    ui.horizontal_wrapped(|ui| {
+                        for vm in [ViewMode::View2D, ViewMode::View3D] {
+                            let selected = self.view_mode == vm;
+                            let text = egui::RichText::new(vm.label()).strong();
+                            if ui.selectable_label(selected, text).clicked() && !selected {
+                                self.view_mode = vm;
+                                if vm == ViewMode::View3D && self.dirty_mesh {
+                                    self.rebuild_mesh_now();
+                                }
+                                self.status_message = format!("Switched to {} view.", vm.label());
+                            }
+                        }
+
+                        ui.separator();
+                        for tool in DrawTool::ALL {
+                            let selected = self.active_tool == tool;
+                            let resp = ui
+                                .selectable_label(selected, tool.label())
+                                .on_hover_text(tool.hint());
+                            if resp.clicked() {
+                                if self.active_tool != tool {
+                                    self.canvas_2d.cancel_draft();
+                                    self.active_tool = tool;
+                                    self.view_mode = ViewMode::View2D;
+                                }
+                            }
+                        }
+
+                        if self.active_tool == DrawTool::Polygon {
+                            ui.separator();
+                            let is_free = matches!(self.polygon_mode, PolygonToolMode::FreeClick);
+                            if ui.selectable_label(is_free, "Free-Click").clicked() {
+                                self.polygon_mode = PolygonToolMode::FreeClick;
+                                self.canvas_2d.cancel_draft();
+                            }
+                            let mut sides = match self.polygon_mode {
+                                PolygonToolMode::Regular { sides } => sides,
+                                PolygonToolMode::FreeClick => 6,
+                            };
+                            if ui
+                                .selectable_label(!is_free, "Regular")
+                                .on_hover_text("Drag out a regular N-sided polygon")
+                                .clicked()
+                            {
+                                self.polygon_mode = PolygonToolMode::Regular { sides };
+                                self.canvas_2d.cancel_draft();
+                            }
+                            if let PolygonToolMode::Regular { sides: ref mut s } = self.polygon_mode {
+                                ui.add(
+                                    egui::DragValue::new(s)
+                                        .range(3..=12)
+                                        .suffix(" sides"),
+                                );
+                                sides = *s;
+                            }
+                            let _ = sides;
+                        }
+
+                        ui.separator();
+                        let can_merge = self.can_merge_selected();
+                        if ui
+                            .add_enabled(can_merge, egui::Button::new("Merge"))
+                            .on_hover_text(
+                                "Merge 2+ overlapping enclosed shapes into 1 profile, or 2+ endpoint-connected lines into a continuous chain (M)",
+                            )
+                            .clicked()
+                        {
+                            self.perform_merge_selected();
+                        }
+
+                        ui.separator();
+                        if ui
+                            .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
+                            .clicked()
+                        {
+                            self.perform_undo();
+                        }
+                        if ui
+                            .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
+                            .clicked()
+                        {
+                            self.perform_redo();
+                        }
+
+                        ui.separator();
+                        if ui
+                            .button("Demo")
+                            .on_hover_text("Load sample D&D room, pillar, wall, and cavern")
+                            .clicked()
+                        {
+                            self.push_undo(self.scene.clone());
+                            self.scene = SceneConfig::demo_scene();
+                            self.sync_selection_and_export();
+                            self.dirty_heightmap = true;
+                            self.dirty_mesh = true;
+                            self.grid_generation += 1;
+                            self.canvas_2d.initialized_fit = false;
+                            self.status_message = "Loaded D&D demo dungeon layout.".into();
+                        }
+                        if ui
+                            .button("Clear")
+                            .on_hover_text("Remove all vector objects from the scene")
+                            .clicked()
+                        {
+                            self.push_undo(self.scene.clone());
+                            self.scene.objects.clear();
+                            self.selected_ids.clear();
+                            self.dirty_mesh = true;
+                            self.status_message = "Cleared all objects.".into();
+                        }
+                    });
+
+                    // Row 2: STL Export, Presets, and View controls
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Export STL (Binary)").clicked() {
+                            self.trigger_export_stl(StlFormat::Binary);
+                        }
+                        if ui.button("Export STL (ASCII)").clicked() {
+                            self.trigger_export_stl(StlFormat::Ascii);
+                        }
+                        if ui
+                            .selectable_label(self.show_export_zip_window, "Export Pieces (.zip)…")
+                            .on_hover_text("Export individual wall pieces and combined scene as .zip")
+                            .clicked()
+                        {
+                            self.show_export_zip_window = !self.show_export_zip_window;
+                        }
+
+                        ui.separator();
+                        if ui.button("Save Layout").clicked() {
+                            self.trigger_save_layout();
+                        }
+                        if ui.button("Load Layout").clicked() {
+                            self.trigger_load_layout();
+                        }
+                        if ui
+                            .button("Import Battlemap…")
+                            .on_hover_text(
+                                "Import a 2D battlemap or floorplan image onto the 2D/3D grid as a drawing reference",
+                            )
+                            .clicked()
+                        {
+                            self.trigger_open_reference_image();
+                        }
+
+                        ui.separator();
+                        if ui.button("Reset View").clicked() {
+                            self.canvas_2d.initialized_fit = false;
+                            self.camera = OrbitCamera::for_grid(
+                                self.scene.grid.width_mm(),
+                                self.scene.grid.height_mm(),
+                                self.scene.wall.height_mm,
+                            );
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if self.view_mode == ViewMode::View3D {
+                            ui.checkbox(&mut self.wireframe, "Wireframe");
+                        }
+                    });
+                });
+            });
+            ui.add_space(2.0);
+        });
+
+        // Batch Export Pieces (.zip) Modal Window
+        if self.show_export_zip_window {
+            let mut open = self.show_export_zip_window;
+            let mut do_export_zip = false;
+            egui::Window::new("Export Scene Pieces (.zip)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(340.0)
+                .show(ctx, |ui| {
+                    ui.label("Select wall objects to package as individual .stl files:");
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Select All").clicked() {
+                            for o in &self.scene.objects {
+                                self.export_selected_ids.insert(o.id);
+                            }
+                        }
+                        if ui.button("Select None").clicked() {
+                            self.export_selected_ids.clear();
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        for o in &self.scene.objects {
+                            let mut checked = self.export_selected_ids.contains(&o.id);
+                            if ui
+                                .checkbox(&mut checked, format!("{} [{}]", o.name, o.kind.type_tag()))
+                                .changed()
+                            {
+                                if checked {
+                                    self.export_selected_ids.insert(o.id);
+                                } else {
+                                    self.export_selected_ids.remove(&o.id);
+                                }
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.checkbox(
+                        &mut self.export_include_combined,
+                        "Include combined scene STL",
+                    );
+                    ui.add_space(4.0);
+                    ui.label("STL Format:");
+                    ui.horizontal(|ui| {
+                        for fmt in [StlFormat::Binary, StlFormat::Ascii] {
+                            ui.selectable_value(&mut self.export_stl_format, fmt, fmt.label());
+                        }
+                    });
+                    ui.add_space(6.0);
+                    if ui.button("Export Selected as .zip").clicked() {
+                        do_export_zip = true;
+                    }
+                });
+            self.show_export_zip_window = open;
+            if do_export_zip {
+                self.trigger_export_selected_zip();
+            }
+        }
+
+        // Bottom Status Bar
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(&self.status_message);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let w_in = self.scene.grid.width_squares as f32 * self.scene.grid.square_size_in;
+                    let h_in = self.scene.grid.height_squares as f32 * self.scene.grid.square_size_in;
+                    ui.label(format!(
+                        "{:.1}\" × {:.1}\" ({:.0} × {:.0} mm)  |  {} objects  |  {} tris  |  {} verts",
+                        w_in,
+                        h_in,
+                        self.scene.grid.width_mm(),
+                        self.scene.grid.height_mm(),
+                        self.scene.objects.len(),
+                        self.mesh.triangle_count(),
+                        self.mesh.vertices.len(),
+                    ));
+                });
+            });
+        });
+
+        // Left Sidebar: Grid Dimensions, 3D Wall Dimensions, Heightmap Relief Texture, Appearance
+        egui::SidePanel::left("global_panel")
+            .resizable(true)
+            .default_width(275.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let mut open_img_clicked = false;
+                    let mut open_ref_clicked = false;
+
+                    ui.heading("Grid Dimensions");
+                    ui.separator();
+
+                    ui.label("Grid Width (squares)");
+                    if ui
+                        .add(egui::Slider::new(&mut self.scene.grid.width_squares, 1..=24).suffix(" sq"))
+                        .changed()
+                    {
+                        self.grid_generation += 1;
+                        self.dirty_mesh = true;
+                    }
+
+                    ui.label("Grid Height (squares)");
+                    if ui
+                        .add(egui::Slider::new(&mut self.scene.grid.height_squares, 1..=24).suffix(" sq"))
+                        .changed()
+                    {
+                        self.grid_generation += 1;
+                        self.dirty_mesh = true;
+                    }
+
+                    ui.label("Square Size (default 1.00\" = 25.4 mm)");
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.scene.grid.square_size_in, 0.5..=2.0)
+                                .step_by(0.05)
+                                .suffix("\""),
+                        )
+                        .changed()
+                    {
+                        self.grid_generation += 1;
+                        self.dirty_mesh = true;
+                    }
+
+                    ui.small(format!(
+                        "Scene: {:.2}\" × {:.2}\" ({:.1} × {:.1} mm)",
+                        self.scene.grid.width_squares as f32 * self.scene.grid.square_size_in,
+                        self.scene.grid.height_squares as f32 * self.scene.grid.square_size_in,
+                        self.scene.grid.width_mm(),
+                        self.scene.grid.height_mm()
+                    ));
+
+                    ui.add_space(4.0);
+                    ui.label("Grid Snap Increment");
+                    ui.horizontal(|ui| {
+                        for (val, lbl) in [
+                            (0.25_f32, "0.25"),
+                            (0.50_f32, "0.50"),
+                            (1.00_f32, "1.00"),
+                            (0.0_f32, "Off"),
+                        ] {
+                            let active = (self.scene.grid.snap_increment - val).abs() < 1e-4;
+                            if ui.selectable_label(active, lbl).clicked() {
+                                self.scene.grid.snap_increment = val;
+                            }
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.heading("Battlemap Reference");
+                    ui.separator();
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Import Image…")
+                            .on_hover_text("Import a 2D battlemap image centered onto the grid")
+                            .clicked()
+                        {
+                            open_ref_clicked = true;
+                        }
+                        if self.ref_image_data.is_some() && ui.button("Clear").clicked() {
+                            self.ref_image_data = None;
+                            self.ref_image_tex = None;
+                            self.scene.reference_image.name = None;
+                            self.ref_image_generation += 1;
+                            self.status_message = "Cleared battlemap reference image.".into();
+                        }
+                    });
+
+                    if let Some(ref_data) = &self.ref_image_data {
+                        let rw = ref_data.width;
+                        let rh = ref_data.height;
+                        let rname = self
+                            .scene
+                            .reference_image
+                            .name
+                            .as_deref()
+                            .unwrap_or("Battlemap");
+                        ui.small(format!("{rname} ({rw}×{rh} px)"));
+
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.scene.reference_image.show_in_2d, "Show in 2D");
+                            ui.checkbox(&mut self.scene.reference_image.show_in_3d, "Show in 3D");
+                        });
+
+                        ui.label("Opacity");
+                        ui.add(
+                            egui::Slider::new(&mut self.scene.reference_image.opacity, 0.05..=1.0)
+                                .step_by(0.05),
+                        );
+
+                        let aspect = (rw.max(1) as f32) / (rh.max(1) as f32);
+                        let h_sq = self.scene.reference_image.width_squares / aspect;
+                        ui.label(format!(
+                            "Scale Width ({:.2} × {:.2} squares)",
+                            self.scene.reference_image.width_squares, h_sq
+                        ));
+                        ui.add(
+                            egui::Slider::new(
+                                &mut self.scene.reference_image.width_squares,
+                                0.5..=48.0,
+                            )
+                            .step_by(0.05)
+                            .suffix(" sq"),
+                        );
+
+                        ui.label("Offset X (squares)");
+                        ui.add(
+                            egui::Slider::new(&mut self.scene.reference_image.offset_x, -12.0..=12.0)
+                                .step_by(0.05)
+                                .suffix(" sq"),
+                        );
+                        ui.label("Offset Y (squares)");
+                        ui.add(
+                            egui::Slider::new(&mut self.scene.reference_image.offset_y, -12.0..=12.0)
+                                .step_by(0.05)
+                                .suffix(" sq"),
+                        );
+
+                        ui.horizontal(|ui| {
+                            if ui.button("Center").clicked() {
+                                self.scene.reference_image.offset_x = 0.0;
+                                self.scene.reference_image.offset_y = 0.0;
+                            }
+                            if ui.button("Fit to Grid").clicked() {
+                                self.scene.reference_image.fit_to_grid(&self.scene.grid, rw, rh);
+                            }
+                        });
+                    } else {
+                        ui.small("Import a battlemap PNG/JPG to trace walls directly on the grid.");
+                    }
+
+                    ui.add_space(10.0);
+                    ui.heading("3D Wall Dimensions");
+                    ui.separator();
+
+                    ui.label(format!(
+                        "Wall Thickness ({:.2}\" / {:.1} mm)",
+                        self.scene.wall.thickness_mm / MM_PER_INCH,
+                        self.scene.wall.thickness_mm
+                    ));
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.scene.wall.thickness_mm, 1.5..=25.0)
+                                .step_by(0.25)
+                                .suffix(" mm"),
+                        )
+                        .changed()
+                    {
+                        self.dirty_mesh = true;
+                    }
+
+                    ui.label(format!(
+                        "Wall Height ({:.2}\" / {:.1} mm)",
+                        self.scene.wall.height_mm / MM_PER_INCH,
+                        self.scene.wall.height_mm
+                    ));
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.scene.wall.height_mm, 5.0..=150.0)
+                                .step_by(0.5)
+                                .suffix(" mm"),
+                        )
+                        .changed()
+                    {
+                        self.dirty_mesh = true;
+                    }
+
+                    if ui
+                        .checkbox(&mut self.scene.wall.base_plate_enabled, "Include Base Plate")
+                        .changed()
+                    {
+                        self.dirty_mesh = true;
+                    }
+                    if self.scene.wall.base_plate_enabled {
+                        ui.label("Base Plate Thickness");
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.scene.wall.base_plate_thickness_mm,
+                                    1.0..=6.0,
+                                )
+                                .step_by(0.25)
+                                .suffix(" mm"),
+                            )
+                            .changed()
+                        {
+                            self.dirty_mesh = true;
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label("Default Top Style");
+                    ui.horizontal(|ui| {
+                        for ts in TopStyle::ALL {
+                            let tip = match ts {
+                                TopStyle::Flat => "Flat level wall tops",
+                                TopStyle::Jagged => {
+                                    "Organic uneven heights along walls & tops"
+                                }
+                                TopStyle::Domed => {
+                                    "Rounded bubble/mound top (applies to Filled enclosed shapes)"
+                                }
+                            };
+                            if ui
+                                .selectable_value(&mut self.scene.wall.top_style, ts, ts.label())
+                                .on_hover_text(tip)
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
+                            }
+                        }
+                    });
+
+                    let any_jagged = self.scene.wall.top_style == TopStyle::Jagged
+                        || self
+                            .scene
+                            .objects
+                            .iter()
+                            .any(|o| o.custom_top_style == Some(TopStyle::Jagged));
+                    if any_jagged {
+                        ui.label("Jagged Amplitude (mm)");
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.scene.wall.jagged_amplitude_mm,
+                                    1.0..=25.0,
+                                )
+                                .step_by(0.5)
+                                .suffix(" mm"),
+                            )
+                            .changed()
+                        {
+                            self.dirty_mesh = true;
+                        }
+                        ui.label("Jagged Frequency");
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.scene.wall.jagged_frequency,
+                                    0.25..=3.0,
+                                )
+                                .step_by(0.05),
+                            )
+                            .changed()
+                        {
+                            self.dirty_mesh = true;
+                        }
+                    }
+
+                    let any_domed = self.scene.wall.top_style == TopStyle::Domed
+                        || self
+                            .scene
+                            .objects
+                            .iter()
+                            .any(|o| o.custom_top_style == Some(TopStyle::Domed));
+                    if any_domed {
+                        ui.label("Dome Height (mm)");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.scene.wall.dome_height_mm, 2.0..=50.0)
+                                    .step_by(0.5)
+                                    .suffix(" mm"),
+                            )
+                            .changed()
+                        {
+                            self.dirty_mesh = true;
+                        }
+                        ui.label("Dome Roundness")
+                            .on_hover_text("0.50 = spherical bubble, lower = fuller pillow, higher = peaked mound");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.scene.wall.dome_roundness, 0.25..=1.2)
+                                    .step_by(0.05),
+                            )
+                            .changed()
+                        {
+                            self.dirty_mesh = true;
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    ui.heading("Surface Relief Texture");
+                    ui.separator();
+
+                    let cur_label = match self.scene.texture.preset {
+                        PresetTexture::Custom => self
+                            .scene
+                            .texture
+                            .custom_name
+                            .clone()
+                            .unwrap_or_else(|| "Custom Image".into()),
+                        p => p.label().to_string(),
+                    };
+                    egui::ComboBox::from_label("Heightmap")
+                        .selected_text(cur_label)
+                        .show_ui(ui, |ui| {
+                            for p in PresetTexture::BUILTIN {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.scene.texture.preset,
+                                        p,
+                                        p.label(),
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_heightmap = true;
+                                    self.dirty_mesh = true;
+                                }
+                            }
+                            if self.custom_heightmap.is_some() {
+                                let label = self
+                                    .scene
+                                    .texture
+                                    .custom_name
+                                    .as_deref()
+                                    .unwrap_or("Custom Image");
+                                if ui
+                                    .selectable_value(
+                                        &mut self.scene.texture.preset,
+                                        PresetTexture::Custom,
+                                        label,
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_heightmap = true;
+                                    self.dirty_mesh = true;
+                                }
+                            }
+                        });
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Open Image…")
+                            .on_hover_text("Load a square repeating texture (PNG, JPG, BMP, WebP, TGA) as a raised 3D heightmap")
+                            .clicked()
+                        {
+                            open_img_clicked = true;
+                        }
+                        if self.custom_heightmap.is_some() && ui.button("Clear Image").clicked() {
+                            self.custom_heightmap = None;
+                            self.scene.texture.custom_name = None;
+                            if self.scene.texture.preset == PresetTexture::Custom {
+                                self.scene.texture.preset = PresetTexture::StoneBrick;
+                            }
+                            self.dirty_heightmap = true;
+                            self.dirty_mesh = true;
+                        }
+                    });
+
+                    if let Some(tex) = &self.heightmap_preview_tex {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Image::new(tex)
+                                    .fit_to_exact_size(egui::vec2(104.0, 104.0))
+                                    .rounding(4.0),
+                            );
+                            if let Some(hm) = &self.active_heightmap {
+                                ui.vertical(|ui| {
+                                    ui.small(format!("{} × {} px", hm.width, hm.height));
+                                    ui.small("White = raised");
+                                    ui.small("Black = recessed");
+                                    ui.small("Tiles seamlessly");
+                                });
+                            }
+                        });
+                    }
+
+                    if self.scene.texture.preset != PresetTexture::None {
+                        ui.add_space(4.0);
+                        ui.label("Relief Depth (mm)");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.scene.texture.relief_depth_mm, 0.0..=4.0)
+                                    .step_by(0.05)
+                                    .suffix(" mm"),
+                            )
+                            .changed()
+                        {
+                            self.dirty_mesh = true;
+                        }
+
+                        ui.label("Tile Repeat Size (inches)");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.scene.texture.tile_size_in, 0.25..=4.0)
+                                    .step_by(0.05)
+                                    .suffix("\""),
+                            )
+                            .changed()
+                        {
+                            self.dirty_mesh = true;
+                        }
+
+                        ui.label("Heightmap Contrast");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.scene.texture.contrast, 0.4..=2.5)
+                                    .step_by(0.05),
+                            )
+                            .changed()
+                        {
+                            self.dirty_heightmap = true;
+                            self.dirty_mesh = true;
+                        }
+
+                        ui.label("Smoothing (Blur Passes)");
+                        if ui
+                            .add(egui::Slider::new(&mut self.scene.texture.blur_passes, 0..=3))
+                            .changed()
+                        {
+                            self.dirty_heightmap = true;
+                            self.dirty_mesh = true;
+                        }
+
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(&mut self.scene.texture.invert, "Invert")
+                                .changed()
+                            {
+                                self.dirty_heightmap = true;
+                                self.dirty_mesh = true;
+                            }
+                            if ui
+                                .checkbox(&mut self.scene.texture.texture_top, "Texture Top")
+                                .on_hover_text("Also emboss the heightmap onto top surfaces")
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
+                            }
+                        });
+                    }
+
+                    if self.scene.texture.preset != PresetTexture::None
+                        || self.scene.wall.top_style != TopStyle::Flat
+                        || self
+                            .scene
+                            .objects
+                            .iter()
+                            .any(|o| matches!(o.custom_top_style, Some(TopStyle::Jagged | TopStyle::Domed)))
+                    {
+                        ui.label("Mesh Detail Step (mm)");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.scene.texture.mesh_step_mm, 0.25..=3.0)
+                                    .step_by(0.05)
+                                    .suffix(" mm"),
+                            )
+                            .on_hover_text("Smaller step = finer relief & top detail (0.60 mm default)")
+                            .changed()
+                        {
+                            self.dirty_mesh = true;
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    ui.heading("Preview Appearance");
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Wall Color:");
+                        ui.color_edit_button_rgb(&mut self.scene.wall_color);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Top Color:");
+                        ui.color_edit_button_rgb(&mut self.scene.top_color);
+                    });
+
+                    if open_img_clicked {
+                        self.trigger_open_image();
+                    }
+                    if open_ref_clicked {
+                        self.trigger_open_reference_image();
+                    }
+                });
+            });
+
+        // Right Sidebar: Scene Objects & Selected Object Inspector
+        egui::SidePanel::right("object_panel")
+            .resizable(true)
+            .default_width(270.0)
+            .show(ctx, |ui| {
+                ui.heading("Scene Objects");
+                ui.separator();
+
+                let list_frame = egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(20, 23, 30))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(72, 82, 102),
+                    ))
+                    .rounding(egui::Rounding::same(4.0))
+                    .inner_margin(egui::Margin::same(4.0));
+
+                let mut toggle_vis_id: Option<u64> = None;
+                let mut dup_id: Option<u64> = None;
+                let mut del_id: Option<u64> = None;
+                let shift_or_ctrl = ctx.input(|i| i.modifiers.shift || i.modifiers.command);
+
+                list_frame.show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("object_list_scroll")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            if self.scene.objects.is_empty() {
+                                ui.small("No objects yet. Pick a tool in the top bar and draw on the 2D grid.");
+                            }
+                            for obj in &self.scene.objects {
+                                let is_sel = self.selected_ids.contains(&obj.id);
+                                ui.horizontal(|ui| {
+                                    let mut vis = obj.visible;
+                                    if ui.checkbox(&mut vis, "").changed() {
+                                        toggle_vis_id = Some(obj.id);
+                                    }
+                                    let badge = if obj.kind.is_enclosed() {
+                                        format!("[{}|{}]", obj.kind.type_tag(), obj.fill_mode.badge())
+                                    } else {
+                                        format!("[{}]", obj.kind.type_tag())
+                                    };
+                                    let label = format!("{}  {}", obj.name, badge);
+                                    if ui.selectable_label(is_sel, label).clicked() {
+                                        if shift_or_ctrl {
+                                            if let Some(pos) =
+                                                self.selected_ids.iter().position(|&x| x == obj.id)
+                                            {
+                                                self.selected_ids.remove(pos);
+                                            } else {
+                                                self.selected_ids.push(obj.id);
+                                            }
+                                        } else {
+                                            self.selected_ids = vec![obj.id];
+                                        }
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("×").on_hover_text("Delete").clicked()
+                                            {
+                                                del_id = Some(obj.id);
+                                            }
+                                            if ui.small_button("+").on_hover_text("Duplicate").clicked()
+                                            {
+                                                dup_id = Some(obj.id);
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                });
+
+                ui.small("Shift/Ctrl+Click or box-drag in 2D to multi-select.");
+                if self.selected_ids.len() >= 2 {
+                    let merge_kind = self.selected_merge_kind();
+                    let (btn_text, tip) = match merge_kind {
+                        Some(MergeKind::EnclosedShapes) => (
+                            format!(
+                                "Merge Selected ({}) into 1 Profile",
+                                self.selected_ids.len()
+                            ),
+                            "Combines overlapping enclosed shapes into one outer wall profile",
+                        ),
+                        Some(MergeKind::OpenLines) => (
+                            format!("Merge Selected ({}) into Chain", self.selected_ids.len()),
+                            "Joins selected vector lines that share endpoints into a continuous chain",
+                        ),
+                        None => (
+                            format!("Merge Selected ({})", self.selected_ids.len()),
+                            "Select 2+ overlapping enclosed shapes or 2+ endpoint-connected lines to merge",
+                        ),
+                    };
+                    if ui
+                        .add_enabled(merge_kind.is_some(), egui::Button::new(btn_text))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        self.perform_merge_selected();
+                    }
+                }
+
+                if let Some(id) = toggle_vis_id {
+                    self.push_undo(self.scene.clone());
+                    if let Some(o) = self.scene.objects.iter_mut().find(|o| o.id == id) {
+                        o.visible = !o.visible;
+                    }
+                    self.dirty_mesh = true;
+                }
+                if let Some(id) = dup_id {
+                    if let Some(orig) = self.scene.objects.iter().find(|o| o.id == id).cloned() {
+                        self.push_undo(self.scene.clone());
+                        let mut copy = orig;
+                        copy.id = self.scene.alloc_id();
+                        copy.name = format!("{} Copy", copy.name);
+                        let delta = glam::Vec2::splat(0.5);
+                        crate::geometry_2d::translate_object(&mut copy, delta);
+                        self.export_selected_ids.insert(copy.id);
+                        self.selected_ids = vec![copy.id];
+                        self.scene.objects.push(copy);
+                        self.dirty_mesh = true;
+                    }
+                }
+                if let Some(id) = del_id {
+                    self.push_undo(self.scene.clone());
+                    self.scene.objects.retain(|o| o.id != id);
+                    self.selected_ids.retain(|x| *x != id);
+                    self.dirty_mesh = true;
+                }
+
+                ui.add_space(8.0);
+                ui.heading("Object Inspector");
+                ui.separator();
+
+                let Some(sel_id) = self.primary_selected_id() else {
+                    ui.small("Select an object in 2D view or from the list above to edit Hollow/Filled and per-piece dimensions.");
+                    return;
+                };
+                if self.selected_ids.len() > 1 {
+                    ui.small(format!(
+                        "{} objects selected. Editing primary selection; click Merge Selected above to combine overlapping shapes or join connected lines.",
+                        self.selected_ids.len()
+                    ));
+                    ui.add_space(4.0);
+                }
+
+                let Some(idx) = self.scene.objects.iter().position(|o| o.id == sel_id) else {
+                    return;
+                };
+
+                let mut obj_changed = false;
+                let global_h = self.scene.wall.height_mm;
+                let global_t = self.scene.wall.thickness_mm;
+                let snap = self.scene.grid.snap_increment;
+
+                egui::ScrollArea::vertical()
+                    .id_salt("inspector_scroll")
+                    .show(ui, |ui| {
+                        let obj = &mut self.scene.objects[idx];
+
+                        ui.horizontal(|ui| {
+                            ui.label("Name:");
+                            if ui.text_edit_singleline(&mut obj.name).changed() {
+                                obj_changed = true;
+                            }
+                        });
+                        ui.small(format!("Type: {}", obj.kind.type_tag()));
+                        ui.add_space(6.0);
+
+                        if obj.kind.is_enclosed() {
+                            ui.label("Enclosed Interior Mode:");
+                            ui.horizontal(|ui| {
+                                for fm in [FillMode::Hollow, FillMode::Filled] {
+                                    let tip = match fm {
+                                        FillMode::Hollow => {
+                                            "Perimeter walls only, leaving the center open"
+                                        }
+                                        FillMode::Filled => {
+                                            "Solid 3D volume with walls facing outward"
+                                        }
+                                    };
+                                    if ui
+                                        .selectable_value(&mut obj.fill_mode, fm, fm.label())
+                                        .on_hover_text(tip)
+                                        .changed()
+                                    {
+                                        obj_changed = true;
+                                    }
+                                }
+                            });
+                        } else {
+                            let can_close = match &obj.kind {
+                                ShapeKind::StraightPolyline { points, .. }
+                                | ShapeKind::FreehandSquiggle { points, .. } => points.len() >= 3,
+                                _ => false,
+                            };
+                            if can_close && ui.button("Close Shape (Enable Hollow/Filled)").clicked() {
+                                match &mut obj.kind {
+                                    ShapeKind::StraightPolyline { closed, .. }
+                                    | ShapeKind::FreehandSquiggle { closed, .. } => {
+                                        *closed = true;
+                                        obj_changed = true;
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                ui.small("Open path — extrudes as a vertical wall.");
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        ui.label("Top Surface Style:");
+                        let allow_domed =
+                            obj.kind.is_enclosed() && obj.fill_mode == FillMode::Filled;
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .selectable_value(&mut obj.custom_top_style, None, "Default")
+                                .changed()
+                            {
+                                obj_changed = true;
+                            }
+                            for ts in TopStyle::ALL {
+                                if ts == TopStyle::Domed && !allow_domed {
+                                    continue;
+                                }
+                                if ui
+                                    .selectable_value(
+                                        &mut obj.custom_top_style,
+                                        Some(ts),
+                                        ts.label(),
+                                    )
+                                    .changed()
+                                {
+                                    obj_changed = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        // Custom Height Override
+                        let mut has_h = obj.custom_height_mm.is_some();
+                        if ui.checkbox(&mut has_h, "Override Wall Height").changed() {
+                            obj.custom_height_mm = if has_h { Some(global_h) } else { None };
+                            obj_changed = true;
+                        }
+                        if let Some(h) = &mut obj.custom_height_mm {
+                            if ui
+                                .add(egui::Slider::new(h, 5.0..=150.0).step_by(0.5).suffix(" mm"))
+                                .changed()
+                            {
+                                obj_changed = true;
+                            }
+                        }
+
+                        // Custom Thickness Override
+                        let mut has_t = obj.custom_thickness_mm.is_some();
+                        if ui.checkbox(&mut has_t, "Override Wall Thickness").changed() {
+                            obj.custom_thickness_mm = if has_t { Some(global_t) } else { None };
+                            obj_changed = true;
+                        }
+                        if let Some(t) = &mut obj.custom_thickness_mm {
+                            if ui
+                                .add(egui::Slider::new(t, 1.5..=25.0).step_by(0.25).suffix(" mm"))
+                                .changed()
+                            {
+                                obj_changed = true;
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        match &mut obj.kind {
+                            ShapeKind::FreehandSquiggle {
+                                points,
+                                closed,
+                                smooth_passes,
+                                snap_points,
+                            } => {
+                                ui.label("Freehand Curve Smoothing");
+                                if ui
+                                    .add(egui::Slider::new(smooth_passes, 0..=4).suffix(" passes"))
+                                    .changed()
+                                {
+                                    obj_changed = true;
+                                }
+                                if ui
+                                    .checkbox(snap_points, "Snap control points to grid")
+                                    .changed()
+                                {
+                                    if *snap_points && snap > 0.0 {
+                                        for p in points.iter_mut() {
+                                            p[0] = snap_scalar(p[0], snap);
+                                            p[1] = snap_scalar(p[1], snap);
+                                        }
+                                    }
+                                    obj_changed = true;
+                                }
+                                if points.len() >= 3 && ui.checkbox(closed, "Closed Loop").changed()
+                                {
+                                    obj_changed = true;
+                                }
+                            }
+                            ShapeKind::StraightPolyline { points, closed } => {
+                                if points.len() >= 3 && ui.checkbox(closed, "Closed Loop").changed()
+                                {
+                                    obj_changed = true;
+                                }
+                            }
+                            ShapeKind::Circle {
+                                radius, segments, ..
+                            } => {
+                                ui.label("Circle Radius (squares)");
+                                if ui
+                                    .add(egui::Slider::new(radius, 0.25..=12.0).step_by(0.25))
+                                    .changed()
+                                {
+                                    obj_changed = true;
+                                }
+                                ui.label("Circle Smoothness");
+                                if ui
+                                    .add(egui::Slider::new(segments, 12..=64).suffix(" seg"))
+                                    .changed()
+                                {
+                                    obj_changed = true;
+                                }
+                            }
+                            ShapeKind::Polygon {
+                                points,
+                                regular_info: Some(info),
+                            } => {
+                                ui.label("Polygon Sides");
+                                let mut changed_poly = false;
+                                if ui
+                                    .add(egui::Slider::new(&mut info.sides, 3..=12).suffix(" sides"))
+                                    .changed()
+                                {
+                                    changed_poly = true;
+                                }
+                                ui.label("Radius (squares)");
+                                if ui
+                                    .add(egui::Slider::new(&mut info.radius, 0.25..=12.0).step_by(0.25))
+                                    .changed()
+                                {
+                                    changed_poly = true;
+                                }
+                                if changed_poly {
+                                    *points = info.compute_points();
+                                    obj_changed = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
+
+                if obj_changed {
+                    self.dirty_mesh = true;
+                }
+            });
+
+        // Central Panel: 2D Blueprint Canvas OR 3D Model Viewport
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(24, 27, 34)))
+            .show(ctx, |ui| match self.view_mode {
+                ViewMode::View2D => {
+                    let mut pending_undo: Option<SceneConfig> = None;
+                    let mut sel = std::mem::take(&mut self.selected_ids);
+                    let ref_tex = match (&self.ref_image_tex, &self.ref_image_data) {
+                        (Some(tex), Some(data)) => Some((tex, data.width, data.height)),
+                        _ => None,
+                    };
+                    let action = self.canvas_2d.show(
+                        ui,
+                        &mut self.scene,
+                        self.active_tool,
+                        self.polygon_mode,
+                        &mut sel,
+                        ref_tex,
+                        &mut |snap| {
+                            pending_undo = Some(snap.clone());
+                        },
+                    );
+                    self.selected_ids = sel;
+                    if let Some(snap) = pending_undo {
+                        self.push_undo(snap);
+                    }
+                    match action {
+                        Canvas2DAction::None | Canvas2DAction::SelectionChanged => {}
+                        Canvas2DAction::SceneModified { status, .. } => {
+                            self.sync_selection_and_export();
+                            self.dirty_mesh = true;
+                            if let Some(msg) = status {
+                                self.status_message = msg;
+                            }
+                        }
+                    }
+                }
+                ViewMode::View3D => {
+                    let (rect, response) =
+                        ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+
+                    if response.dragged_by(egui::PointerButton::Primary) {
+                        let delta = response.drag_delta();
+                        self.camera.yaw -= delta.x * 0.009;
+                        self.camera.pitch = (self.camera.pitch + delta.y * 0.009).clamp(0.05, 1.54);
+                    }
+                    if response.dragged_by(egui::PointerButton::Secondary)
+                        || response.dragged_by(egui::PointerButton::Middle)
+                    {
+                        let delta = response.drag_delta();
+                        self.camera.pan(delta.x, delta.y);
+                    }
+                    if response.hovered() {
+                        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                        if scroll.abs() > 0.01 {
+                            self.camera.distance =
+                                (self.camera.distance * (1.0 - scroll * 0.002)).clamp(30.0, 2200.0);
+                        }
+                    }
+                    if response.double_clicked() {
+                        self.camera = OrbitCamera::for_grid(
+                            self.scene.grid.width_mm(),
+                            self.scene.grid.height_mm(),
+                            self.scene.wall.height_mm,
+                        );
+                    }
+
+                    let aspect = rect.width() / rect.height().max(1.0);
+                    let camera = self.camera;
+                    let mesh = self.mesh.clone();
+                    let grid = self.scene.grid.clone();
+                    let mesh_gen = self.mesh_generation;
+                    let grid_gen = self.grid_generation;
+                    let wall_color = self.scene.wall_color;
+                    let top_color = self.scene.top_color;
+                    let selected_ids = self.selected_ids.clone();
+                    let wireframe = self.wireframe;
+                    let ref_data = self.ref_image_data.clone();
+                    let ref_gen = self.ref_image_generation;
+                    let ref_plane = if self.scene.reference_image.visible
+                        && self.scene.reference_image.show_in_3d
+                    {
+                        ref_data.as_ref().map(|d| {
+                            let (gmin, gmax) = self.scene.reference_image.world_bounds_grid(
+                                &self.scene.grid,
+                                d.width,
+                                d.height,
+                            );
+                            let sq_mm = self.scene.grid.square_size_mm();
+                            RefPlaneQuad {
+                                min_mm: [gmin[0] * sq_mm, gmin[1] * sq_mm],
+                                max_mm: [gmax[0] * sq_mm, gmax[1] * sq_mm],
+                                opacity: self.scene.reference_image.opacity,
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let renderer_arc = self.gl_renderer.clone();
+
+                    let callback = egui::PaintCallback {
+                        rect,
+                        callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                            move |_info, painter| {
+                                let gl = painter.gl();
+                                let mut guard = renderer_arc.lock().unwrap();
+                                if let Some(renderer) = guard.as_mut() {
+                                    renderer.upload_reference_image_if_needed(
+                                        gl,
+                                        ref_data.as_deref(),
+                                        ref_gen,
+                                    );
+                                    renderer.upload_grid_if_needed(gl, &grid, grid_gen);
+                                    renderer.upload_mesh_if_needed(gl, &mesh, mesh_gen);
+                                    renderer.paint(
+                                        gl,
+                                        aspect,
+                                        camera,
+                                        wall_color,
+                                        top_color,
+                                        &selected_ids,
+                                        ref_plane,
+                                        wireframe,
+                                    );
+                                }
+                            },
+                        )),
+                    };
+                    ui.painter().add(callback);
+                }
+            });
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            if let Some(renderer) = self.gl_renderer.lock().unwrap().take() {
+                renderer.destroy(gl);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform File Open & Save Helpers (Native Desktop + WebAssembly)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_file_pick<F>(title: &str, extensions: &[&str], on_loaded: F)
+where
+    F: FnOnce(String, Vec<u8>) + Send + 'static,
+{
+    let title = title.to_string();
+    let exts: Vec<String> = extensions.iter().map(|s| s.to_string()).collect();
+    std::thread::spawn(move || {
+        let ext_refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title(&title)
+            .add_filter("Supported files", &ext_refs)
+            .pick_file()
+        {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".into());
+                on_loaded(name, bytes);
+            }
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_file_pick<F>(title: &str, extensions: &[&str], on_loaded: F)
+where
+    F: FnOnce(String, Vec<u8>) + 'static,
+{
+    let title = title.to_string();
+    let exts: Vec<String> = extensions.iter().map(|s| s.to_string()).collect();
+    wasm_bindgen_futures::spawn_local(async move {
+        let ext_refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
+        if let Some(file) = rfd::AsyncFileDialog::new()
+            .set_title(&title)
+            .add_filter("Supported files", &ext_refs)
+            .pick_file()
+            .await
+        {
+            let name = file.file_name();
+            let bytes = file.read().await;
+            on_loaded(name, bytes);
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_file_save<F>(default_name: &str, extensions: &[&str], bytes: Vec<u8>, on_done: F)
+where
+    F: FnOnce(String) + Send + 'static,
+{
+    let default_name = default_name.to_string();
+    let exts: Vec<String> = extensions.iter().map(|s| s.to_string()).collect();
+    std::thread::spawn(move || {
+        let ext_refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("Export file", &ext_refs)
+            .save_file()
+        {
+            match std::fs::write(&path, &bytes) {
+                Ok(()) => on_done(format!("Saved to {}", path.display())),
+                Err(e) => on_done(format!("Save failed: {e}")),
+            }
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_file_save<F>(default_name: &str, _extensions: &[&str], bytes: Vec<u8>, on_done: F)
+where
+    F: FnOnce(String) + 'static,
+{
+    use wasm_bindgen::JsCast;
+    let trigger = || -> Result<(), wasm_bindgen::JsValue> {
+        let window = web_sys::window().ok_or("no window")?;
+        let document = window.document().ok_or("no document")?;
+        let array = js_sys::Uint8Array::from(bytes.as_slice());
+        let parts = js_sys::Array::new();
+        parts.push(&array.buffer());
+        let opts = web_sys::BlobPropertyBag::new();
+        opts.set_type("application/octet-stream");
+        let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts)?;
+        let url = web_sys::Url::create_object_url_with_blob(&blob)?;
+        let a: web_sys::HtmlAnchorElement = document.create_element("a")?.dyn_into()?;
+        a.set_href(&url);
+        a.set_download(default_name);
+        a.click();
+        web_sys::Url::revoke_object_url(&url)?;
+        Ok(())
+    };
+    match trigger() {
+        Ok(()) => on_done(format!("Downloaded {default_name}")),
+        Err(e) => on_done(format!("Browser download failed: {e:?}")),
+    }
+}

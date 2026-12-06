@@ -1,6 +1,6 @@
-use eframe::egui::{self, Color32, Pos2, Stroke, Vec2};
+use eframe::egui::{self, Pos2, Stroke, Vec2};
 
-use crate::theme::{shift_color32, UiTheme};
+use crate::theme::UiTheme;
 
 /// Draw a crisp, DPI-scalable castle battlement / dungeon wall emblem in the UI.
 pub fn draw_dungeonwalls_icon(ui: &mut egui::Ui, size: f32, ui_theme: UiTheme) -> egui::Response {
@@ -11,10 +11,11 @@ pub fn draw_dungeonwalls_icon(ui: &mut egui::Ui, size: f32, ui_theme: UiTheme) -
     let oy = rect.top();
     let p = |nx: f32, ny: f32| Pos2::new(ox + nx * size, oy + ny * size);
 
-    let fill_dark = shift_color32(Color32::from_rgb(36, 68, 118), ui_theme);
-    let fill_mid = shift_color32(Color32::from_rgb(56, 108, 178), ui_theme);
-    let fill_light = shift_color32(Color32::from_rgb(92, 156, 228), ui_theme);
-    let accent = Color32::from_rgb(242, 214, 112);
+    let pal = ui_theme.palette();
+    let fill_dark = pal.icon_dark;
+    let fill_mid = pal.icon_mid;
+    let fill_light = pal.icon_light;
+    let accent = pal.icon_accent;
 
     // Lower main stone wall block
     painter.add(egui::Shape::convex_polygon(
@@ -44,10 +45,7 @@ pub fn draw_dungeonwalls_icon(ui: &mut egui::Ui, size: f32, ui_theme: UiTheme) -
         ));
     }
 
-    let edge = Stroke::new(
-        (size * 0.045).max(1.0),
-        shift_color32(Color32::from_rgb(220, 236, 255), ui_theme),
-    );
+    let edge = Stroke::new((size * 0.045).max(1.0), pal.icon_edge);
     let mortar = Stroke::new((size * 0.036).max(1.0), accent);
 
     // Mortar courses

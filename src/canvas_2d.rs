@@ -14,7 +14,7 @@ use crate::geometry_2d::{
 use crate::model::{
     DrawTool, PolygonToolMode, RegularPolyInfo, SceneConfig, ShapeKind, VectorObject, WallDoor,
 };
-use crate::theme::{shift_color32, UiTheme};
+use crate::theme::UiTheme;
 
 #[derive(Debug, Clone)]
 pub enum Canvas2DAction {
@@ -310,7 +310,7 @@ impl Canvas2DState {
 
         // Draw everything
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, shift_color32(Color32::from_rgb(24, 27, 34), ui_theme));
+        painter.rect_filled(rect, 0.0, ui_theme.palette().canvas_backdrop);
         self.draw_grid(&painter, rect, scene, ref_tex, ui_theme);
         self.draw_objects(&painter, rect, scene, tool, selected_ids, ui_theme);
         self.draw_draft_and_cursor(
@@ -1141,6 +1141,7 @@ impl Canvas2DState {
         ref_tex: Option<(&egui::TextureHandle, u32, u32)>,
         ui_theme: UiTheme,
     ) {
+        let pal = ui_theme.palette();
         let gw = scene.grid.width_squares as f32;
         let gh = scene.grid.height_squares as f32;
 
@@ -1150,11 +1151,7 @@ impl Canvas2DState {
             Pos2::new(p_bl.x, p_tr.y),
             Pos2::new(p_tr.x, p_bl.y),
         );
-        painter.rect_filled(
-            board_rect,
-            0.0,
-            shift_color32(Color32::from_rgb(30, 35, 46), ui_theme),
-        );
+        painter.rect_filled(board_rect, 0.0, pal.board_fill);
 
         // Optional 2D Battlemap Reference Image beneath grid lines & walls
         if scene.reference_image.visible && scene.reference_image.show_in_2d {
@@ -1176,18 +1173,9 @@ impl Canvas2DState {
             }
         }
 
-        let minor_stroke = Stroke::new(
-            1.0_f32,
-            shift_color32(Color32::from_rgb(39, 46, 59), ui_theme),
-        );
-        let major_stroke = Stroke::new(
-            1.0_f32,
-            shift_color32(Color32::from_rgb(58, 70, 92), ui_theme),
-        );
-        let border_stroke = Stroke::new(
-            1.8_f32,
-            shift_color32(Color32::from_rgb(95, 138, 196), ui_theme),
-        );
+        let minor_stroke = Stroke::new(1.0_f32, pal.grid_minor);
+        let major_stroke = Stroke::new(1.0_f32, pal.grid_major);
+        let border_stroke = Stroke::new(1.8_f32, pal.grid_border);
 
         if self.px_per_sq >= 28.0 {
             for ix in 1..(scene.grid.width_squares * 4) {
@@ -1226,7 +1214,7 @@ impl Canvas2DState {
         painter.rect_stroke(board_rect, 0.0, border_stroke);
 
         // Axis labels (inches)
-        let label_col = shift_color32(Color32::from_rgb(138, 152, 176), ui_theme);
+        let label_col = pal.axis_label;
         let sq_in = scene.grid.square_size_in;
         for ix in 0..=scene.grid.width_squares {
             let p = self.grid_to_screen(Vec2::new(ix as f32, 0.0), rect);
@@ -1259,6 +1247,7 @@ impl Canvas2DState {
         selected_ids: &[u64],
         ui_theme: UiTheme,
     ) {
+        let pal = ui_theme.palette();
         let sq_mm = scene.grid.square_size_mm().max(1.0);
         let show_handles = selected_ids.len() == 1;
 
@@ -1271,24 +1260,18 @@ impl Canvas2DState {
             // 1. Draw exact wall footprint fill & outline (including any doorway breaks)
             let footprints = build_shape_footprints(obj, &scene.grid, &scene.wall);
             for fp in footprints {
-                let fill_col = shift_color32(
-                    if is_sel {
-                        Color32::from_rgba_unmultiplied(105, 195, 255, 78)
-                    } else {
-                        Color32::from_rgba_unmultiplied(92, 138, 196, 52)
-                    },
-                    ui_theme,
-                );
+                let fill_col = if is_sel {
+                    pal.wall_fill_selected
+                } else {
+                    pal.wall_fill
+                };
                 self.paint_footprint_fill(painter, rect, &fp.outer_ccw, &fp.holes_cw, sq_mm, fill_col);
 
-                let wall_outline_col = shift_color32(
-                    if is_sel {
-                        Color32::from_rgb(130, 215, 255)
-                    } else {
-                        Color32::from_rgb(95, 130, 175)
-                    },
-                    ui_theme,
-                );
+                let wall_outline_col = if is_sel {
+                    pal.wall_outline_selected
+                } else {
+                    pal.wall_outline
+                };
                 let wall_stroke = Stroke::new(1.1_f32, wall_outline_col);
                 let outer_screen: Vec<Pos2> = fp
                     .outer_ccw
@@ -1311,9 +1294,9 @@ impl Canvas2DState {
                 let line_col = if is_sel {
                     Color32::WHITE
                 } else if is_freehand {
-                    Color32::from_rgb(242, 193, 90)
+                    pal.line_freehand
                 } else {
-                    shift_color32(Color32::from_rgb(107, 200, 255), ui_theme)
+                    pal.line_straight
                 };
                 let width = if is_sel { 2.4_f32 } else { 1.8_f32 };
                 if obj.supports_doors() && !obj.doors.is_empty() {
@@ -1342,9 +1325,9 @@ impl Canvas2DState {
                     obj.custom_thickness_mm.unwrap_or(scene.wall.thickness_mm) / sq_mm;
                 let tick_half_px = (thickness_grid * 0.5 * self.px_per_sq + 3.0).max(6.0);
                 let door_col = if is_sel {
-                    Color32::from_rgb(255, 205, 105)
+                    pal.door_marker_selected
                 } else {
-                    Color32::from_rgb(242, 165, 75)
+                    pal.door_marker
                 };
                 let show_door_handle = (is_sel && show_handles) || tool == DrawTool::Door;
                 for d in &obj.doors {
@@ -1375,7 +1358,7 @@ impl Canvas2DState {
                     if is_sel {
                         Color32::from_rgb(245, 214, 112)
                     } else {
-                        shift_color32(Color32::from_rgb(180, 195, 220), ui_theme)
+                        pal.badge_unselected
                     },
                 );
             }
@@ -1535,10 +1518,8 @@ impl Canvas2DState {
         world_raw: Option<Vec2>,
         ui_theme: UiTheme,
     ) {
-        let draft_stroke = Stroke::new(
-            2.0_f32,
-            shift_color32(Color32::from_rgb(125, 225, 255), ui_theme),
-        );
+        let pal = ui_theme.palette();
+        let draft_stroke = Stroke::new(2.0_f32, pal.draft_stroke);
         let sq_in = scene.grid.square_size_in;
         let mut measure_label: Option<String> = None;
 
@@ -1586,12 +1567,7 @@ impl Canvas2DState {
                 let a = self.grid_to_screen(*start, rect);
                 let b = self.grid_to_screen(*current, rect);
                 let r = Rect::from_two_pos(a, b);
-                painter.rect(
-                    r,
-                    0.0,
-                    shift_color32(Color32::from_rgba_unmultiplied(105, 195, 255, 45), ui_theme),
-                    draft_stroke,
-                );
+                painter.rect(r, 0.0, pal.draft_fill, draft_stroke);
                 let w = (current.x - start.x).abs() * sq_in;
                 let h = (current.y - start.y).abs() * sq_in;
                 measure_label = Some(format!("{w:.2}\" × {h:.2}\""));
@@ -1599,12 +1575,7 @@ impl Canvas2DState {
             ActiveDraft::Circle { center, radius } => {
                 let c = self.grid_to_screen(*center, rect);
                 let r_px = *radius * self.px_per_sq;
-                painter.circle(
-                    c,
-                    r_px,
-                    shift_color32(Color32::from_rgba_unmultiplied(105, 195, 255, 45), ui_theme),
-                    draft_stroke,
-                );
+                painter.circle(c, r_px, pal.draft_fill, draft_stroke);
                 measure_label = Some(format!("R {:.2}\"", *radius * sq_in));
             }
             ActiveDraft::RegularPolygon {
@@ -1645,11 +1616,8 @@ impl Canvas2DState {
             painter.rect(
                 r,
                 0.0,
-                shift_color32(Color32::from_rgba_unmultiplied(115, 200, 255, 36), ui_theme),
-                Stroke::new(
-                    1.4_f32,
-                    shift_color32(Color32::from_rgb(115, 200, 255), ui_theme),
-                ),
+                pal.marquee_fill,
+                Stroke::new(1.4_f32, pal.marquee_stroke),
             );
         }
 

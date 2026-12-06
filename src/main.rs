@@ -1489,79 +1489,38 @@ mod tests {
     }
 
     #[test]
-    fn ui_theme_hue_shift_preserves_lightness_saturation_and_alpha() {
+    fn curated_ui_themes_roundtrip_and_stay_dark_mode() {
+        use std::collections::HashSet;
         use eframe::egui::Color32;
 
-        use crate::theme::{
-            build_egui_visuals, rgb_to_hsl, shift_color32, shift_rgb_f32, UiTheme,
-            DEFAULT_UI_HUE_DEG,
-        };
+        use crate::theme::UiTheme;
 
-        let sample = Color32::from_rgba_unmultiplied(92, 138, 196, 173);
-        assert_eq!(shift_color32(sample, UiTheme::default()), sample);
+        assert_eq!(UiTheme::default(), UiTheme::SlateBlue);
+        let default_pal = UiTheme::SlateBlue.palette();
+        assert_eq!(default_pal.board_fill, Color32::from_rgb(30, 35, 46));
+        assert_eq!(default_pal.line_straight, Color32::from_rgb(107, 200, 255));
+        assert_eq!(default_pal.icon_dark, Color32::from_rgb(36, 68, 118));
 
-        let (_, s0, l0) = rgb_to_hsl(92.0 / 255.0, 138.0 / 255.0, 196.0 / 255.0);
-        for hue in [0.0_f32, 60.0, 120.0, 180.0, 270.0, 330.0] {
-            let theme = UiTheme {
-                hue_deg: hue,
-                saturation: 1.0,
-            };
-            let shifted = shift_color32(sample, theme);
-            assert_eq!(shifted.a(), 173, "alpha must be preserved at hue {hue}");
-            let [r, g, b, _] = shifted.to_srgba_unmultiplied();
-            let (_, s1, l1) = rgb_to_hsl(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+        let mut keys = HashSet::new();
+        let mut swatches = HashSet::new();
+        for theme in UiTheme::ALL {
+            assert!(keys.insert(theme.storage_key()));
+            assert_eq!(UiTheme::from_storage_key(theme.storage_key()), Some(theme));
+            assert!(!theme.label().is_empty());
+
+            let pal = theme.palette();
+            swatches.insert(pal.swatch.to_array());
+
+            let visuals = theme.build_egui_visuals();
+            assert!(visuals.dark_mode);
+            let [r, g, b, _] = visuals.panel_fill.to_array();
+            let lum = (r as f32 * 0.299 + g as f32 * 0.587 + b as f32 * 0.114) / 255.0;
             assert!(
-                (s1 - s0).abs() < 0.03 && (l1 - l0).abs() < 0.02,
-                "HSL saturation/lightness drifted at hue {hue}: ({s0:.3},{l0:.3}) -> ({s1:.3},{l1:.3})"
+                lum < 0.22,
+                "{:?} panel_fill should stay dark (lum={lum:.3})",
+                theme
             );
-
-            let grid_base = [0.18_f32, 0.21, 0.27];
-            let (_, gs0, gl0) = rgb_to_hsl(grid_base[0], grid_base[1], grid_base[2]);
-            let gs_col = shift_rgb_f32(grid_base, theme);
-            let (_, gs1, gl1) = rgb_to_hsl(gs_col[0], gs_col[1], gs_col[2]);
-            assert!((gs1 - gs0).abs() < 1e-4 && (gl1 - gl0).abs() < 1e-4);
-
-            for sat in [0.0_f32, 0.5, 1.0] {
-                let visuals = build_egui_visuals(UiTheme {
-                    hue_deg: hue,
-                    saturation: sat,
-                });
-                assert!(visuals.dark_mode);
-                let [pr, pg, pb, _] = visuals.panel_fill.to_array();
-                let (_, _, pl) =
-                    rgb_to_hsl(pr as f32 / 255.0, pg as f32 / 255.0, pb as f32 / 255.0);
-                assert!(pl < 0.2, "panel fill should stay dark at hue {hue} sat {sat} (l={pl:.3})");
-            }
         }
-
-        // Verify saturation scaling: 0% -> neutral grayscale; 50% -> halved saturation, preserved lightness
-        let gray_theme = UiTheme {
-            hue_deg: DEFAULT_UI_HUE_DEG,
-            saturation: 0.0,
-        };
-        let gray = shift_color32(sample, gray_theme);
-        assert_eq!(gray.a(), 173);
-        let [gr, gg, gb, _] = gray.to_srgba_unmultiplied();
-        assert_eq!(gr, gg);
-        assert_eq!(gg, gb);
-        let (_, _, gl) = rgb_to_hsl(gr as f32 / 255.0, gg as f32 / 255.0, gb as f32 / 255.0);
-        assert!((gl - l0).abs() < 0.01);
-
-        let muted = shift_color32(
-            sample,
-            UiTheme {
-                hue_deg: 142.0,
-                saturation: 0.5,
-            },
-        );
-        assert_eq!(muted.a(), 173);
-        let [mr, mg, mb, _] = muted.to_srgba_unmultiplied();
-        let (_, ms, ml) = rgb_to_hsl(mr as f32 / 255.0, mg as f32 / 255.0, mb as f32 / 255.0);
-        assert!((ms - s0 * 0.5).abs() < 0.03);
-        assert!((ml - l0).abs() < 0.02);
-
-        let grid_gray = shift_rgb_f32([0.18, 0.21, 0.27], gray_theme);
-        assert!((grid_gray[0] - grid_gray[1]).abs() < 1e-5);
-        assert!((grid_gray[1] - grid_gray[2]).abs() < 1e-5);
+        assert_eq!(swatches.len(), UiTheme::ALL.len());
     }
 }

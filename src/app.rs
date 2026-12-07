@@ -36,6 +36,7 @@ pub struct DungeonWallsApp {
     redo_stack: Vec<SceneConfig>,
 
     view_mode: ViewMode,
+    split_ratio: f32,
     active_tool: DrawTool,
     polygon_mode: PolygonToolMode,
     door_width_squares: f32,
@@ -106,6 +107,7 @@ impl DungeonWallsApp {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             view_mode: ViewMode::View2D,
+            split_ratio: 0.5,
             active_tool: DrawTool::Select,
             polygon_mode: PolygonToolMode::default(),
             door_width_squares: 1.0,
@@ -632,7 +634,8 @@ impl DungeonWallsApp {
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Tab) {
                 self.view_mode = match self.view_mode {
-                    ViewMode::View2D => ViewMode::View3D,
+                    ViewMode::View2D => ViewMode::Split,
+                    ViewMode::Split => ViewMode::View3D,
                     ViewMode::View3D => ViewMode::View2D,
                 };
             }
@@ -669,7 +672,7 @@ impl DungeonWallsApp {
                 } else if i.key_pressed(egui::Key::M) && self.can_merge_selected() {
                     self.perform_merge_selected();
                 } else if (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
-                    && self.view_mode == ViewMode::View2D
+                    && self.view_mode.shows_2d()
                 {
                     if !self.selected_ids.is_empty() {
                         self.push_undo(self.scene.clone());
@@ -684,6 +687,137 @@ impl DungeonWallsApp {
                 }
             }
         });
+    }
+
+    fn show_2d_pane(&mut self, ui: &mut egui::Ui) {
+        let mut pending_undo: Option<SceneConfig> = None;
+        let mut sel = std::mem::take(&mut self.selected_ids);
+        let ref_tex = match (&self.ref_image_tex, &self.ref_image_data) {
+            (Some(tex), Some(data)) => Some((tex, data.width, data.height)),
+            _ => None,
+        };
+        let action = self.canvas_2d.show(
+            ui,
+            &mut self.scene,
+            self.active_tool,
+            self.polygon_mode,
+            self.door_width_squares,
+            self.ui_theme,
+            &mut sel,
+            ref_tex,
+            &mut |snap| {
+                pending_undo = Some(snap.clone());
+            },
+        );
+        self.selected_ids = sel;
+        if let Some(snap) = pending_undo {
+            self.push_undo(snap);
+        }
+        match action {
+            Canvas2DAction::None | Canvas2DAction::SelectionChanged => {}
+            Canvas2DAction::Status(msg) => {
+                self.status_message = msg;
+            }
+            Canvas2DAction::SceneModified { status, .. } => {
+                self.sync_selection_and_export();
+                self.dirty_mesh = true;
+                if let Some(msg) = status {
+                    self.status_message = msg;
+                }
+            }
+        }
+    }
+
+    fn show_3d_pane(&mut self, ui: &mut egui::Ui) {
+        let (rect, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+
+        if response.dragged_by(egui::PointerButton::Primary) {
+            let delta = response.drag_delta();
+            self.camera.yaw -= delta.x * 0.009;
+            self.camera.pitch = (self.camera.pitch + delta.y * 0.009).clamp(0.05, 1.54);
+        }
+        if response.dragged_by(egui::PointerButton::Secondary)
+            || response.dragged_by(egui::PointerButton::Middle)
+        {
+            let delta = response.drag_delta();
+            self.camera.pan(delta.x, delta.y);
+        }
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.01 {
+                self.camera.distance =
+                    (self.camera.distance * (1.0 - scroll * 0.002)).clamp(30.0, 2200.0);
+            }
+        }
+        if response.double_clicked() {
+            self.camera = OrbitCamera::for_grid(
+                self.scene.grid.width_mm(),
+                self.scene.grid.height_mm(),
+                self.scene.wall.height_mm,
+            );
+        }
+
+        let aspect = rect.width() / rect.height().max(1.0);
+        let camera = self.camera;
+        let mesh = self.mesh.clone();
+        let grid = self.scene.grid.clone();
+        let mesh_gen = self.mesh_generation;
+        let grid_gen = self.grid_generation;
+        let wall_color = self.scene.wall_color;
+        let top_color = self.scene.top_color;
+        let ui_theme = self.ui_theme;
+        let selected_ids = self.selected_ids.clone();
+        let wireframe = self.wireframe;
+        let ref_data = self.ref_image_data.clone();
+        let ref_gen = self.ref_image_generation;
+        let ref_plane = if self.scene.reference_image.visible && self.scene.reference_image.show_in_3d {
+            ref_data.as_ref().map(|d| {
+                let (gmin, gmax) =
+                    self.scene
+                        .reference_image
+                        .world_bounds_grid(&self.scene.grid, d.width, d.height);
+                let sq_mm = self.scene.grid.square_size_mm();
+                RefPlaneQuad {
+                    min_mm: [gmin[0] * sq_mm, gmin[1] * sq_mm],
+                    max_mm: [gmax[0] * sq_mm, gmax[1] * sq_mm],
+                    opacity: self.scene.reference_image.opacity,
+                }
+            })
+        } else {
+            None
+        };
+        let renderer_arc = self.gl_renderer.clone();
+
+        let callback = egui::PaintCallback {
+            rect,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                move |_info, painter| {
+                    let gl = painter.gl();
+                    let mut guard = renderer_arc.lock().unwrap();
+                    if let Some(renderer) = guard.as_mut() {
+                        renderer.upload_reference_image_if_needed(
+                            gl,
+                            ref_data.as_deref(),
+                            ref_gen,
+                        );
+                        renderer.upload_grid_if_needed(gl, &grid, grid_gen, ui_theme);
+                        renderer.upload_mesh_if_needed(gl, &mesh, mesh_gen);
+                        renderer.paint(
+                            gl,
+                            aspect,
+                            camera,
+                            wall_color,
+                            top_color,
+                            &selected_ids,
+                            ref_plane,
+                            wireframe,
+                        );
+                    }
+                },
+            )),
+        };
+        ui.painter().add(callback);
     }
 }
 
@@ -706,7 +840,7 @@ impl eframe::App for DungeonWallsApp {
         self.rebuild_heightmap_if_needed(ctx);
         self.rebuild_ref_tex_if_needed(ctx);
 
-        if self.dirty_mesh && self.view_mode == ViewMode::View3D {
+        if self.dirty_mesh && self.view_mode.shows_3d() {
             self.rebuild_mesh_now();
         }
 
@@ -720,17 +854,41 @@ impl eframe::App for DungeonWallsApp {
                 let mid_max_w = (ui.available_width() - 326.0).max(240.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(mid_max_w);
-                    // Row 1: View Mode Switcher + 2D Vector Tools + Undo/Redo + Demo/Clear
+                    // Row 1: View Mode Toggle (2D / 3D / Split) + 2D Vector Tools + Undo/Redo + Demo/Clear
                     ui.horizontal_wrapped(|ui| {
-                        for vm in [ViewMode::View2D, ViewMode::View3D] {
-                            let selected = self.view_mode == vm;
-                            let text = egui::RichText::new(vm.label()).strong();
-                            if ui.selectable_label(selected, text).clicked() && !selected {
-                                self.view_mode = vm;
-                                if vm == ViewMode::View3D && self.dirty_mesh {
+                        if ui
+                            .selectable_label(
+                                self.view_mode.shows_2d(),
+                                egui::RichText::new("2D Blueprint").strong(),
+                            )
+                            .on_hover_text(
+                                "Toggle 2D Blueprint pane (leave both on for side-by-side split view)",
+                            )
+                            .clicked()
+                        {
+                            let next = self.view_mode.toggle_2d();
+                            if next != self.view_mode {
+                                self.view_mode = next;
+                                self.status_message = format!("View mode: {}.", next.label());
+                            }
+                        }
+                        if ui
+                            .selectable_label(
+                                self.view_mode.shows_3d(),
+                                egui::RichText::new("3D Model").strong(),
+                            )
+                            .on_hover_text(
+                                "Toggle 3D Model pane (leave both on for side-by-side split view)",
+                            )
+                            .clicked()
+                        {
+                            let next = self.view_mode.toggle_3d();
+                            if next != self.view_mode {
+                                self.view_mode = next;
+                                if next.shows_3d() && self.dirty_mesh {
                                     self.rebuild_mesh_now();
                                 }
-                                self.status_message = format!("Switched to {} view.", vm.label());
+                                self.status_message = format!("View mode: {}.", next.label());
                             }
                         }
 
@@ -744,7 +902,9 @@ impl eframe::App for DungeonWallsApp {
                                 if self.active_tool != tool {
                                     self.canvas_2d.cancel_draft();
                                     self.active_tool = tool;
-                                    self.view_mode = ViewMode::View2D;
+                                    if !self.view_mode.shows_2d() {
+                                        self.view_mode = ViewMode::View2D;
+                                    }
                                 }
                             }
                         }
@@ -890,7 +1050,7 @@ impl eframe::App for DungeonWallsApp {
                             );
                         }
                         #[cfg(not(target_arch = "wasm32"))]
-                        if self.view_mode == ViewMode::View3D {
+                        if self.view_mode.shows_3d() {
                             ui.checkbox(&mut self.wireframe, "Wireframe");
                         }
                     });
@@ -2011,146 +2171,100 @@ impl eframe::App for DungeonWallsApp {
                 }
             });
 
-        // Central Panel: 2D Blueprint Canvas OR 3D Model Viewport
+        // Central Panel: 2D Blueprint Canvas, 3D Model Viewport, or Side-by-Side Split
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(self.ui_theme.palette().canvas_backdrop))
             .show(ctx, |ui| match self.view_mode {
-                ViewMode::View2D => {
-                    let mut pending_undo: Option<SceneConfig> = None;
-                    let mut sel = std::mem::take(&mut self.selected_ids);
-                    let ref_tex = match (&self.ref_image_tex, &self.ref_image_data) {
-                        (Some(tex), Some(data)) => Some((tex, data.width, data.height)),
-                        _ => None,
-                    };
-                    let action = self.canvas_2d.show(
-                        ui,
-                        &mut self.scene,
-                        self.active_tool,
-                        self.polygon_mode,
-                        self.door_width_squares,
-                        self.ui_theme,
-                        &mut sel,
-                        ref_tex,
-                        &mut |snap| {
-                            pending_undo = Some(snap.clone());
-                        },
-                    );
-                    self.selected_ids = sel;
-                    if let Some(snap) = pending_undo {
-                        self.push_undo(snap);
-                    }
-                    match action {
-                        Canvas2DAction::None | Canvas2DAction::SelectionChanged => {}
-                        Canvas2DAction::Status(msg) => {
-                            self.status_message = msg;
-                        }
-                        Canvas2DAction::SceneModified { status, .. } => {
-                            self.sync_selection_and_export();
-                            self.dirty_mesh = true;
-                            if let Some(msg) = status {
-                                self.status_message = msg;
-                            }
-                        }
-                    }
-                }
-                ViewMode::View3D => {
-                    let (rect, response) =
-                        ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                ViewMode::View2D => self.show_2d_pane(ui),
+                ViewMode::View3D => self.show_3d_pane(ui),
+                ViewMode::Split => {
+                    let total_rect = ui.available_rect_before_wrap();
+                    let sep_w = 6.0_f32;
+                    let usable_w = (total_rect.width() - sep_w).max(2.0);
+                    let min_pane = (usable_w * 0.2).min(140.0);
+                    let left_w = (usable_w * self.split_ratio)
+                        .clamp(min_pane, (usable_w - min_pane).max(min_pane));
 
-                    if response.dragged_by(egui::PointerButton::Primary) {
-                        let delta = response.drag_delta();
-                        self.camera.yaw -= delta.x * 0.009;
-                        self.camera.pitch = (self.camera.pitch + delta.y * 0.009).clamp(0.05, 1.54);
+                    let left_rect = egui::Rect::from_min_max(
+                        total_rect.min,
+                        egui::Pos2::new(total_rect.left() + left_w, total_rect.bottom()),
+                    );
+                    let sep_rect = egui::Rect::from_min_max(
+                        egui::Pos2::new(left_rect.right(), total_rect.top()),
+                        egui::Pos2::new(left_rect.right() + sep_w, total_rect.bottom()),
+                    );
+                    let right_rect = egui::Rect::from_min_max(
+                        egui::Pos2::new(sep_rect.right(), total_rect.top()),
+                        total_rect.max,
+                    );
+
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+                        ui.set_clip_rect(left_rect);
+                        self.show_2d_pane(ui);
+                    });
+
+                    // Ensure edits in the 2D pane update the 3D pane immediately on the same frame
+                    if self.dirty_mesh {
+                        self.rebuild_mesh_now();
                     }
-                    if response.dragged_by(egui::PointerButton::Secondary)
-                        || response.dragged_by(egui::PointerButton::Middle)
-                    {
-                        let delta = response.drag_delta();
-                        self.camera.pan(delta.x, delta.y);
+
+                    let sep_resp = ui.interact(
+                        sep_rect,
+                        ui.id().with("view_mode_split_divider"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if sep_resp.hovered() || sep_resp.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                     }
-                    if response.hovered() {
-                        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                        if scroll.abs() > 0.01 {
-                            self.camera.distance =
-                                (self.camera.distance * (1.0 - scroll * 0.002)).clamp(30.0, 2200.0);
-                        }
+                    if sep_resp.dragged() {
+                        self.split_ratio =
+                            ((left_w + sep_resp.drag_delta().x) / usable_w).clamp(0.2, 0.8);
                     }
-                    if response.double_clicked() {
-                        self.camera = OrbitCamera::for_grid(
-                            self.scene.grid.width_mm(),
-                            self.scene.grid.height_mm(),
-                            self.scene.wall.height_mm,
+                    if sep_resp.double_clicked() {
+                        self.split_ratio = 0.5;
+                    }
+
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                        ui.set_clip_rect(right_rect);
+                        self.show_3d_pane(ui);
+                    });
+
+                    // Paint divider, grip, and subtle corner pane badges
+                    let pal = self.ui_theme.palette();
+                    let painter = ui.painter();
+                    painter.rect_filled(sep_rect, 0.0, pal.list_bg);
+                    let grip_col = if sep_resp.hovered() || sep_resp.dragged() {
+                        pal.wall_outline_selected
+                    } else {
+                        pal.list_stroke
+                    };
+                    let grip_rect = egui::Rect::from_center_size(
+                        sep_rect.center(),
+                        egui::vec2(2.0, 32.0),
+                    );
+                    painter.rect_filled(grip_rect, 1.0, grip_col);
+
+                    for (pane_rect, tag) in [(left_rect, "2D"), (right_rect, "3D")] {
+                        let badge_rect = egui::Rect::from_min_size(
+                            egui::Pos2::new(pane_rect.right() - 34.0, pane_rect.top() + 8.0),
+                            egui::vec2(26.0, 18.0),
+                        );
+                        painter.rect_filled(badge_rect, 4.0, pal.list_bg);
+                        painter.rect_stroke(
+                            badge_rect,
+                            4.0,
+                            egui::Stroke::new(1.0_f32, pal.list_stroke),
+                        );
+                        painter.text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            tag,
+                            egui::FontId::proportional(10.5),
+                            pal.axis_label,
                         );
                     }
 
-                    let aspect = rect.width() / rect.height().max(1.0);
-                    let camera = self.camera;
-                    let mesh = self.mesh.clone();
-                    let grid = self.scene.grid.clone();
-                    let mesh_gen = self.mesh_generation;
-                    let grid_gen = self.grid_generation;
-                    let wall_color = self.scene.wall_color;
-                    let top_color = self.scene.top_color;
-                    let ui_theme = self.ui_theme;
-                    let selected_ids = self.selected_ids.clone();
-                    let wireframe = self.wireframe;
-                    let ref_data = self.ref_image_data.clone();
-                    let ref_gen = self.ref_image_generation;
-                    let ref_plane = if self.scene.reference_image.visible
-                        && self.scene.reference_image.show_in_3d
-                    {
-                        ref_data.as_ref().map(|d| {
-                            let (gmin, gmax) = self.scene.reference_image.world_bounds_grid(
-                                &self.scene.grid,
-                                d.width,
-                                d.height,
-                            );
-                            let sq_mm = self.scene.grid.square_size_mm();
-                            RefPlaneQuad {
-                                min_mm: [gmin[0] * sq_mm, gmin[1] * sq_mm],
-                                max_mm: [gmax[0] * sq_mm, gmax[1] * sq_mm],
-                                opacity: self.scene.reference_image.opacity,
-                            }
-                        })
-                    } else {
-                        None
-                    };
-                    let renderer_arc = self.gl_renderer.clone();
-
-                    let callback = egui::PaintCallback {
-                        rect,
-                        callback: Arc::new(eframe::egui_glow::CallbackFn::new(
-                            move |_info, painter| {
-                                let gl = painter.gl();
-                                let mut guard = renderer_arc.lock().unwrap();
-                                if let Some(renderer) = guard.as_mut() {
-                                    renderer.upload_reference_image_if_needed(
-                                        gl,
-                                        ref_data.as_deref(),
-                                        ref_gen,
-                                    );
-                                    renderer.upload_grid_if_needed(
-                                        gl,
-                                        &grid,
-                                        grid_gen,
-                                        ui_theme,
-                                    );
-                                    renderer.upload_mesh_if_needed(gl, &mesh, mesh_gen);
-                                    renderer.paint(
-                                        gl,
-                                        aspect,
-                                        camera,
-                                        wall_color,
-                                        top_color,
-                                        &selected_ids,
-                                        ref_plane,
-                                        wireframe,
-                                    );
-                                }
-                            },
-                        )),
-                    };
-                    ui.painter().add(callback);
+                    ui.advance_cursor_after_rect(total_rect);
                 }
             });
     }

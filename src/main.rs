@@ -87,7 +87,7 @@ mod tests {
     use crate::mesh_gen::{build_scene_mesh, build_single_object_mesh, WallMesh};
     use crate::model::{
         FillMode, GridConfig, PresetTexture, ReferenceImageConfig, RegularPolyInfo, SceneConfig,
-        ShapeKind, TopStyle, VectorObject, WallDoor,
+        ShapeKind, TopStyle, VectorObject, ViewMode, WallDoor,
     };
     use crate::stl::{to_ascii_stl, to_binary_stl};
 
@@ -1522,5 +1522,23 @@ mod tests {
             );
         }
         assert_eq!(swatches.len(), UiTheme::ALL.len());
+    }
+
+    #[test]
+    fn view_mode_toggle_supports_2d_3d_and_split() {
+        // From 2D: pressing 2D stays 2D; pressing 3D opens Split
+        assert!(ViewMode::View2D.shows_2d() && !ViewMode::View2D.shows_3d());
+        assert_eq!(ViewMode::View2D.toggle_2d(), ViewMode::View2D);
+        assert_eq!(ViewMode::View2D.toggle_3d(), ViewMode::Split);
+
+        // From Split: both panes active; toggling either turns that one off while keeping the other
+        assert!(ViewMode::Split.shows_2d() && ViewMode::Split.shows_3d());
+        assert_eq!(ViewMode::Split.toggle_2d(), ViewMode::View3D);
+        assert_eq!(ViewMode::Split.toggle_3d(), ViewMode::View2D);
+
+        // From 3D: pressing 3D stays 3D; pressing 2D opens Split
+        assert!(!ViewMode::View3D.shows_2d() && ViewMode::View3D.shows_3d());
+        assert_eq!(ViewMode::View3D.toggle_3d(), ViewMode::View3D);
+        assert_eq!(ViewMode::View3D.toggle_2d(), ViewMode::Split);
     }
 }

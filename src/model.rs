@@ -6,6 +6,7 @@ pub const MM_PER_INCH: f32 = 25.4;
 pub enum ViewMode {
     View2D,
     View3D,
+    Split,
 }
 
 impl ViewMode {
@@ -13,6 +14,31 @@ impl ViewMode {
         match self {
             ViewMode::View2D => "2D Blueprint",
             ViewMode::View3D => "3D Model",
+            ViewMode::Split => "Split (2D + 3D)",
+        }
+    }
+
+    pub fn shows_2d(self) -> bool {
+        matches!(self, ViewMode::View2D | ViewMode::Split)
+    }
+
+    pub fn shows_3d(self) -> bool {
+        matches!(self, ViewMode::View3D | ViewMode::Split)
+    }
+
+    pub fn toggle_2d(self) -> Self {
+        match self {
+            ViewMode::View2D => ViewMode::View2D,
+            ViewMode::View3D => ViewMode::Split,
+            ViewMode::Split => ViewMode::View3D,
+        }
+    }
+
+    pub fn toggle_3d(self) -> Self {
+        match self {
+            ViewMode::View2D => ViewMode::Split,
+            ViewMode::View3D => ViewMode::View3D,
+            ViewMode::Split => ViewMode::View2D,
         }
     }
 }

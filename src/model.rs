@@ -251,6 +251,25 @@ impl Default for WallConfig {
     }
 }
 
+fn default_grime_depth_mm() -> f32 {
+    0.65
+}
+fn default_grime_scale_mm() -> f32 {
+    16.0
+}
+fn default_grime_roughness() -> f32 {
+    0.55
+}
+fn default_grime_wear() -> f32 {
+    0.35
+}
+fn default_grime_base_buildup() -> f32 {
+    0.45
+}
+fn default_grime_seed() -> u32 {
+    1337
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TextureConfig {
     pub preset: PresetTexture,
@@ -262,6 +281,28 @@ pub struct TextureConfig {
     pub blur_passes: u32,
     pub texture_top: bool,
     pub mesh_step_mm: f32,
+    #[serde(default)]
+    pub grime_enabled: bool,
+    #[serde(default = "default_grime_depth_mm")]
+    pub grime_depth_mm: f32,
+    #[serde(default = "default_grime_scale_mm")]
+    pub grime_scale_mm: f32,
+    #[serde(default = "default_grime_roughness")]
+    pub grime_roughness: f32,
+    #[serde(default = "default_grime_wear")]
+    pub grime_wear: f32,
+    #[serde(default = "default_grime_base_buildup")]
+    pub grime_base_buildup: f32,
+    #[serde(default = "default_grime_seed")]
+    pub grime_seed: u32,
+}
+
+impl TextureConfig {
+    /// Returns true if the organic grime/weathering layer alters geometry on walls or tops.
+    pub fn has_grime_effect(&self, has_base_hm: bool) -> bool {
+        self.grime_enabled
+            && (self.grime_depth_mm > 0.01 || (has_base_hm && self.grime_wear > 0.01))
+    }
 }
 
 impl Default for TextureConfig {
@@ -276,6 +317,13 @@ impl Default for TextureConfig {
             blur_passes: 0,
             texture_top: false,
             mesh_step_mm: 0.6,
+            grime_enabled: false,
+            grime_depth_mm: default_grime_depth_mm(),
+            grime_scale_mm: default_grime_scale_mm(),
+            grime_roughness: default_grime_roughness(),
+            grime_wear: default_grime_wear(),
+            grime_base_buildup: default_grime_base_buildup(),
+            grime_seed: default_grime_seed(),
         }
     }
 }

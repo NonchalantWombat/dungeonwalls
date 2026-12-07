@@ -1541,4 +1541,175 @@ mod tests {
         assert_eq!(ViewMode::View3D.toggle_3d(), ViewMode::View3D);
         assert_eq!(ViewMode::View3D.toggle_2d(), ViewMode::Split);
     }
+
+    #[test]
+    fn grime_variation_layer_breaks_tile_regularity_and_stays_watertight() {
+        // 1. Legacy JSON without grime_* fields deserializes cleanly with defaults
+        let legacy_json = r#"{
+            "preset": "StoneBrick",
+            "custom_name": null,
+            "relief_depth_mm": 1.2,
+            "tile_size_in": 1.0,
+            "invert": false,
+            "contrast": 1.0,
+            "blur_passes": 0,
+            "texture_top": false,
+            "mesh_step_mm": 0.6
+        }"#;
+        let legacy_tex: crate::model::TextureConfig =
+            serde_json::from_str(legacy_json).expect("legacy TextureConfig deserialize");
+        assert!(!legacy_tex.grime_enabled);
+        assert!(legacy_tex.grime_depth_mm > 0.0);
+        assert_eq!(legacy_tex.grime_seed, 1337);
+
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+
+        let wall = VectorObject {
+            id: 1,
+            name: "LongWall".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 2.0], [5.0, 2.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: Vec::new(),
+        };
+
+        // 2. Compare repeating pattern vs StoneBrick + grime across two tiles (x = 1..2" vs 2..3")
+        let mut base_scene = SceneConfig::empty();
+        base_scene.texture.preset = PresetTexture::StoneBrick;
+        base_scene.texture.tile_size_in = 1.0;
+        base_scene.texture.relief_depth_mm = 1.2;
+        base_scene.texture.mesh_step_mm = 1.5;
+
+        let base_mesh = build_single_object_mesh(&base_scene, &wall, Some(&hm));
+        assert_watertight_2_manifold(&base_mesh, "stone_brick_no_grime");
+
+        // Helper to measure max |y(x + tile_mm, z) - y(x, z)| along the front wall side (material_id == 0)
+        let max_tile_delta_y = |mesh: &WallMesh| -> f32 {
+            let tile_mm = 25.4_f32;
+            let mut max_diff = 0.0_f32;
+            for va in &mesh.vertices {
+                if va.material_id > 0.5
+                    || va.position[2] < 6.0
+                    || va.position[2] > 42.0
+                    || va.position[0] < 32.0
+                    || va.position[0] > 50.0
+                {
+                    continue;
+                }
+                if let Some(vb) = mesh.vertices.iter().find(|v| {
+                    v.material_id < 0.5
+                        && (v.position[0] - (va.position[0] + tile_mm)).abs() < 0.25
+                        && (v.position[2] - va.position[2]).abs() < 0.25
+                        && (v.position[1] - va.position[1]).abs() < 4.0
+                }) {
+                    max_diff = max_diff.max((vb.position[1] - va.position[1]).abs());
+                }
+            }
+            max_diff
+        };
+
+        // Without grime, repeating tiles at x and x + 25.4mm should match closely
+        let base_delta = max_tile_delta_y(&base_mesh);
+        assert!(
+            base_delta < 0.05,
+            "without grime, tiles should repeat closely (got max_delta={base_delta:.4})"
+        );
+
+        let mut grime_scene = base_scene.clone();
+        grime_scene.texture.grime_enabled = true;
+        grime_scene.texture.grime_depth_mm = 0.9;
+        grime_scene.texture.grime_wear = 0.5;
+        grime_scene.texture.grime_seed = 42;
+
+        let grime_mesh = build_single_object_mesh(&grime_scene, &wall, Some(&hm));
+        assert_watertight_2_manifold(&grime_mesh, "stone_brick_with_grime");
+        let grime_delta = max_tile_delta_y(&grime_mesh);
+        assert!(
+            grime_delta > 0.08,
+            "with grime enabled, adjacent tiles should diverge (got max_delta={grime_delta:.4})"
+        );
+
+        // 3. Changing grime_seed produces distinct geometry
+        let mut seed_scene = grime_scene.clone();
+        seed_scene.texture.grime_seed = 9999;
+        let seed_mesh = build_single_object_mesh(&seed_scene, &wall, Some(&hm));
+        assert_watertight_2_manifold(&seed_mesh, "stone_brick_with_grime_seed_9999");
+        let max_seed_diff = grime_mesh
+            .vertices
+            .iter()
+            .zip(seed_mesh.vertices.iter())
+            .map(|(a, b)| (a.position[1] - b.position[1]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_seed_diff > 0.1,
+            "changing grime_seed should alter displacement (got {max_seed_diff:.4})"
+        );
+
+        // 4. Standalone grime with PresetTexture::None (heightmap = None) & texture_top = true
+        let mut standalone_scene = SceneConfig::empty();
+        standalone_scene.texture.preset = PresetTexture::None;
+        standalone_scene.texture.mesh_step_mm = 1.5;
+        standalone_scene.texture.texture_top = true;
+        standalone_scene.texture.grime_enabled = true;
+        standalone_scene.texture.grime_depth_mm = 0.85;
+        standalone_scene.texture.grime_base_buildup = 0.6;
+
+        let slab = VectorObject {
+            id: 2,
+            name: "WeatheredSlab".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [3.0, 3.0],
+            },
+            fill_mode: FillMode::Filled,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: Vec::new(),
+        };
+        let standalone_mesh = build_single_object_mesh(&standalone_scene, &slab, None);
+        assert_watertight_2_manifold(&standalone_mesh, "standalone_grime_no_heightmap");
+        let top_z_variation = standalone_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.material_id > 0.5 && v.position[2] > 1.0)
+            .map(|v| (v.position[2] - standalone_scene.wall.height_mm).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            top_z_variation > 0.05,
+            "standalone grime + texture_top should displace interior top vertices (got {top_z_variation:.4})"
+        );
+
+        // 5. Hollow room with door + StoneBrick + grime + texture_top stays watertight
+        let mut room_scene = grime_scene;
+        room_scene.texture.texture_top = true;
+        let room = VectorObject {
+            id: 3,
+            name: "WeatheredRoom".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [4.0, 4.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: vec![WallDoor {
+                id: 1,
+                t: 0.125,
+                width_squares: 1.0,
+            }],
+        };
+        let room_mesh = build_single_object_mesh(&room_scene, &room, Some(&hm));
+        assert_watertight_2_manifold(&room_mesh, "hollow_room_door_grime_watertight");
+    }
 }

@@ -21,9 +21,10 @@ Cross-platform 2D-to-3D vector wall and dungeon terrain generator for tabletop R
   - Configurable wall thickness, wall height, and **0.6 mm** default mesh detail step (`0.25–3.0 mm`) with uniform top-cap triangulation.
   - Enclosed shapes toggle cleanly between **Hollow** (perimeter walls with open center) and **Filled** (solid extruded volume).
   - **Top Surface Styles**: Choose **Flat**, **Jagged** (organic height variation along walls and tops), or **Domed** (rounded mound/bubble tops for filled shapes), globally or per object.
-- **Surface Relief Texture (Heightmap)**:
+- **Surface Relief Texture (Heightmap) & Organic Grime**:
   - Open any square repeating image (`PNG`, `JPG`, `BMP`, `WebP`, `TGA`) or choose a built-in seamless tileable preset (`Stone Brick`, `Cobblestone`, `Wood Planks`, `Cave Rock`).
   - Converts the image to a heightmap with contrast, invert, and blur controls and displaces 3D wall and top surfaces cleanly while keeping meshes watertight.
+  - Optional **Organic Grime & Variation** layer adds non-repeating 3D procedural weathering, base-pattern wear, pitted erosion, and floor-hugging buildup to break up tile regularity (works layered over any base texture or standalone on plain walls).
 - **3D Print Ready Export**:
   - Export **Binary STL**, **ASCII STL**, or a **ZIP** of individual pieces + combined scene.
   - Save and reload full scene layouts as JSON.

@@ -1632,7 +1632,7 @@ impl eframe::App for DungeonWallsApp {
                             }
                             if ui
                                 .checkbox(&mut self.scene.texture.texture_top, "Texture Top")
-                                .on_hover_text("Also emboss the heightmap onto top surfaces")
+                                .on_hover_text("Also apply relief and organic grime onto top surfaces")
                                 .changed()
                             {
                                 self.dirty_mesh = true;
@@ -1640,7 +1640,141 @@ impl eframe::App for DungeonWallsApp {
                         });
                     }
 
+                    ui.add_space(6.0);
+                    if ui
+                        .checkbox(
+                            &mut self.scene.texture.grime_enabled,
+                            "Organic Grime & Variation",
+                        )
+                        .on_hover_text(
+                            "Adds non-repeating 3D procedural weathering, grime buildup, and surface erosion on top of the base pattern or plain walls",
+                        )
+                        .changed()
+                    {
+                        self.dirty_mesh = true;
+                    }
+
+                    if self.scene.texture.grime_enabled {
+                        ui.indent("grime_controls", |ui| {
+                            ui.label("Grime Depth (mm)");
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.scene.texture.grime_depth_mm,
+                                        0.0..=3.0,
+                                    )
+                                    .step_by(0.05)
+                                    .suffix(" mm"),
+                                )
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
+                            }
+
+                            ui.label("Feature Scale (mm)");
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.scene.texture.grime_scale_mm,
+                                        4.0..=60.0,
+                                    )
+                                    .step_by(0.5)
+                                    .suffix(" mm"),
+                                )
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
+                            }
+
+                            ui.label("Roughness & Pitting");
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.scene.texture.grime_roughness,
+                                        0.0..=1.0,
+                                    )
+                                    .step_by(0.05),
+                                )
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
+                            }
+
+                            if self.scene.texture.preset != PresetTexture::None {
+                                ui.label("Base Pattern Wear");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.scene.texture.grime_wear,
+                                            0.0..=1.0,
+                                        )
+                                        .step_by(0.05),
+                                    )
+                                    .on_hover_text(
+                                        "Unevenly erodes and subtly warps the repeating base pattern to break tile regularity",
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+                            }
+
+                            ui.label("Base Grime Buildup");
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.scene.texture.grime_base_buildup,
+                                        0.0..=1.0,
+                                    )
+                                    .step_by(0.05),
+                                )
+                                .on_hover_text(
+                                    "Concentrates extra organic crust, moss, or rubble relief near the floor",
+                                )
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.label("Seed:");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.scene.texture.grime_seed)
+                                            .speed(1.0),
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+                                if ui.button("Randomize").clicked() {
+                                    self.scene.texture.grime_seed = self
+                                        .scene
+                                        .texture
+                                        .grime_seed
+                                        .wrapping_mul(1_664_525)
+                                        .wrapping_add(1_013_904_223)
+                                        % 100_000;
+                                    self.dirty_mesh = true;
+                                }
+                            });
+
+                            if self.scene.texture.preset == PresetTexture::None
+                                && ui
+                                    .checkbox(
+                                        &mut self.scene.texture.texture_top,
+                                        "Texture Top",
+                                    )
+                                    .on_hover_text("Also apply organic grime onto top surfaces")
+                                    .changed()
+                            {
+                                self.dirty_mesh = true;
+                            }
+                        });
+                    }
+
                     if self.scene.texture.preset != PresetTexture::None
+                        || self.scene.texture.grime_enabled
                         || self.scene.wall.top_style != TopStyle::Flat
                         || self
                             .scene

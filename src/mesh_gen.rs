@@ -11,7 +11,7 @@ use crate::geometry_2d::{
     build_shape_footprints, dist_point_to_segment, point_in_polygon, Footprint2D,
 };
 use crate::heightmap::Heightmap;
-use crate::model::{PresetTexture, SceneConfig, TopStyle, VectorObject};
+use crate::model::{PresetTexture, SceneConfig, TextureConfig, TopStyle, VectorObject};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -100,12 +100,14 @@ fn append_footprint_mesh(
 
     let z_base = 0.0_f32;
     let height_mm = obj.custom_height_mm.unwrap_or(scene.wall.height_mm).max(1.0);
+    let wall_thickness_mm = obj.custom_thickness_mm.unwrap_or(scene.wall.thickness_mm).max(1.0);
     let step_mm = scene.texture.mesh_step_mm.clamp(0.2, 4.0);
     let tile_mm = (scene.texture.tile_size_in * 25.4).max(2.0);
     let relief_mm = scene.texture.relief_depth_mm.max(0.0);
-    let textured = heightmap.is_some() && relief_mm > 0.01;
+    let has_base_hm = heightmap.is_some() && relief_mm > 0.01;
+    let has_surface_relief = has_base_hm || scene.texture.has_grime_effect(has_base_hm);
     let top_style = obj.effective_top_style(&scene.wall);
-    let needs_perimeter_subdiv = textured || top_style != TopStyle::Flat;
+    let needs_perimeter_subdiv = has_surface_relief || top_style != TopStyle::Flat;
     let obj_id_attr = obj.id as f32;
     let seed = (obj.id as u32).wrapping_mul(2_654_435_761);
 
@@ -122,13 +124,14 @@ fn append_footprint_mesh(
             sl,
             z_base,
             height_mm,
+            wall_thickness_mm,
             top_style,
             scene.wall.jagged_amplitude_mm,
             scene.wall.jagged_frequency,
             seed,
-            textured,
             step_mm,
             heightmap,
+            &scene.texture,
             tile_mm,
             relief_mm,
             obj_id_attr,
@@ -148,9 +151,9 @@ fn append_footprint_mesh(
         scene.wall.dome_height_mm,
         scene.wall.dome_roundness,
         seed,
-        textured && scene.texture.texture_top,
         step_mm,
         heightmap,
+        &scene.texture,
         tile_mm,
         relief_mm,
         obj_id_attr,
@@ -256,6 +259,121 @@ fn value_noise_2d(x: f32, y: f32, seed: u32) -> f32 {
     a + (b - a) * sy
 }
 
+fn hash_3d_unbounded(ix: i32, iy: i32, iz: i32, seed: u32) -> f32 {
+    let mut h = (ix as u32)
+        .wrapping_mul(374_761_393)
+        .wrapping_add((iy as u32).wrapping_mul(668_265_263))
+        .wrapping_add((iz as u32).wrapping_mul(2_147_483_647))
+        .wrapping_add(seed.wrapping_mul(1_442_695_041));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^= h >> 16;
+    (h & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+fn value_noise_3d(x: f32, y: f32, z: f32, seed: u32) -> f32 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let iz = z.floor() as i32;
+    let fx = x - x.floor();
+    let fy = y - y.floor();
+    let fz = z - z.floor();
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let sz = fz * fz * (3.0 - 2.0 * fz);
+
+    let v000 = hash_3d_unbounded(ix, iy, iz, seed);
+    let v100 = hash_3d_unbounded(ix + 1, iy, iz, seed);
+    let v010 = hash_3d_unbounded(ix, iy + 1, iz, seed);
+    let v110 = hash_3d_unbounded(ix + 1, iy + 1, iz, seed);
+    let v001 = hash_3d_unbounded(ix, iy, iz + 1, seed);
+    let v101 = hash_3d_unbounded(ix + 1, iy, iz + 1, seed);
+    let v011 = hash_3d_unbounded(ix, iy + 1, iz + 1, seed);
+    let v111 = hash_3d_unbounded(ix + 1, iy + 1, iz + 1, seed);
+
+    let x00 = v000 + (v100 - v000) * sx;
+    let x10 = v010 + (v110 - v010) * sx;
+    let x01 = v001 + (v101 - v001) * sx;
+    let x11 = v011 + (v111 - v011) * sx;
+
+    let y0 = x00 + (x10 - x00) * sy;
+    let y1 = x01 + (x11 - x01) * sy;
+    y0 + (y1 - y0) * sz
+}
+
+struct GrimeSample {
+    offset_mm: f32,
+    base_scale: f32,
+    uv_warp: Vec2,
+}
+
+fn sample_grime_layer(pos_mm: Vec3, z_frac: f32, tex: &TextureConfig) -> GrimeSample {
+    if !tex.grime_enabled {
+        return GrimeSample {
+            offset_mm: 0.0,
+            base_scale: 1.0,
+            uv_warp: Vec2::ZERO,
+        };
+    }
+
+    let scale = tex.grime_scale_mm.clamp(2.0, 120.0);
+    let rough = tex.grime_roughness.clamp(0.0, 1.0);
+    let wear = tex.grime_wear.clamp(0.0, 1.0);
+    let base_buildup = tex.grime_base_buildup.clamp(0.0, 1.0);
+    let seed = tex.grime_seed;
+
+    let p = pos_mm / scale;
+    let n_macro = value_noise_3d(p.x * 0.45, p.y * 0.45, p.z * 0.45, seed);
+    let n_mid = value_noise_3d(
+        p.x * 1.1 + 13.7,
+        p.y * 1.1 - 7.3,
+        p.z * 1.1 + 5.1,
+        seed.wrapping_add(101),
+    );
+    let n_fine = value_noise_3d(
+        p.x * 2.6 - 19.4,
+        p.y * 2.6 + 11.2,
+        p.z * 2.6 - 3.8,
+        seed.wrapping_add(277),
+    );
+    let pit_raw = (1.0 - (2.0 * n_fine - 1.0).abs()).powi(2);
+
+    let broad = (n_macro - 0.5) * 2.0 * (1.0 - 0.35 * rough);
+    let mid = (n_mid - 0.5) * 2.0 * (0.45 + 0.35 * rough);
+    let fine = ((n_fine - 0.5) * 1.4 - 0.45 * pit_raw) * rough;
+    let var_norm = 0.50 * broad + 0.32 * mid + 0.30 * fine;
+
+    let base_zone = (1.0 - smoothstep(0.0, 0.45, z_frac)) * base_buildup;
+    let clump = smoothstep(0.32, 0.82, 0.65 * n_mid + 0.35 * n_fine);
+    let buildup_norm = base_zone * clump * 0.95;
+
+    let offset_mm = (var_norm + buildup_norm) * tex.grime_depth_mm.max(0.0);
+
+    let (base_scale, uv_warp) = if wear > 0.001 {
+        let n_wear = value_noise_3d(
+            p.x * 0.65 - 23.1,
+            p.y * 0.65 + 17.9,
+            p.z * 0.65 + 9.4,
+            seed.wrapping_add(419),
+        );
+        let wear_patch = smoothstep(0.35, 0.85, n_wear);
+        let base_scale = (1.0 - wear * 0.65 * wear_patch).clamp(0.25, 1.0);
+        let uv_warp_amp = wear * 0.07;
+        let uv_warp = Vec2::new(
+            (n_macro - 0.5) * 2.0 * uv_warp_amp,
+            (n_wear - 0.5) * 2.0 * uv_warp_amp,
+        );
+        (base_scale, uv_warp)
+    } else {
+        (1.0, Vec2::ZERO)
+    };
+
+    GrimeSample {
+        offset_mm,
+        base_scale,
+        uv_warp,
+    }
+}
+
 fn jagged_height_offset(x_mm: f32, y_mm: f32, amp_mm: f32, freq: f32, seed: u32) -> f32 {
     let f = freq.max(0.1);
     let n1 = value_noise_2d(x_mm * f / 28.0, y_mm * f / 28.0, seed);
@@ -289,13 +407,14 @@ fn emit_wall_strip(
     sl: &SubdividedLoop,
     z_base: f32,
     height_mm: f32,
+    wall_thickness_mm: f32,
     top_style: TopStyle,
     jagged_amp_mm: f32,
     jagged_freq: f32,
     seed: u32,
-    textured: bool,
     step_mm: f32,
     heightmap: Option<&Heightmap>,
+    texture: &TextureConfig,
     tile_mm: f32,
     relief_mm: f32,
     obj_id: f32,
@@ -312,13 +431,16 @@ fn emit_wall_strip(
         .collect();
     let max_h = local_heights.iter().copied().fold(height_mm, f32::max);
 
-    let nz = if textured {
+    let has_base_hm = heightmap.is_some() && relief_mm > 0.01;
+    let has_surface_relief = has_base_hm || texture.has_grime_effect(has_base_hm);
+
+    let nz = if has_surface_relief {
         ((max_h / step_mm).ceil() as usize).clamp(4, 300)
     } else {
         1
     };
 
-    if !textured {
+    if !has_surface_relief {
         // Sharp planar quads per side edge
         for i in 0..m {
             let i_next = (i + 1) % m;
@@ -367,10 +489,10 @@ fn emit_wall_strip(
         return;
     }
 
-    let hm = heightmap.expect("textured implies heightmap");
     let rows = nz + 1;
     let mut positions = vec![Vec3::ZERO; rows * m];
     let mut accum_normals = vec![Vec3::ZERO; rows * m];
+    let max_inward = (wall_thickness_mm * 0.22).min(1.25);
 
     for j in 0..rows {
         let frac = j as f32 / nz as f32;
@@ -386,7 +508,17 @@ fn emit_wall_strip(
             let u_coord = sl.arc_s[i] / tile_mm;
             let v_coord = 1.0 - (z_rel / tile_mm);
             let disp = if taper > 0.0 {
-                hm.sample_tiled(u_coord, v_coord) * relief_mm * taper
+                let world_pos = Vec3::new(sl.pts[i].x, sl.pts[i].y, z_base + z_rel);
+                let grime = sample_grime_layer(world_pos, frac, texture);
+                let base_disp = match heightmap {
+                    Some(hm) if has_base_hm => {
+                        hm.sample_tiled(u_coord + grime.uv_warp.x, v_coord + grime.uv_warp.y)
+                            * relief_mm
+                            * grime.base_scale
+                    }
+                    _ => 0.0,
+                };
+                (base_disp + grime.offset_mm).max(-max_inward) * taper
             } else {
                 0.0
             };
@@ -455,9 +587,9 @@ fn emit_caps(
     dome_height_mm: f32,
     dome_roundness: f32,
     seed: u32,
-    texture_top: bool,
     step_mm: f32,
     heightmap: Option<&Heightmap>,
+    texture: &TextureConfig,
     tile_mm: f32,
     relief_mm: f32,
     obj_id: f32,
@@ -490,7 +622,8 @@ fn emit_caps(
     }
 
     // 2. Top Cap
-    let apply_tex = texture_top && heightmap.is_some() && relief_mm > 0.01;
+    let has_base_hm = heightmap.is_some() && relief_mm > 0.01;
+    let apply_tex = texture.texture_top && (has_base_hm || texture.has_grime_effect(has_base_hm));
     let needs_top_grid = apply_tex || top_style != TopStyle::Flat;
 
     if !needs_top_grid {
@@ -597,7 +730,6 @@ fn emit_caps(
         .collect();
 
     if apply_tex {
-        let hm = heightmap.expect("checked above");
         let mut base_norm = vec![Vec3::ZERO; top_verts.len()];
         for &[a, b, c] in &top_tris {
             let pa = pos3[a];
@@ -608,12 +740,24 @@ fn emit_caps(
             base_norm[b] += fn_vec;
             base_norm[c] += fn_vec;
         }
+        let max_inward = (height_mm * 0.20).min(1.25);
         for vi in boundary_count..top_verts.len() {
             let p = top_verts[vi];
             let min_d = min_dist_to_fp(p, fp);
             let taper = smoothstep(0.0, 1.5, min_d);
             if taper > 0.0 {
-                let disp = hm.sample_tiled(p.x / tile_mm, p.y / tile_mm) * relief_mm * taper;
+                let grime = sample_grime_layer(pos3[vi], 1.0, texture);
+                let base_disp = match heightmap {
+                    Some(hm) if has_base_hm => {
+                        hm.sample_tiled(
+                            p.x / tile_mm + grime.uv_warp.x,
+                            p.y / tile_mm + grime.uv_warp.y,
+                        ) * relief_mm
+                            * grime.base_scale
+                    }
+                    _ => 0.0,
+                };
+                let disp = (base_disp + grime.offset_mm).max(-max_inward) * taper;
                 let n = base_norm[vi].normalize_or_zero();
                 let dir = if n.length_squared() > 0.1 { n } else { Vec3::Z };
                 pos3[vi] += dir * disp;

@@ -12,7 +12,7 @@ Cross-platform 2D-to-3D vector wall and dungeon terrain generator for tabletop R
   - Snap-to-grid drawing (`0.25"`, `0.50"`, `1.00"`, or `Off`).
   - Distinct **Straight Line** (sharp mitered corners) and **Freehand Squiggle** (RDP-simplified + Chaikin-smoothed organic curves with rounded endcaps) tools.
   - **Rectangle**, **Circle**, and **Polygon** (free-click or regular `N`-gon with snapped rotation angles when grid snapping is on) tools.
-  - **Door Tool (`D`)**: Add adjustable-width doorway breaks along non-filled walls (open lines and **Hollow** enclosed shapes) in 2D, drag to reposition along walls, or right-click / edit in the Object Inspector.
+  - **Door Tool (`D`) & Doorway Frames**: Add adjustable-width doorway breaks along non-filled walls (open lines and **Hollow** enclosed shapes) in 2D, drag to reposition along walls, or right-click / edit in the Object Inspector. Optionally frame doorways with **Wooden Pillars**, **Stone Columns**, **Stone Pilasters**, or **Rough Stone Pillars**, plus an optional matching **Top Beam / Arch**.
   - **Shape & Line Merging (`M`)**: Union overlapping enclosed shapes into a single clean outer profile, or merge endpoint-connected vector lines into continuous chains (and closed loops when ends meet).
   - **Battlemap Reference Image Overlay**: Import, center, scale, and align 2D floorplan/battlemap images on the 2D and 3D grid as a tracing reference.
   - Interactive selection, box-selection, dragging, vertex/handle editing, and real-time wall footprint preview.

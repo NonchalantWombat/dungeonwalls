@@ -86,8 +86,8 @@ mod tests {
     use crate::heightmap::{Heightmap, ReferenceImageData};
     use crate::mesh_gen::{build_scene_mesh, build_single_object_mesh, WallMesh};
     use crate::model::{
-        FillMode, GridConfig, PresetTexture, ReferenceImageConfig, RegularPolyInfo, SceneConfig,
-        ShapeKind, TopStyle, VectorObject, ViewMode, WallDoor,
+        DoorFrameStyle, FillMode, GridConfig, PresetTexture, ReferenceImageConfig, RegularPolyInfo,
+        SceneConfig, ShapeKind, TopStyle, VectorObject, ViewMode, WallConfig, WallDoor,
     };
     use crate::stl::{to_ascii_stl, to_binary_stl};
 
@@ -1332,11 +1332,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
-            doors: vec![WallDoor {
-                id: 101,
-                t: 0.5,
-                width_squares: 1.0,
-            }],
+            doors: vec![WallDoor::new(101, 0.5, 1.0)],
         };
         assert!(wall.supports_doors());
 
@@ -1373,16 +1369,8 @@ mod tests {
 
         // Two doors on open wall => 3 pieces
         wall.doors = vec![
-            WallDoor {
-                id: 101,
-                t: 0.25,
-                width_squares: 0.5,
-            },
-            WallDoor {
-                id: 102,
-                t: 0.75,
-                width_squares: 0.5,
-            },
+            WallDoor::new(101, 0.25, 0.5),
+            WallDoor::new(102, 0.75, 0.5),
         ];
         let fps_2 = build_shape_footprints(&wall, &scene.grid, &scene.wall);
         assert_eq!(fps_2.len(), 3, "2 doors on open wall should produce 3 segments");
@@ -1402,11 +1390,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
-            doors: vec![WallDoor {
-                id: 201,
-                t: 0.125,
-                width_squares: 1.0,
-            }],
+            doors: vec![WallDoor::new(201, 0.125, 1.0)],
         };
         assert!(h_rect.supports_doors());
         let h_fps_1 = build_shape_footprints(&h_rect, &scene.grid, &scene.wall);
@@ -1425,11 +1409,7 @@ mod tests {
         );
         h_rect.custom_top_style = None;
 
-        h_rect.doors.push(WallDoor {
-            id: 202,
-            t: 0.625,
-            width_squares: 1.0,
-        });
+        h_rect.doors.push(WallDoor::new(202, 0.625, 1.0));
         let h_fps_2 = build_shape_footprints(&h_rect, &scene.grid, &scene.wall);
         assert_eq!(h_fps_2.len(), 2);
         assert_watertight_2_manifold(&build_single_object_mesh(&scene, &h_rect, None), "hrect_2_doors");
@@ -1448,11 +1428,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
-            doors: vec![WallDoor {
-                id: 301,
-                t: 0.0,
-                width_squares: 1.0,
-            }],
+            doors: vec![WallDoor::new(301, 0.0, 1.0)],
         };
         let c_fps = build_shape_footprints(&h_circle, &scene.grid, &scene.wall);
         assert_eq!(
@@ -1475,11 +1451,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
-            doors: vec![WallDoor {
-                id: 401,
-                t: 0.5,
-                width_squares: 1.0,
-            }],
+            doors: vec![WallDoor::new(401, 0.5, 1.0)],
         };
         assert!(!filled_rect.supports_doors());
         let f_fps = build_shape_footprints(&filled_rect, &scene.grid, &scene.wall);
@@ -1703,13 +1675,287 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
-            doors: vec![WallDoor {
-                id: 1,
-                t: 0.125,
-                width_squares: 1.0,
-            }],
+            doors: vec![WallDoor::new(1, 0.125, 1.0)],
         };
         let room_mesh = build_single_object_mesh(&room_scene, &room, Some(&hm));
         assert_watertight_2_manifold(&room_mesh, "hollow_room_door_grime_watertight");
+    }
+
+    #[test]
+    fn door_frames_all_styles_and_lintels_are_watertight_and_distinct() {
+        // 1. Legacy WallConfig and WallDoor JSON without door_frame_* / custom_* fields deserialize cleanly
+        let legacy_wall_json = r#"{
+            "thickness_mm": 6.35,
+            "height_mm": 50.8,
+            "top_style": "Flat",
+            "jagged_amplitude_mm": 6.0,
+            "jagged_frequency": 1.0,
+            "dome_height_mm": 15.0,
+            "dome_roundness": 0.5
+        }"#;
+        let legacy_wall: WallConfig =
+            serde_json::from_str(legacy_wall_json).expect("legacy WallConfig deserialize");
+        assert_eq!(legacy_wall.door_frame_style, DoorFrameStyle::None);
+        assert!(!legacy_wall.door_frame_lintel);
+
+        let legacy_door_json = r#"{ "id": 7, "t": 0.5, "width_squares": 1.0 }"#;
+        let legacy_door: WallDoor =
+            serde_json::from_str(legacy_door_json).expect("legacy WallDoor deserialize");
+        assert_eq!(legacy_door.custom_frame, None);
+        assert_eq!(legacy_door.custom_lintel, None);
+        assert_eq!(legacy_door.effective_frame(&legacy_wall), DoorFrameStyle::None);
+        assert!(!legacy_door.effective_lintel(&legacy_wall));
+
+        let wall = VectorObject {
+            id: 1,
+            name: "DoorFrameWall".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 2.0], [5.0, 2.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: vec![WallDoor::new(11, 0.5, 1.0)],
+        };
+        let h_rect = VectorObject {
+            id: 2,
+            name: "DoorFrameRoom".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [4.0, 4.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: vec![WallDoor::new(22, 0.125, 1.0)],
+        };
+        let h_circle = VectorObject {
+            id: 3,
+            name: "DoorFrameCircle".into(),
+            visible: true,
+            kind: ShapeKind::Circle {
+                center: [4.0, 4.0],
+                radius: 1.5,
+                segments: 32,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: vec![WallDoor::new(33, 0.0, 1.0)],
+        };
+
+        let mut base_scene = SceneConfig::empty();
+        base_scene.texture.preset = PresetTexture::None;
+        let unframed_mesh = build_single_object_mesh(&base_scene, &wall, None);
+        let unframed_tris = unframed_mesh.triangle_count();
+
+        // 2. Test all non-None DoorFrameStyles both without and with lintel across shapes + Jagged top
+        for style in DoorFrameStyle::ALL {
+            if style == DoorFrameStyle::None {
+                continue;
+            }
+            let expected_mat = match style {
+                DoorFrameStyle::WoodenPillars => 2.0_f32,
+                _ => 3.0_f32,
+            };
+
+            let mut pillars_scene = base_scene.clone();
+            pillars_scene.wall.door_frame_style = style;
+            pillars_scene.wall.door_frame_lintel = false;
+
+            let m_wall_pillars = build_single_object_mesh(&pillars_scene, &wall, None);
+            assert_watertight_2_manifold(&m_wall_pillars, &format!("{}_wall_pillars", style.short_label()));
+            assert!(
+                m_wall_pillars.triangle_count() > unframed_tris,
+                "{:?} pillars should add geometry",
+                style
+            );
+            assert!(
+                m_wall_pillars
+                    .vertices
+                    .iter()
+                    .any(|v| (v.material_id - expected_mat).abs() < 0.1),
+                "{:?} should emit material_id {}",
+                style,
+                expected_mat
+            );
+
+            let mut lintel_scene = pillars_scene.clone();
+            lintel_scene.wall.door_frame_lintel = true;
+
+            let m_wall_lintel = build_single_object_mesh(&lintel_scene, &wall, None);
+            assert_watertight_2_manifold(&m_wall_lintel, &format!("{}_wall_lintel", style.short_label()));
+            assert!(
+                m_wall_lintel.triangle_count() > m_wall_pillars.triangle_count(),
+                "{:?} with lintel should emit more triangles than pillars only",
+                style
+            );
+
+            let m_rect = build_single_object_mesh(&lintel_scene, &h_rect, None);
+            assert_watertight_2_manifold(&m_rect, &format!("{}_hrect_lintel", style.short_label()));
+
+            let m_circle = build_single_object_mesh(&lintel_scene, &h_circle, None);
+            assert_watertight_2_manifold(&m_circle, &format!("{}_hcircle_lintel", style.short_label()));
+
+            let mut jagged_scene = lintel_scene;
+            jagged_scene.wall.top_style = TopStyle::Jagged;
+            let m_jagged = build_single_object_mesh(&jagged_scene, &wall, None);
+            assert_watertight_2_manifold(&m_jagged, &format!("{}_jagged_lintel", style.short_label()));
+        }
+
+        // 3. Per-door custom override works independently of scene default
+        let mut custom_wall = wall.clone();
+        custom_wall.doors[0].custom_frame = Some(DoorFrameStyle::WoodenPillars);
+        custom_wall.doors[0].custom_lintel = Some(true);
+        let m_custom = build_single_object_mesh(&base_scene, &custom_wall, None);
+        assert_watertight_2_manifold(&m_custom, "per_door_custom_override");
+        assert!(m_custom.vertices.iter().any(|v| (v.material_id - 2.0).abs() < 0.1));
+
+        // 4. Filled shapes still emit zero door frames
+        let filled_rect = VectorObject {
+            id: 4,
+            name: "FilledNoDoorFrame".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [4.0, 4.0],
+            },
+            fill_mode: FillMode::Filled,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: vec![WallDoor {
+                id: 44,
+                t: 0.5,
+                width_squares: 1.0,
+                custom_frame: Some(DoorFrameStyle::StoneColumns),
+                custom_lintel: Some(true),
+            }],
+        };
+        let mut frame_scene = base_scene;
+        frame_scene.wall.door_frame_style = DoorFrameStyle::StoneColumns;
+        frame_scene.wall.door_frame_lintel = true;
+        let m_filled = build_single_object_mesh(&frame_scene, &filled_rect, None);
+        assert_watertight_2_manifold(&m_filled, "filled_ignores_door_frames");
+        assert!(!m_filled.vertices.iter().any(|v| v.material_id >= 1.5));
+    }
+
+    #[test]
+    fn door_frame_suppresses_wall_and_top_texture_underneath_door() {
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+
+        let wall = VectorObject {
+            id: 1,
+            name: "TexturedDoorWall".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 2.0], [5.0, 2.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: vec![WallDoor::new(71, 0.5, 1.0)],
+        };
+
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::StoneBrick;
+        scene.texture.relief_depth_mm = 3.0;
+        scene.texture.texture_top = true;
+        scene.texture.mesh_step_mm = 1.0;
+        scene.texture.grime_enabled = true;
+        scene.texture.grime_depth_mm = 1.2;
+        scene.wall.door_frame_lintel = true;
+
+        let half_t = scene.wall.thickness_mm * 0.5;
+        let half_w = (scene.wall.thickness_mm * 0.56).clamp(2.8, 7.5);
+        let door_mid_x = 3.0 * 25.4;
+        let y_mid = 2.0 * 25.4;
+        let x_left_jamb = door_mid_x - 0.5 * 25.4;
+        let x_right_jamb = door_mid_x + 0.5 * 25.4;
+        let center_a_x = x_left_jamb - half_w * 0.72;
+        let center_b_x = x_right_jamb + half_w * 0.72;
+        let height_mm = scene.wall.height_mm;
+
+        for style in [DoorFrameStyle::WoodenPillars, DoorFrameStyle::StoneColumns] {
+            scene.wall.door_frame_style = style;
+            let mesh = build_single_object_mesh(&scene, &wall, Some(&hm));
+            assert_watertight_2_manifold(
+                &mesh,
+                &format!("suppressed_texture_{}", style.short_label()),
+            );
+
+            let mut far_wall_max_disp = 0.0_f32;
+            let mut far_top_max_disp = 0.0_f32;
+
+            for v in &mesh.vertices {
+                let x = v.position[0];
+                let y = v.position[1];
+                let z = v.position[2];
+
+                let near_pillar =
+                    (x - center_a_x).abs() <= half_w * 1.15 || (x - center_b_x).abs() <= half_w * 1.15;
+
+                if v.material_id < 0.5 {
+                    // Wall side/jamb vertex
+                    if near_pillar {
+                        if (x - x_left_jamb).abs() > 0.1 && (x - x_right_jamb).abs() > 0.1 {
+                            let side_disp = ((y - y_mid).abs() - half_t).abs();
+                            assert!(
+                                side_disp < 0.01,
+                                "{:?}: wall side vertex under pillar should stay flat (x={x:.2}, side_disp={side_disp:.4})",
+                                style
+                            );
+                        } else if x < door_mid_x {
+                            assert!(
+                                x <= x_left_jamb + 0.01,
+                                "{:?}: left jamb should not bulge into door opening (x={x:.2} > {x_left_jamb:.2})",
+                                style
+                            );
+                        } else {
+                            assert!(
+                                x >= x_right_jamb - 0.01,
+                                "{:?}: right jamb should not bulge into door opening (x={x:.2} < {x_right_jamb:.2})",
+                                style
+                            );
+                        }
+                    } else if (x - door_mid_x).abs() > 35.0 && z > 10.0 && z < height_mm - 10.0 {
+                        far_wall_max_disp =
+                            far_wall_max_disp.max(((y - y_mid).abs() - half_t).abs());
+                    }
+                } else if v.material_id < 1.5 && z > 1.0 {
+                    // Top cap vertex
+                    if near_pillar {
+                        let top_disp = (z - height_mm).abs();
+                        assert!(
+                            top_disp < 0.01,
+                            "{:?}: top cap under pillar should stay flat (x={x:.2}, top_disp={top_disp:.4})",
+                            style
+                        );
+                    } else if (x - door_mid_x).abs() > 35.0 {
+                        far_top_max_disp = far_top_max_disp.max((z - height_mm).abs());
+                    }
+                }
+            }
+
+            assert!(
+                far_wall_max_disp > 0.8,
+                "{:?}: wall away from door should still have full relief ({far_wall_max_disp:.4})",
+                style
+            );
+            assert!(
+                far_top_max_disp > 0.3,
+                "{:?}: top cap away from door should still have relief ({far_top_max_disp:.4})",
+                style
+            );
+        }
     }
 }

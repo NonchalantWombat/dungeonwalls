@@ -11,6 +11,15 @@ pub struct Footprint2D {
     pub warning: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct DoorJambPlacement {
+    pub door_id: u64,
+    pub left_pos: Vec2,
+    pub left_into_wall: Vec2,
+    pub right_pos: Vec2,
+    pub right_into_wall: Vec2,
+}
+
 pub fn snap_scalar(v: f32, increment: f32) -> f32 {
     if increment <= 0.0 {
         v
@@ -503,6 +512,71 @@ pub fn split_centerline_by_doors(
     }
 
     result
+}
+
+pub fn compute_door_jambs_mm(
+    obj: &VectorObject,
+    grid: &GridConfig,
+) -> Vec<(usize, DoorJambPlacement)> {
+    if !obj.supports_doors() || obj.doors.is_empty() {
+        return Vec::new();
+    }
+    let square_mm = grid.square_size_mm();
+    let (raw_pts, closed_flag, _) = shape_centerline_points_mm(&obj.kind, square_mm);
+    let pts = clean_consecutive_dups(&raw_pts, closed_flag, 0.05);
+    let n = pts.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let enclosed = closed_flag && n >= 3 && signed_area(&pts).abs() > 1.0;
+    let cum = centerline_cum_lengths(&pts, enclosed);
+    let total_len = *cum.last().unwrap_or(&0.0);
+    if total_len <= 1e-4 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(obj.doors.len());
+    for (idx, d) in obj.doors.iter().enumerate() {
+        let s_c = d.t.clamp(0.0, 1.0) * total_len;
+        let h = 0.5 * d.width_squares.max(0.05) * square_mm;
+        let (s_left, s_right) = if enclosed {
+            if 2.0 * h >= total_len - 1.0 {
+                continue;
+            }
+            ((s_c - h).rem_euclid(total_len), (s_c + h).rem_euclid(total_len))
+        } else {
+            let sl = (s_c - h).max(0.0);
+            let sr = (s_c + h).min(total_len);
+            if sr - sl < 1.0 {
+                continue;
+            }
+            (sl, sr)
+        };
+
+        let (seg_l, left_pos) = eval_centerline_at_s(&pts, &cum, s_left);
+        let tan_l = (pts[(seg_l + 1) % n] - pts[seg_l]).normalize_or_zero();
+        let left_into_wall = -tan_l;
+
+        let (seg_r, right_pos) = eval_centerline_at_s(&pts, &cum, s_right);
+        let tan_r = (pts[(seg_r + 1) % n] - pts[seg_r]).normalize_or_zero();
+        let right_into_wall = tan_r;
+
+        if left_into_wall.length_squared() < 0.1 || right_into_wall.length_squared() < 0.1 {
+            continue;
+        }
+
+        out.push((
+            idx,
+            DoorJambPlacement {
+                door_id: d.id,
+                left_pos,
+                left_into_wall,
+                right_pos,
+                right_into_wall,
+            },
+        ));
+    }
+    out
 }
 
 pub fn build_shape_footprints(

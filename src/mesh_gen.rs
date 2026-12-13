@@ -8,10 +8,13 @@ use lyon_tessellation::{
 };
 
 use crate::geometry_2d::{
-    build_shape_footprints, dist_point_to_segment, point_in_polygon, Footprint2D,
+    build_shape_footprints, compute_door_jambs_mm, dist_point_to_segment, point_in_polygon,
+    Footprint2D,
 };
 use crate::heightmap::Heightmap;
-use crate::model::{PresetTexture, SceneConfig, TextureConfig, TopStyle, VectorObject};
+use crate::model::{
+    DoorFrameStyle, PresetTexture, SceneConfig, TextureConfig, TopStyle, VectorObject,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -48,11 +51,18 @@ pub fn build_scene_mesh(scene: &SceneConfig, heightmap: Option<&Heightmap>) -> W
         heightmap
     };
 
+    let mut door_zones: Vec<DoorExclusionZone> = Vec::new();
+    for obj in &scene.objects {
+        if obj.visible {
+            collect_object_door_zones(&mut door_zones, obj, scene);
+        }
+    }
+
     for obj in &scene.objects {
         if !obj.visible {
             continue;
         }
-        append_object_mesh(&mut out, obj, scene, effective_hm);
+        append_object_mesh(&mut out, obj, scene, effective_hm, &door_zones);
     }
 
     out
@@ -71,7 +81,9 @@ pub fn build_single_object_mesh(
     } else {
         heightmap
     };
-    append_object_mesh(&mut out, obj, scene, effective_hm);
+    let mut door_zones: Vec<DoorExclusionZone> = Vec::new();
+    collect_object_door_zones(&mut door_zones, obj, scene);
+    append_object_mesh(&mut out, obj, scene, effective_hm, &door_zones);
     out
 }
 
@@ -80,11 +92,13 @@ fn append_object_mesh(
     obj: &VectorObject,
     scene: &SceneConfig,
     heightmap: Option<&Heightmap>,
+    door_zones: &[DoorExclusionZone],
 ) {
     let footprints = build_shape_footprints(obj, &scene.grid, &scene.wall);
     for fp in &footprints {
-        append_footprint_mesh(out, fp, obj, scene, heightmap);
+        append_footprint_mesh(out, fp, obj, scene, heightmap, door_zones);
     }
+    append_door_frames(out, obj, scene);
 }
 
 fn append_footprint_mesh(
@@ -93,6 +107,7 @@ fn append_footprint_mesh(
     obj: &VectorObject,
     scene: &SceneConfig,
     heightmap: Option<&Heightmap>,
+    door_zones: &[DoorExclusionZone],
 ) {
     if let Some(w) = &fp.warning {
         out.warnings.push(w.clone());
@@ -134,6 +149,7 @@ fn append_footprint_mesh(
             &scene.texture,
             tile_mm,
             relief_mm,
+            door_zones,
             obj_id_attr,
         );
     }
@@ -156,6 +172,7 @@ fn append_footprint_mesh(
         &scene.texture,
         tile_mm,
         relief_mm,
+        door_zones,
         obj_id_attr,
     );
 }
@@ -417,6 +434,7 @@ fn emit_wall_strip(
     texture: &TextureConfig,
     tile_mm: f32,
     relief_mm: f32,
+    door_zones: &[DoorExclusionZone],
     obj_id: f32,
 ) {
     let m = sl.pts.len();
@@ -505,9 +523,11 @@ fn emit_wall_strip(
             } else {
                 smoothstep(0.0, border, z_rel) * smoothstep(0.0, border, h_i - z_rel)
             };
+            let door_mask = door_suppression_mask(door_zones, sl.pts[i], z_base + z_rel);
+            let combined_taper = taper * door_mask;
             let u_coord = sl.arc_s[i] / tile_mm;
             let v_coord = 1.0 - (z_rel / tile_mm);
-            let disp = if taper > 0.0 {
+            let disp = if combined_taper > 0.0 {
                 let world_pos = Vec3::new(sl.pts[i].x, sl.pts[i].y, z_base + z_rel);
                 let grime = sample_grime_layer(world_pos, frac, texture);
                 let base_disp = match heightmap {
@@ -518,7 +538,7 @@ fn emit_wall_strip(
                     }
                     _ => 0.0,
                 };
-                (base_disp + grime.offset_mm).max(-max_inward) * taper
+                (base_disp + grime.offset_mm).max(-max_inward) * combined_taper
             } else {
                 0.0
             };
@@ -592,6 +612,7 @@ fn emit_caps(
     texture: &TextureConfig,
     tile_mm: f32,
     relief_mm: f32,
+    door_zones: &[DoorExclusionZone],
     obj_id: f32,
 ) {
     // Canonical 2D vertex pool starting with all subdivided boundary vertices in exact order.
@@ -745,7 +766,9 @@ fn emit_caps(
             let p = top_verts[vi];
             let min_d = min_dist_to_fp(p, fp);
             let taper = smoothstep(0.0, 1.5, min_d);
-            if taper > 0.0 {
+            let door_mask = door_suppression_mask(door_zones, p, pos3[vi].z);
+            let combined_taper = taper * door_mask;
+            if combined_taper > 0.0 {
                 let grime = sample_grime_layer(pos3[vi], 1.0, texture);
                 let base_disp = match heightmap {
                     Some(hm) if has_base_hm => {
@@ -757,7 +780,7 @@ fn emit_caps(
                     }
                     _ => 0.0,
                 };
-                let disp = (base_disp + grime.offset_mm).max(-max_inward) * taper;
+                let disp = (base_disp + grime.offset_mm).max(-max_inward) * combined_taper;
                 let n = base_norm[vi].normalize_or_zero();
                 let dir = if n.length_squared() > 0.1 { n } else { Vec3::Z };
                 pos3[vi] += dir * disp;
@@ -1518,6 +1541,793 @@ fn restore_subdivided_edges(
         *tris = next_tris;
         if !changed {
             break;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DoorExclusionZone {
+    center: Vec2,
+    along: Vec2,
+    perp: Vec2,
+    half_along: f32,
+    half_perp: f32,
+    z_min: f32,
+    fade_mm: f32,
+}
+
+impl DoorExclusionZone {
+    fn mask_at(&self, pos_xy: Vec2, z_mm: f32) -> f32 {
+        let d = pos_xy - self.center;
+        let dx = d.dot(self.along).abs() - self.half_along;
+        let dy = d.dot(self.perp).abs() - self.half_perp;
+        let dist_xy = Vec2::new(dx.max(0.0), dy.max(0.0)).length();
+        let dz = if self.z_min > 0.0 {
+            (self.z_min - z_mm).max(0.0)
+        } else {
+            0.0
+        };
+        let dist = (dist_xy * dist_xy + dz * dz).sqrt();
+        smoothstep(0.0, self.fade_mm, dist)
+    }
+}
+
+fn door_suppression_mask(zones: &[DoorExclusionZone], pos_xy: Vec2, z_mm: f32) -> f32 {
+    if zones.is_empty() {
+        return 1.0;
+    }
+    let mut acc = 1.0_f32;
+    for z in zones {
+        acc = acc.min(z.mask_at(pos_xy, z_mm));
+        if acc <= 0.0 {
+            return 0.0;
+        }
+    }
+    acc
+}
+
+fn door_frame_half_dims(wall_t: f32) -> (f32, f32) {
+    let half_w = (wall_t * 0.56).clamp(2.8, 7.5);
+    let half_d = wall_t * 0.5 + (wall_t * 0.28).clamp(1.6, 4.5);
+    (half_w, half_d)
+}
+
+fn collect_object_door_zones(
+    out: &mut Vec<DoorExclusionZone>,
+    obj: &VectorObject,
+    scene: &SceneConfig,
+) {
+    let jambs = compute_door_jambs_mm(obj, &scene.grid);
+    if jambs.is_empty() {
+        return;
+    }
+    let base_height_mm = obj.custom_height_mm.unwrap_or(scene.wall.height_mm).max(4.0);
+    let wall_t = obj.custom_thickness_mm.unwrap_or(scene.wall.thickness_mm).max(1.0);
+    let top_style = obj.effective_top_style(&scene.wall);
+    let obj_seed = (obj.id as u32).wrapping_mul(2_654_435_761);
+    let (half_w, half_d) = door_frame_half_dims(wall_t);
+
+    for (door_idx, jamb) in jambs {
+        let door = &obj.doors[door_idx];
+        let style = door.effective_frame(&scene.wall);
+        if style == DoorFrameStyle::None {
+            continue;
+        }
+        let include_lintel = door.effective_lintel(&scene.wall);
+        let center_a = jamb.left_pos + jamb.left_into_wall * (half_w * 0.72);
+        let center_b = jamb.right_pos + jamb.right_into_wall * (half_w * 0.72);
+
+        let along_a = jamb.left_into_wall.normalize_or(Vec2::X);
+        out.push(DoorExclusionZone {
+            center: center_a,
+            along: along_a,
+            perp: Vec2::new(-along_a.y, along_a.x),
+            half_along: half_w * 1.25,
+            half_perp: half_d * 1.30,
+            z_min: 0.0,
+            fade_mm: 1.8,
+        });
+
+        let along_b = jamb.right_into_wall.normalize_or(Vec2::X);
+        out.push(DoorExclusionZone {
+            center: center_b,
+            along: along_b,
+            perp: Vec2::new(-along_b.y, along_b.x),
+            half_along: half_w * 1.25,
+            half_perp: half_d * 1.30,
+            z_min: 0.0,
+            fade_mm: 1.8,
+        });
+
+        let span_cc = center_b.distance(center_a);
+        if include_lintel && span_cc > 2.0 {
+            let ha_raw = effective_rim_height(
+                center_a,
+                base_height_mm,
+                top_style,
+                scene.wall.jagged_amplitude_mm,
+                scene.wall.jagged_frequency,
+                obj_seed,
+            );
+            let hb_raw = effective_rim_height(
+                center_b,
+                base_height_mm,
+                top_style,
+                scene.wall.jagged_amplitude_mm,
+                scene.wall.jagged_frequency,
+                obj_seed,
+            );
+            let h_lvl = ha_raw.max(hb_raw);
+            let (ext, haunch) = match style {
+                DoorFrameStyle::None => (0.0, 0.0),
+                DoorFrameStyle::WoodenPillars => {
+                    (half_w * 1.40, (h_lvl * 0.15).clamp(4.0, 8.5))
+                }
+                DoorFrameStyle::StoneColumns => {
+                    (half_w * 0.58, (h_lvl * 0.22).clamp(5.0, 11.0))
+                }
+                DoorFrameStyle::StonePilasters => {
+                    (half_w * 0.72, (h_lvl * 0.16).clamp(4.2, 8.8) + 1.0)
+                }
+                DoorFrameStyle::CavePillars => {
+                    (half_w * 0.62, (h_lvl * 0.24).clamp(5.0, 11.5) + 1.2)
+                }
+            };
+            let forward = (center_b - center_a) / span_cc;
+            out.push(DoorExclusionZone {
+                center: center_a.lerp(center_b, 0.5),
+                along: forward,
+                perp: Vec2::new(-forward.y, forward.x),
+                half_along: 0.5 * span_cc + ext + 0.5,
+                half_perp: half_d * 1.30,
+                z_min: (h_lvl - haunch - 1.5).max(0.0),
+                fade_mm: 1.8,
+            });
+        }
+    }
+}
+
+fn append_door_frames(out: &mut WallMesh, obj: &VectorObject, scene: &SceneConfig) {
+    let jambs = compute_door_jambs_mm(obj, &scene.grid);
+    if jambs.is_empty() {
+        return;
+    }
+
+    let base_height_mm = obj.custom_height_mm.unwrap_or(scene.wall.height_mm).max(4.0);
+    let wall_t = obj.custom_thickness_mm.unwrap_or(scene.wall.thickness_mm).max(1.0);
+    let top_style = obj.effective_top_style(&scene.wall);
+    let obj_seed = (obj.id as u32).wrapping_mul(2_654_435_761);
+    let obj_id_attr = obj.id as f32;
+
+    let (half_w, half_d) = door_frame_half_dims(wall_t);
+
+    for (door_idx, jamb) in jambs {
+        let door = &obj.doors[door_idx];
+        let style = door.effective_frame(&scene.wall);
+        if style == DoorFrameStyle::None {
+            continue;
+        }
+        let include_lintel = door.effective_lintel(&scene.wall);
+        let mat_id = match style {
+            DoorFrameStyle::WoodenPillars => 2.0,
+            _ => 3.0,
+        };
+
+        let center_a = jamb.left_pos + jamb.left_into_wall * (half_w * 0.72);
+        let center_b = jamb.right_pos + jamb.right_into_wall * (half_w * 0.72);
+
+        let ha_raw = effective_rim_height(
+            center_a,
+            base_height_mm,
+            top_style,
+            scene.wall.jagged_amplitude_mm,
+            scene.wall.jagged_frequency,
+            obj_seed,
+        );
+        let hb_raw = effective_rim_height(
+            center_b,
+            base_height_mm,
+            top_style,
+            scene.wall.jagged_amplitude_mm,
+            scene.wall.jagged_frequency,
+            obj_seed,
+        );
+        let (h_a, h_b) = if include_lintel {
+            let h = ha_raw.max(hb_raw);
+            (h, h)
+        } else {
+            (ha_raw, hb_raw)
+        };
+
+        let door_seed_base = (jamb.door_id as u32).wrapping_mul(2_246_822_519);
+        emit_door_pillar(
+            out,
+            center_a,
+            jamb.left_into_wall,
+            h_a,
+            wall_t,
+            half_w,
+            half_d,
+            style,
+            door_seed_base ^ 0xA5A5_1357,
+            mat_id,
+            obj_id_attr,
+        );
+        emit_door_pillar(
+            out,
+            center_b,
+            jamb.right_into_wall,
+            h_b,
+            wall_t,
+            half_w,
+            half_d,
+            style,
+            door_seed_base ^ 0x5A5A_2468,
+            mat_id,
+            obj_id_attr,
+        );
+
+        if include_lintel && center_b.distance(center_a) > 2.0 {
+            emit_door_lintel(
+                out,
+                center_a,
+                center_b,
+                h_a,
+                half_w,
+                half_d,
+                style,
+                door_seed_base ^ 0x9E37_79B9,
+                mat_id,
+                obj_id_attr,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_door_pillar(
+    out: &mut WallMesh,
+    center: Vec2,
+    along_raw: Vec2,
+    height_mm: f32,
+    wall_t: f32,
+    half_w: f32,
+    half_d: f32,
+    style: DoorFrameStyle,
+    seed: u32,
+    material_id: f32,
+    obj_id: f32,
+) {
+    let along = along_raw.normalize_or(Vec2::X);
+    let perp = Vec2::new(-along.y, along.x);
+    let ch = (half_w.min(half_d) * 0.24).clamp(0.4, 1.4);
+
+    let rings_2d: Vec<(f32, Vec<Vec2>)> = match style {
+        DoorFrameStyle::None => return,
+        DoorFrameStyle::WoodenPillars => {
+            let z0 = 0.0_f32;
+            let z1 = (height_mm * 0.10).clamp(0.8, 5.0);
+            let z2 = z1 + (height_mm * 0.025).clamp(0.25, 0.8);
+            let z3 = (height_mm * 0.88).max(z2 + 1.0);
+            let z4 = z3 + (height_mm * 0.025).clamp(0.25, 0.8);
+            let z5 = (height_mm + 1.2).max(z4 + 0.6);
+            let z6 = z5 + 0.6;
+            vec![
+                (z0, chamfered_rect_2d(center, along, perp, half_w * 1.18, half_d * 1.18, ch)),
+                (z1, chamfered_rect_2d(center, along, perp, half_w * 1.18, half_d * 1.18, ch)),
+                (z2, chamfered_rect_2d(center, along, perp, half_w, half_d, ch)),
+                (z3, chamfered_rect_2d(center, along, perp, half_w * 0.98, half_d * 0.98, ch)),
+                (z4, chamfered_rect_2d(center, along, perp, half_w * 1.16, half_d * 1.16, ch)),
+                (z5, chamfered_rect_2d(center, along, perp, half_w * 1.16, half_d * 1.16, ch)),
+                (z6, chamfered_rect_2d(center, along, perp, half_w * 1.04, half_d * 1.04, ch)),
+            ]
+        }
+        DoorFrameStyle::StoneColumns => {
+            let z0 = 0.0_f32;
+            let z1 = (height_mm * 0.09).clamp(0.8, 4.5);
+            let z2 = z1 + 0.35;
+            let z3 = z2 + (height_mm * 0.035).clamp(0.4, 1.8);
+            let z4 = z3 + (height_mm * 0.03).clamp(0.35, 1.4);
+            let z5 = (height_mm * 0.82).max(z4 + 0.8);
+            let z6 = z5 + (height_mm * 0.06).clamp(0.4, 2.5);
+            let z7 = z6 + 0.35;
+            let z8 = (height_mm + 1.2).max(z7 + 0.6);
+            let z9 = z8 + 0.6;
+            let r_base = half_w.max(half_d * 0.92).max((wall_t * 0.5 + 0.45) / 0.78);
+            vec![
+                (z0, square_16_2d(center, along, perp, half_w * 1.16, half_d * 1.16)),
+                (z1, square_16_2d(center, along, perp, half_w * 1.16, half_d * 1.16)),
+                (z2, fluted_circle_16_2d(center, along, perp, r_base * 1.08, r_base * 1.08)),
+                (z3, fluted_circle_16_2d(center, along, perp, r_base * 0.98, r_base * 0.98)),
+                (z4, fluted_circle_16_2d(center, along, perp, r_base * 0.94, r_base * 0.85)),
+                (z5, fluted_circle_16_2d(center, along, perp, r_base * 0.86, r_base * 0.78)),
+                (z6, fluted_circle_16_2d(center, along, perp, r_base * 1.05, r_base * 1.05)),
+                (z7, square_16_2d(center, along, perp, half_w * 1.18, half_d * 1.18)),
+                (z8, square_16_2d(center, along, perp, half_w * 1.18, half_d * 1.18)),
+                (z9, square_16_2d(center, along, perp, half_w * 1.06, half_d * 1.06)),
+            ]
+        }
+        DoorFrameStyle::StonePilasters => {
+            let z0 = 0.0_f32;
+            let z_plinth = (height_mm * 0.10).clamp(0.8, 5.0);
+            let z_shaft_top = (height_mm * 0.89).max(z_plinth + 2.0);
+            let span = z_shaft_top - z_plinth;
+            let mut v = vec![
+                (z0, chamfered_rect_2d(center, along, perp, half_w * 1.18, half_d * 1.18, ch)),
+                (
+                    z_plinth,
+                    chamfered_rect_2d(center, along, perp, half_w * 1.18, half_d * 1.18, ch),
+                ),
+            ];
+            if span >= 6.0 {
+                let courses = 5usize;
+                let step = span / courses as f32;
+                let dz_bev = (step * 0.14).clamp(0.18, 0.45);
+                for c in 0..courses {
+                    let za = z_plinth + step * c as f32;
+                    let zb = z_plinth + step * (c + 1) as f32;
+                    let s = if c % 2 == 0 { 1.05 } else { 0.93 };
+                    v.push((
+                        za + dz_bev,
+                        chamfered_rect_2d(center, along, perp, half_w * s, half_d * s, ch * 0.85),
+                    ));
+                    v.push((
+                        zb - dz_bev,
+                        chamfered_rect_2d(center, along, perp, half_w * s, half_d * s, ch * 0.85),
+                    ));
+                    if c + 1 < courses {
+                        v.push((
+                            zb,
+                            chamfered_rect_2d(
+                                center,
+                                along,
+                                perp,
+                                half_w * 0.87,
+                                half_d * 0.87,
+                                ch * 0.75,
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                v.push((
+                    z_plinth + 0.35,
+                    chamfered_rect_2d(center, along, perp, half_w, half_d, ch),
+                ));
+                v.push((
+                    z_shaft_top - 0.35,
+                    chamfered_rect_2d(center, along, perp, half_w * 0.96, half_d * 0.96, ch),
+                ));
+            }
+            let z_cap = (height_mm + 1.2).max(z_shaft_top + 0.6);
+            let z_crown = z_cap + 0.6;
+            v.push((
+                z_shaft_top + 0.25,
+                chamfered_rect_2d(center, along, perp, half_w * 1.18, half_d * 1.18, ch),
+            ));
+            v.push((
+                z_cap,
+                chamfered_rect_2d(center, along, perp, half_w * 1.18, half_d * 1.18, ch),
+            ));
+            v.push((
+                z_crown,
+                chamfered_rect_2d(center, along, perp, half_w * 1.05, half_d * 1.05, ch),
+            ));
+            v
+        }
+        DoorFrameStyle::CavePillars => {
+            let steps = 7usize;
+            let top_z = height_mm + 1.4;
+            let min_hd = wall_t * 0.5 + 0.45;
+            (0..=steps)
+                .map(|k| {
+                    let frac = k as f32 / steps as f32;
+                    let z = frac * top_z;
+                    let taper = 1.24 - 0.32 * frac + 0.06 * (frac * std::f32::consts::PI).sin();
+                    (
+                        z,
+                        rough_stone_10_2d(
+                            center,
+                            along,
+                            perp,
+                            half_w * taper,
+                            (half_d * taper).max(min_hd / 0.80),
+                            z,
+                            seed,
+                        ),
+                    )
+                })
+                .collect()
+        }
+    };
+
+    let rings_3d = rings_2d_to_3d(&rings_2d);
+    emit_closed_tube(out, &rings_3d, material_id, obj_id, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_door_lintel(
+    out: &mut WallMesh,
+    center_a: Vec2,
+    center_b: Vec2,
+    h_mm: f32,
+    half_w: f32,
+    half_d: f32,
+    style: DoorFrameStyle,
+    seed: u32,
+    material_id: f32,
+    obj_id: f32,
+) {
+    let delta = center_b - center_a;
+    let span_cc = delta.length();
+    if span_cc < 2.0 {
+        return;
+    }
+    let forward2 = delta / span_cc;
+    let forward = Vec3::new(forward2.x, forward2.y, 0.0);
+    let u_axis = Vec3::new(-forward2.y, forward2.x, 0.0);
+    let v_axis = Vec3::Z;
+    let mid = Vec3::new(
+        0.5 * (center_a.x + center_b.x),
+        0.5 * (center_a.y + center_b.y),
+        0.0,
+    );
+
+    let make_ring = |s: f32, z_bot: f32, z_top: f32, hd: f32, bev_u: f32| -> Vec<Vec3> {
+        let base = mid + forward * s;
+        let cz = 0.5 * (z_bot + z_top);
+        let hz = (0.5 * (z_top - z_bot)).max(0.5);
+        let cu = bev_u.min(hd * 0.42);
+        let cv = bev_u.min(hz * 0.42);
+        let profile = [
+            (hd - cu, -hz),
+            (hd, -hz + cv),
+            (hd, hz - cv),
+            (hd - cu, hz),
+            (-hd + cu, hz),
+            (-hd, hz - cv),
+            (-hd, -hz + cv),
+            (-hd + cu, -hz),
+        ];
+        profile
+            .iter()
+            .map(|&(u, v)| base + u_axis * u + v_axis * (cz + v))
+            .collect()
+    };
+
+    let mut rings: Vec<Vec<Vec3>> = Vec::new();
+    match style {
+        DoorFrameStyle::None => return,
+        DoorFrameStyle::WoodenPillars => {
+            let ext = half_w * 1.40;
+            let s0 = -0.5 * span_cc - ext;
+            let s3 = 0.5 * span_cc + ext;
+            let bev = 0.6_f32.min(ext * 0.25);
+            let s1 = s0 + bev;
+            let s2 = s3 - bev;
+            let beam_h = (h_mm * 0.15).clamp(4.0, 8.5);
+            let z_bot = (h_mm - beam_h).max(1.5);
+            let z_top = (h_mm + 1.45).max(z_bot + 2.0);
+            let hd = half_d * 1.06;
+            rings.push(make_ring(s0, z_bot + 0.5, z_top - 0.5, hd * 0.90, 0.5));
+            rings.push(make_ring(s1, z_bot, z_top, hd, 0.65));
+            rings.push(make_ring(s2, z_bot, z_top, hd, 0.65));
+            rings.push(make_ring(s3, z_bot + 0.5, z_top - 0.5, hd * 0.90, 0.5));
+        }
+        DoorFrameStyle::StoneColumns => {
+            let ext = half_w * 0.58;
+            let s_min = -0.5 * span_cc - ext;
+            let s_max = 0.5 * span_cc + ext;
+            let stations = 10usize;
+            let haunch = (h_mm * 0.22).clamp(5.0, 11.0);
+            let arch_rise = (span_cc * 0.16).min(haunch * 0.58);
+            let hd = half_d * 0.94;
+            for k in 0..=stations {
+                let f = k as f32 / stations as f32;
+                let s = s_min + (s_max - s_min) * f;
+                let t_arch = ((s + 0.5 * span_cc) / span_cc).clamp(0.0, 1.0);
+                let curve = (t_arch * std::f32::consts::PI).sin();
+                let z_bot = (h_mm - haunch + arch_rise * curve).max(1.5);
+                let z_top = (h_mm + 1.45 + 1.25 * curve).max(z_bot + 2.0);
+                rings.push(make_ring(s, z_bot, z_top, hd, 0.65));
+            }
+        }
+        DoorFrameStyle::StonePilasters => {
+            let ext = half_w * 0.72;
+            let s_min = -0.5 * span_cc - ext;
+            let s_max = 0.5 * span_cc + ext;
+            let haunch = (h_mm * 0.16).clamp(4.2, 8.8);
+            let ks = (span_cc * 0.11).clamp(2.2, 5.5);
+            let stops: [(f32, f32, f32, f32); 8] = [
+                (s_min, h_mm - haunch, h_mm + 1.45, half_d * 1.02),
+                (s_min + 0.5, h_mm - haunch, h_mm + 1.45, half_d * 1.02),
+                (-ks - 0.4, h_mm - haunch + 0.6, h_mm + 1.45, half_d * 1.02),
+                (-ks, h_mm - haunch - 0.9, h_mm + 3.25, half_d * 1.14),
+                (ks, h_mm - haunch - 0.9, h_mm + 3.25, half_d * 1.14),
+                (ks + 0.4, h_mm - haunch + 0.6, h_mm + 1.45, half_d * 1.02),
+                (s_max - 0.5, h_mm - haunch, h_mm + 1.45, half_d * 1.02),
+                (s_max, h_mm - haunch, h_mm + 1.45, half_d * 1.02),
+            ];
+            for &(s, zb, zt, hd) in &stops {
+                rings.push(make_ring(s, zb.max(1.5), zt.max(zb + 2.0), hd, 0.7));
+            }
+        }
+        DoorFrameStyle::CavePillars => {
+            let ext = half_w * 0.62;
+            let s_min = -0.5 * span_cc - ext;
+            let s_max = 0.5 * span_cc + ext;
+            let stations = 10usize;
+            let haunch = (h_mm * 0.24).clamp(5.0, 11.5);
+            let arch_rise = (span_cc * 0.14).min(haunch * 0.52);
+            for k in 0..=stations {
+                let f = k as f32 / stations as f32;
+                let s = s_min + (s_max - s_min) * f;
+                let t_arch = ((s + 0.5 * span_cc) / span_cc).clamp(0.0, 1.0);
+                let curve = (t_arch * std::f32::consts::PI).sin();
+                let base = mid + forward * s;
+                let n1 = value_noise_3d(base.x / 10.0, base.y / 10.0, f * 3.1, seed);
+                let n2 = value_noise_3d(
+                    base.x / 5.5 + 7.1,
+                    base.y / 5.5 - 4.3,
+                    f * 5.7,
+                    seed.wrapping_add(53),
+                );
+                let z_bot = (h_mm - haunch + arch_rise * curve + (n1 - 0.5) * 2.2).max(1.5);
+                let z_top = (h_mm + 1.55 + 1.4 * curve + (n2 - 0.5) * 1.8).max(z_bot + 2.2);
+                let hd = half_d * (0.94 + 0.24 * n1);
+                let mut ring = make_ring(s, z_bot, z_top, hd, 0.85);
+                for (vi, pt) in ring.iter_mut().enumerate() {
+                    let nv = value_noise_3d(
+                        pt.x / 8.0 + vi as f32 * 1.3,
+                        pt.y / 8.0,
+                        pt.z / 8.0,
+                        seed.wrapping_add(97),
+                    );
+                    *pt += u_axis * ((nv - 0.5) * 0.85) + v_axis * ((nv - 0.5) * 0.55);
+                }
+                rings.push(ring);
+            }
+        }
+    }
+
+    emit_closed_tube(out, &rings, material_id, obj_id, false);
+}
+
+fn chamfered_rect_2d(
+    center: Vec2,
+    along: Vec2,
+    perp: Vec2,
+    hw: f32,
+    hd: f32,
+    ch: f32,
+) -> Vec<Vec2> {
+    let c = ch.min(hw * 0.45).min(hd * 0.45).max(0.05);
+    let local = [
+        (hw - c, -hd),
+        (hw, -hd + c),
+        (hw, hd - c),
+        (hw - c, hd),
+        (-hw + c, hd),
+        (-hw, hd - c),
+        (-hw, -hd + c),
+        (-hw + c, -hd),
+    ];
+    local
+        .iter()
+        .map(|&(u, v)| center + along * u + perp * v)
+        .collect()
+}
+
+fn square_16_2d(center: Vec2, along: Vec2, perp: Vec2, hw: f32, hd: f32) -> Vec<Vec2> {
+    let n = 16usize;
+    (0..n)
+        .map(|k| {
+            let ang = (k as f32) * (std::f32::consts::TAU / n as f32);
+            let ca = ang.cos();
+            let sa = ang.sin();
+            let sx = if ca.abs() > 1e-6 { hw / ca.abs() } else { f32::MAX };
+            let sy = if sa.abs() > 1e-6 { hd / sa.abs() } else { f32::MAX };
+            let scale = sx.min(sy);
+            center + along * (ca * scale) + perp * (sa * scale)
+        })
+        .collect()
+}
+
+fn fluted_circle_16_2d(
+    center: Vec2,
+    along: Vec2,
+    perp: Vec2,
+    r_outer: f32,
+    r_flute: f32,
+) -> Vec<Vec2> {
+    let n = 16usize;
+    (0..n)
+        .map(|k| {
+            let ang = (k as f32) * (std::f32::consts::TAU / n as f32);
+            let r = if k % 2 == 0 { r_outer } else { r_flute };
+            center + along * (ang.cos() * r) + perp * (ang.sin() * r)
+        })
+        .collect()
+}
+
+fn rough_stone_10_2d(
+    center: Vec2,
+    along: Vec2,
+    perp: Vec2,
+    hw: f32,
+    hd: f32,
+    z_mm: f32,
+    seed: u32,
+) -> Vec<Vec2> {
+    let n = 10usize;
+    (0..n)
+        .map(|k| {
+            let ang = (k as f32) * (std::f32::consts::TAU / n as f32);
+            let nv = value_noise_3d(
+                ang.cos() * 1.8 + k as f32 * 0.7,
+                ang.sin() * 1.8,
+                z_mm / 11.0,
+                seed,
+            );
+            let jitter = 0.80 + 0.42 * nv;
+            center + along * (ang.cos() * hw * jitter) + perp * (ang.sin() * hd * jitter)
+        })
+        .collect()
+}
+
+fn rings_2d_to_3d(rings_2d: &[(f32, Vec<Vec2>)]) -> Vec<Vec<Vec3>> {
+    rings_2d
+        .iter()
+        .map(|(z, pts)| pts.iter().map(|&p| Vec3::new(p.x, p.y, *z)).collect())
+        .collect()
+}
+
+fn emit_closed_tube(
+    out: &mut WallMesh,
+    rings: &[Vec<Vec3>],
+    material_id: f32,
+    obj_id: f32,
+    smooth_sides: bool,
+) {
+    if rings.len() < 2 {
+        return;
+    }
+    let n = rings[0].len();
+    if n < 3 || rings.iter().any(|r| r.len() != n) {
+        return;
+    }
+
+    // Start cap (rings[0])
+    let c0: Vec3 = rings[0].iter().copied().sum::<Vec3>() / n as f32;
+    let n0 = (rings[0][1] - c0).cross(rings[0][0] - c0).normalize_or_zero();
+    let cap0_base = out.vertices.len() as u32;
+    out.vertices.push(MeshVertex {
+        position: c0.to_array(),
+        normal: n0.to_array(),
+        material_id,
+        object_id: obj_id,
+    });
+    for &p in &rings[0] {
+        out.vertices.push(MeshVertex {
+            position: p.to_array(),
+            normal: n0.to_array(),
+            material_id,
+            object_id: obj_id,
+        });
+    }
+    for i in 0..n {
+        let i_next = (i + 1) % n;
+        out.indices.extend_from_slice(&[
+            cap0_base,
+            cap0_base + 1 + i_next as u32,
+            cap0_base + 1 + i as u32,
+        ]);
+    }
+
+    // End cap (rings[last])
+    let last = &rings[rings.len() - 1];
+    let c1: Vec3 = last.iter().copied().sum::<Vec3>() / n as f32;
+    let n1 = (last[0] - c1).cross(last[1] - c1).normalize_or_zero();
+    let cap1_base = out.vertices.len() as u32;
+    out.vertices.push(MeshVertex {
+        position: c1.to_array(),
+        normal: n1.to_array(),
+        material_id,
+        object_id: obj_id,
+    });
+    for &p in last {
+        out.vertices.push(MeshVertex {
+            position: p.to_array(),
+            normal: n1.to_array(),
+            material_id,
+            object_id: obj_id,
+        });
+    }
+    for i in 0..n {
+        let i_next = (i + 1) % n;
+        out.indices.extend_from_slice(&[
+            cap1_base,
+            cap1_base + 1 + i as u32,
+            cap1_base + 1 + i_next as u32,
+        ]);
+    }
+
+    // Side walls between consecutive rings
+    if smooth_sides {
+        let rows = rings.len();
+        let mut accum_n = vec![Vec3::ZERO; rows * n];
+        let base_v = out.vertices.len() as u32;
+        for r in 0..(rows - 1) {
+            for i in 0..n {
+                let i_next = (i + 1) % n;
+                let a0 = rings[r][i];
+                let a1 = rings[r][i_next];
+                let b1 = rings[r + 1][i_next];
+                let b0 = rings[r + 1][i];
+
+                let idx00 = r * n + i;
+                let idx10 = r * n + i_next;
+                let idx11 = (r + 1) * n + i_next;
+                let idx01 = (r + 1) * n + i;
+
+                let fn1 = (a1 - a0).cross(b1 - a0);
+                accum_n[idx00] += fn1;
+                accum_n[idx10] += fn1;
+                accum_n[idx11] += fn1;
+
+                let fn2 = (b1 - a0).cross(b0 - a0);
+                accum_n[idx00] += fn2;
+                accum_n[idx11] += fn2;
+                accum_n[idx01] += fn2;
+
+                out.indices.extend_from_slice(&[
+                    base_v + idx00 as u32,
+                    base_v + idx10 as u32,
+                    base_v + idx11 as u32,
+                    base_v + idx00 as u32,
+                    base_v + idx11 as u32,
+                    base_v + idx01 as u32,
+                ]);
+            }
+        }
+        for r in 0..rows {
+            for i in 0..n {
+                let nvec = accum_n[r * n + i].normalize_or_zero();
+                out.vertices.push(MeshVertex {
+                    position: rings[r][i].to_array(),
+                    normal: nvec.to_array(),
+                    material_id,
+                    object_id: obj_id,
+                });
+            }
+        }
+    } else {
+        for r in 0..(rings.len() - 1) {
+            for i in 0..n {
+                let i_next = (i + 1) % n;
+                let a0 = rings[r][i];
+                let a1 = rings[r][i_next];
+                let b1 = rings[r + 1][i_next];
+                let b0 = rings[r + 1][i];
+                let fn_vec = (a1 - a0).cross(b1 - a0).normalize_or_zero().to_array();
+                let base_v = out.vertices.len() as u32;
+                for p in [a0, a1, b1, b0] {
+                    out.vertices.push(MeshVertex {
+                        position: p.to_array(),
+                        normal: fn_vec,
+                        material_id,
+                        object_id: obj_id,
+                    });
+                }
+                out.indices.extend_from_slice(&[
+                    base_v,
+                    base_v + 1,
+                    base_v + 2,
+                    base_v,
+                    base_v + 2,
+                    base_v + 3,
+                ]);
+            }
         }
     }
 }

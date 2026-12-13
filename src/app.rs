@@ -10,8 +10,8 @@ use crate::heightmap::{Heightmap, ReferenceImageData};
 use crate::icon::draw_dungeonwalls_icon;
 use crate::mesh_gen::{build_scene_mesh, build_single_object_mesh, WallMesh};
 use crate::model::{
-    DrawTool, FillMode, PolygonToolMode, PresetTexture, SceneConfig, ShapeKind, TopStyle,
-    ViewMode, MM_PER_INCH,
+    DoorFrameStyle, DrawTool, FillMode, PolygonToolMode, PresetTexture, SceneConfig, ShapeKind,
+    TopStyle, ViewMode, MM_PER_INCH,
 };
 use crate::stl::{to_ascii_stl, to_binary_stl};
 use crate::theme::{UiTheme, UI_THEME_STORAGE_KEY};
@@ -951,6 +951,37 @@ impl eframe::App for DungeonWallsApp {
                                 "({:.1} mm)",
                                 self.door_width_squares * self.scene.grid.square_size_mm()
                             ));
+                            ui.label("Frame:");
+                            egui::ComboBox::from_id_salt("toolbar_door_frame")
+                                .width(115.0)
+                                .selected_text(self.scene.wall.door_frame_style.short_label())
+                                .show_ui(ui, |ui| {
+                                    for style in DoorFrameStyle::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.scene.wall.door_frame_style,
+                                                style,
+                                                style.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            self.dirty_mesh = true;
+                                        }
+                                    }
+                                });
+                            if self.scene.wall.door_frame_style != DoorFrameStyle::None
+                                && ui
+                                    .checkbox(
+                                        &mut self.scene.wall.door_frame_lintel,
+                                        "Beam / Arch",
+                                    )
+                                    .on_hover_text(
+                                        "Add an overhead beam, stone arch, or lintel spanning the doorway",
+                                    )
+                                    .changed()
+                            {
+                                self.dirty_mesh = true;
+                            }
                         }
 
                         ui.separator();
@@ -1485,6 +1516,37 @@ impl eframe::App for DungeonWallsApp {
                         {
                             self.dirty_mesh = true;
                         }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label("Doorway Frame (Default)");
+                    egui::ComboBox::from_id_salt("wall_door_frame_combo")
+                        .width(195.0)
+                        .selected_text(self.scene.wall.door_frame_style.label())
+                        .show_ui(ui, |ui| {
+                            for style in DoorFrameStyle::ALL {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.scene.wall.door_frame_style,
+                                        style,
+                                        style.label(),
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+                            }
+                        });
+                    if self.scene.wall.door_frame_style != DoorFrameStyle::None
+                        && ui
+                            .checkbox(
+                                &mut self.scene.wall.door_frame_lintel,
+                                self.scene.wall.door_frame_style.lintel_label(),
+                            )
+                            .on_hover_text("Span the top of doorway pillars with a matching beam, stone arch, or lintel")
+                            .changed()
+                    {
+                        self.dirty_mesh = true;
                     }
 
                     ui.add_space(10.0);
@@ -2286,6 +2348,59 @@ impl eframe::App for DungeonWallsApp {
                                             obj_changed = true;
                                         }
                                     });
+                                    let scene_default_frame = self.scene.wall.door_frame_style;
+                                    let frame_lbl = match door.custom_frame {
+                                        None => {
+                                            format!("Default ({})", scene_default_frame.short_label())
+                                        }
+                                        Some(s) => s.short_label().to_string(),
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label("Frame:");
+                                        egui::ComboBox::from_id_salt(("door_frame_combo", door.id))
+                                            .width(140.0)
+                                            .selected_text(frame_lbl)
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut door.custom_frame,
+                                                        None,
+                                                        format!(
+                                                            "Scene Default ({})",
+                                                            scene_default_frame.short_label()
+                                                        ),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    door.custom_lintel = None;
+                                                    obj_changed = true;
+                                                }
+                                                for style in DoorFrameStyle::ALL {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut door.custom_frame,
+                                                            Some(style),
+                                                            style.label(),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        obj_changed = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                                    let eff_frame = door.effective_frame(&self.scene.wall);
+                                    if eff_frame != DoorFrameStyle::None {
+                                        let mut lintel_val =
+                                            door.effective_lintel(&self.scene.wall);
+                                        if ui
+                                            .checkbox(&mut lintel_val, eff_frame.lintel_label())
+                                            .changed()
+                                        {
+                                            door.custom_lintel = Some(lintel_val);
+                                            obj_changed = true;
+                                        }
+                                    }
                                 }
                                 if let Some(di) = del_door_idx {
                                     obj.doors.remove(di);

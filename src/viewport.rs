@@ -158,8 +158,10 @@ void main() {{
     vec3 base = u_wall_color;
     if (v_material_id > 0.5 && v_material_id < 1.5) {{
         base = u_top_color;
-    }} else if (v_material_id >= 1.5) {{
-        base = vec3(0.26, 0.29, 0.34);
+    }} else if (v_material_id >= 1.5 && v_material_id < 2.5) {{
+        base = vec3(0.46, 0.31, 0.20);
+    }} else if (v_material_id >= 2.5) {{
+        base = mix(u_wall_color, vec3(0.76, 0.74, 0.69), 0.45);
     }}
 
     bool is_sel = false;

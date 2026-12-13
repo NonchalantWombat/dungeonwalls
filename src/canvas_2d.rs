@@ -12,7 +12,8 @@ use crate::geometry_2d::{
     snap_polygon_angle, snap_scalar, split_centerline_by_doors, translate_object,
 };
 use crate::model::{
-    DrawTool, PolygonToolMode, RegularPolyInfo, SceneConfig, ShapeKind, VectorObject, WallDoor,
+    DoorFrameStyle, DrawTool, PolygonToolMode, RegularPolyInfo, SceneConfig, ShapeKind,
+    VectorObject, WallDoor,
 };
 use crate::theme::UiTheme;
 
@@ -1103,11 +1104,11 @@ impl Canvas2DState {
                 let door_id = scene.alloc_id();
                 let obj_id = scene.objects[idx].id;
                 let obj_name = scene.objects[idx].name.clone();
-                scene.objects[idx].doors.push(WallDoor {
-                    id: door_id,
+                scene.objects[idx].doors.push(WallDoor::new(
+                    door_id,
                     t,
-                    width_squares: door_width_squares.clamp(0.25, 4.0),
-                });
+                    door_width_squares.clamp(0.25, 4.0),
+                ));
                 *selected_ids = vec![obj_id];
                 return Canvas2DAction::SceneModified {
                     status: Some(format!(
@@ -1341,6 +1342,8 @@ impl Canvas2DState {
                             tick_half_px,
                             door_col,
                             show_door_handle,
+                            d.effective_frame(&scene.wall),
+                            d.effective_lintel(&scene.wall),
                         );
                     }
                 }
@@ -1481,6 +1484,8 @@ impl Canvas2DState {
         tick_half_px: f32,
         color: Color32,
         draw_handle: bool,
+        frame_style: DoorFrameStyle,
+        include_lintel: bool,
     ) {
         let half_w = width_squares * 0.5;
         let a_grid = pos - tan * half_w;
@@ -1494,6 +1499,52 @@ impl Canvas2DState {
         painter.line_segment([a_scr, b_scr], door_stroke);
         painter.line_segment([a_scr - perp_scr, a_scr + perp_scr], door_stroke);
         painter.line_segment([b_scr - perp_scr, b_scr + perp_scr], door_stroke);
+
+        if frame_style != DoorFrameStyle::None {
+            if include_lintel {
+                let lintel_off = EguiVec2::new(-dir_scr.y, dir_scr.x) * (tick_half_px * 0.65);
+                let lintel_stroke = Stroke::new(1.2_f32, color);
+                painter.line_segment([a_scr + lintel_off, b_scr + lintel_off], lintel_stroke);
+                painter.line_segment([a_scr - lintel_off, b_scr - lintel_off], lintel_stroke);
+            }
+            let r_px = (tick_half_px * 0.55).clamp(3.0, 6.5);
+            let jamb_fill = match frame_style {
+                DoorFrameStyle::WoodenPillars => Color32::from_rgb(176, 122, 74),
+                DoorFrameStyle::StoneColumns
+                | DoorFrameStyle::StonePilasters
+                | DoorFrameStyle::CavePillars => Color32::from_rgb(196, 202, 212),
+                DoorFrameStyle::None => color,
+            };
+            let jamb_outline = Stroke::new(1.2_f32, Color32::from_rgb(20, 24, 32));
+            let nrm = EguiVec2::new(-dir_scr.y, dir_scr.x);
+            for c in [a_scr, b_scr] {
+                match frame_style {
+                    DoorFrameStyle::StoneColumns => {
+                        painter.circle(c, r_px, jamb_fill, jamb_outline);
+                    }
+                    DoorFrameStyle::WoodenPillars | DoorFrameStyle::StonePilasters => {
+                        let pts = vec![
+                            c - dir_scr * r_px - nrm * r_px,
+                            c + dir_scr * r_px - nrm * r_px,
+                            c + dir_scr * r_px + nrm * r_px,
+                            c - dir_scr * r_px + nrm * r_px,
+                        ];
+                        painter.add(egui::Shape::convex_polygon(pts, jamb_fill, jamb_outline));
+                    }
+                    DoorFrameStyle::CavePillars => {
+                        let dr = r_px * 1.15;
+                        let pts = vec![
+                            c - dir_scr * dr,
+                            c - nrm * dr,
+                            c + dir_scr * dr,
+                            c + nrm * dr,
+                        ];
+                        painter.add(egui::Shape::convex_polygon(pts, jamb_fill, jamb_outline));
+                    }
+                    DoorFrameStyle::None => {}
+                }
+            }
+        }
 
         if draw_handle {
             let c_scr = self.grid_to_screen(pos, rect);
@@ -1638,6 +1689,8 @@ impl Canvas2DState {
                         tick_half_px,
                         Color32::from_rgb(255, 210, 110),
                         true,
+                        scene.wall.door_frame_style,
+                        scene.wall.door_frame_lintel,
                     );
                     cursor_snapped = Some(pos);
                     measure_label = Some(format!(

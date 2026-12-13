@@ -208,6 +208,56 @@ impl TopStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DoorFrameStyle {
+    #[default]
+    None,
+    WoodenPillars,
+    StoneColumns,
+    StonePilasters,
+    CavePillars,
+}
+
+impl DoorFrameStyle {
+    pub const ALL: [DoorFrameStyle; 5] = [
+        DoorFrameStyle::None,
+        DoorFrameStyle::WoodenPillars,
+        DoorFrameStyle::StoneColumns,
+        DoorFrameStyle::StonePilasters,
+        DoorFrameStyle::CavePillars,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DoorFrameStyle::None => "None (Open Break)",
+            DoorFrameStyle::WoodenPillars => "Wooden Pillars",
+            DoorFrameStyle::StoneColumns => "Stone Columns",
+            DoorFrameStyle::StonePilasters => "Stone Pilasters",
+            DoorFrameStyle::CavePillars => "Rough Stone Pillars",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            DoorFrameStyle::None => "None",
+            DoorFrameStyle::WoodenPillars => "Wooden Pillars",
+            DoorFrameStyle::StoneColumns => "Stone Columns",
+            DoorFrameStyle::StonePilasters => "Stone Pilasters",
+            DoorFrameStyle::CavePillars => "Rough Stone",
+        }
+    }
+
+    pub fn lintel_label(self) -> &'static str {
+        match self {
+            DoorFrameStyle::None => "Top Beam / Arch",
+            DoorFrameStyle::WoodenPillars => "Wooden Lintel Beam",
+            DoorFrameStyle::StoneColumns => "Stone Archway",
+            DoorFrameStyle::StonePilasters => "Keystone Lintel",
+            DoorFrameStyle::CavePillars => "Rough Rock Arch",
+        }
+    }
+}
+
 fn default_jagged_amp() -> f32 {
     6.0
 }
@@ -235,6 +285,10 @@ pub struct WallConfig {
     pub dome_height_mm: f32,
     #[serde(default = "default_dome_roundness")]
     pub dome_roundness: f32,
+    #[serde(default)]
+    pub door_frame_style: DoorFrameStyle,
+    #[serde(default)]
+    pub door_frame_lintel: bool,
 }
 
 impl Default for WallConfig {
@@ -247,6 +301,8 @@ impl Default for WallConfig {
             jagged_frequency: default_jagged_freq(),
             dome_height_mm: default_dome_height(),
             dome_roundness: default_dome_roundness(),
+            door_frame_style: DoorFrameStyle::None,
+            door_frame_lintel: false,
         }
     }
 }
@@ -416,6 +472,30 @@ pub struct WallDoor {
     pub t: f32,
     /// Opening width in grid squares (e.g. 1.0 = 1" = 25.4 mm standard doorway).
     pub width_squares: f32,
+    #[serde(default)]
+    pub custom_frame: Option<DoorFrameStyle>,
+    #[serde(default)]
+    pub custom_lintel: Option<bool>,
+}
+
+impl WallDoor {
+    pub fn new(id: u64, t: f32, width_squares: f32) -> Self {
+        Self {
+            id,
+            t,
+            width_squares,
+            custom_frame: None,
+            custom_lintel: None,
+        }
+    }
+
+    pub fn effective_frame(&self, wall: &WallConfig) -> DoorFrameStyle {
+        self.custom_frame.unwrap_or(wall.door_frame_style)
+    }
+
+    pub fn effective_lintel(&self, wall: &WallConfig) -> bool {
+        self.custom_lintel.unwrap_or(wall.door_frame_lintel)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

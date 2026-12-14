@@ -45,6 +45,8 @@ pub struct ThemePalette {
     pub icon_light: Color32,
     pub icon_edge: Color32,
     pub icon_accent: Color32,
+    pub default_wall_color: [f32; 3],
+    pub default_top_color: [f32; 3],
 }
 
 struct ChromeSpec {
@@ -176,6 +178,8 @@ impl UiTheme {
                 icon_light: Color32::from_rgb(92, 156, 228),
                 icon_edge: Color32::from_rgb(220, 236, 255),
                 icon_accent: Color32::from_rgb(242, 214, 112),
+                default_wall_color: [0.56, 0.59, 0.64],
+                default_top_color: [0.38, 0.46, 0.58],
             },
             UiTheme::ObsidianGold => ThemePalette {
                 swatch: Color32::from_rgb(212, 168, 82),
@@ -208,6 +212,8 @@ impl UiTheme {
                 icon_light: Color32::from_rgb(184, 146, 76),
                 icon_edge: Color32::from_rgb(248, 232, 192),
                 icon_accent: Color32::from_rgb(128, 214, 196),
+                default_wall_color: [0.48, 0.46, 0.44],
+                default_top_color: [0.68, 0.56, 0.34],
             },
             UiTheme::ForestMoss => ThemePalette {
                 swatch: Color32::from_rgb(104, 176, 134),
@@ -240,6 +246,8 @@ impl UiTheme {
                 icon_light: Color32::from_rgb(94, 164, 124),
                 icon_edge: Color32::from_rgb(214, 242, 224),
                 icon_accent: Color32::from_rgb(238, 204, 116),
+                default_wall_color: [0.50, 0.58, 0.52],
+                default_top_color: [0.34, 0.47, 0.39],
             },
             UiTheme::CrimsonKeep => ThemePalette {
                 swatch: Color32::from_rgb(198, 92, 108),
@@ -272,6 +280,8 @@ impl UiTheme {
                 icon_light: Color32::from_rgb(196, 88, 108),
                 icon_edge: Color32::from_rgb(248, 222, 228),
                 icon_accent: Color32::from_rgb(244, 212, 118),
+                default_wall_color: [0.60, 0.51, 0.53],
+                default_top_color: [0.58, 0.34, 0.39],
             },
             UiTheme::AmethystDusk => ThemePalette {
                 swatch: Color32::from_rgb(148, 124, 224),
@@ -304,6 +314,8 @@ impl UiTheme {
                 icon_light: Color32::from_rgb(138, 116, 212),
                 icon_edge: Color32::from_rgb(232, 224, 255),
                 icon_accent: Color32::from_rgb(244, 212, 116),
+                default_wall_color: [0.55, 0.53, 0.63],
+                default_top_color: [0.44, 0.39, 0.62],
             },
             UiTheme::WarmEspresso => ThemePalette {
                 swatch: Color32::from_rgb(198, 132, 92),
@@ -336,6 +348,8 @@ impl UiTheme {
                 icon_light: Color32::from_rgb(192, 126, 88),
                 icon_edge: Color32::from_rgb(246, 228, 214),
                 icon_accent: Color32::from_rgb(242, 210, 120),
+                default_wall_color: [0.62, 0.54, 0.48],
+                default_top_color: [0.54, 0.39, 0.31],
             },
         }
     }

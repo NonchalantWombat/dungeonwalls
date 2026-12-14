@@ -7,16 +7,16 @@ use lyon_tessellation::{
 };
 
 use crate::geometry_2d::{
-    build_floor_footprint_mm, build_shape_footprints, collect_wall_priority_footprints,
-    compute_rock_placements, ensure_ccw, hit_test_object, object_bounds_grid,
-    project_point_onto_centerline, rdp_simplify, sample_centerline_at_t,
+    build_floor_footprint_mm, build_shape_footprints_with_thickness,
+    collect_wall_priority_footprints, compute_rock_placements, ensure_ccw, hit_test_object,
+    object_bounds_grid, project_point_onto_centerline, rdp_simplify, sample_centerline_at_t,
     shape_centerline_points_grid, snap_point, snap_polygon_angle, snap_scalar,
     split_centerline_by_openings, translate_object,
 };
 use crate::model::{
     DoorFrameStyle, DrawTool, FillMode, FloorTexture, PolygonToolMode, PresetTexture,
     RegularPolyInfo, SceneConfig, ShapeKind, VectorObject, WallDoor, WallWindow,
-    WindowFrameStyle,
+    WindowFrameStyle, WindowShape,
 };
 use crate::theme::UiTheme;
 
@@ -108,8 +108,8 @@ impl Default for Canvas2DState {
 
 impl Canvas2DState {
     pub fn fit_grid(&mut self, scene: &SceneConfig, rect: Rect) {
-        let gw = scene.grid.width_squares.max(1) as f32;
-        let gh = scene.grid.height_squares.max(1) as f32;
+        let gw = scene.grid.width_squares.max(1.0);
+        let gh = scene.grid.height_squares.max(1.0);
         self.center_grid = Vec2::new(gw * 0.5, gh * 0.5);
         let pad = 72.0_f32;
         let zx = (rect.width() - pad).max(120.0) / gw;
@@ -382,11 +382,16 @@ impl Canvas2DState {
                 .unwrap_or(p_screen);
             let press_world = self.screen_to_grid(press_pos, rect);
 
-            // First check handles when a single object is selected
+            // First check handles when a single object on the active floor is selected
+            let active_floor = scene.effective_active_floor();
             let mut started_handle = false;
             if selected_ids.len() == 1 && !shift_or_ctrl {
                 let sel_id = selected_ids[0];
-                if let Some(obj) = scene.objects.iter().find(|o| o.id == sel_id && o.visible) {
+                if let Some(obj) = scene.objects.iter().find(|o| {
+                    o.id == sel_id
+                        && scene.is_object_active_in_scene(o)
+                        && o.floor_level == active_floor
+                }) {
                     if let Some(op) = self.find_handle_hit(obj, press_pos, rect) {
                         self.drag_op = Some(op);
                         started_handle = true;
@@ -400,7 +405,11 @@ impl Canvas2DState {
                     .objects
                     .iter()
                     .rev()
-                    .find(|o| o.visible && hit_test_object(press_world, o, tol))
+                    .find(|o| {
+                        scene.is_object_active_in_scene(o)
+                            && o.floor_level == active_floor
+                            && hit_test_object(press_world, o, tol)
+                    })
                     .map(|o| o.id);
 
                 if response.clicked() {
@@ -651,8 +660,9 @@ impl Canvas2DState {
                 if !additive {
                     selected_ids.clear();
                 }
+                let active_floor = scene.effective_active_floor();
                 for obj in &scene.objects {
-                    if !obj.visible {
+                    if !scene.is_object_active_in_scene(obj) || obj.floor_level != active_floor {
                         continue;
                     }
                     if let Some((bmin, bmax)) = object_bounds_grid(obj) {
@@ -1115,10 +1125,14 @@ impl Canvas2DState {
         w_raw: Vec2,
         scene: &SceneConfig,
     ) -> Option<(usize, f32, Vec2, Vec2)> {
+        let active_floor = scene.effective_active_floor();
         let tol = (18.0 / self.px_per_sq).max(0.32);
         let mut best: Option<(usize, f32, Vec2, Vec2, f32)> = None;
         for (idx, obj) in scene.objects.iter().enumerate().rev() {
-            if !obj.visible || !obj.supports_doors() {
+            if !scene.is_object_active_in_scene(obj)
+                || obj.floor_level != active_floor
+                || !obj.supports_doors()
+            {
                 continue;
             }
             if let Some((t, pos, tan, raw_dist)) =
@@ -1144,11 +1158,16 @@ impl Canvas2DState {
         selected_ids: &mut Vec<u64>,
         undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
     ) -> Canvas2DAction {
+        let active_floor = scene.effective_active_floor();
         if response.secondary_clicked() {
             let mut hit_door: Option<(usize, usize)> = None;
             let mut best_px = f32::MAX;
             for (oi, obj) in scene.objects.iter().enumerate().rev() {
-                if !obj.visible || !obj.supports_doors() || obj.doors.is_empty() {
+                if !scene.is_object_active_in_scene(obj)
+                    || obj.floor_level != active_floor
+                    || !obj.supports_doors()
+                    || obj.doors.is_empty()
+                {
                     continue;
                 }
                 let (pts, closed, _) = shape_centerline_points_grid(&obj.kind);
@@ -1193,11 +1212,12 @@ impl Canvas2DState {
                 };
             } else {
                 let tol_hit = (12.0 / self.px_per_sq).max(0.18);
-                if scene
-                    .objects
-                    .iter()
-                    .any(|o| o.visible && !o.supports_doors() && hit_test_object(w_raw, o, tol_hit))
-                {
+                if scene.objects.iter().any(|o| {
+                    scene.is_object_active_in_scene(o)
+                        && o.floor_level == active_floor
+                        && !o.supports_doors()
+                        && hit_test_object(w_raw, o, tol_hit)
+                }) {
                     return Canvas2DAction::Status(
                         "Doors only apply to non-filled (open or Hollow) walls.".into(),
                     );
@@ -1220,11 +1240,16 @@ impl Canvas2DState {
         selected_ids: &mut Vec<u64>,
         undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
     ) -> Canvas2DAction {
+        let active_floor = scene.effective_active_floor();
         if response.secondary_clicked() {
             let mut hit_win: Option<(usize, usize)> = None;
             let mut best_px = f32::MAX;
             for (oi, obj) in scene.objects.iter().enumerate().rev() {
-                if !obj.visible || !obj.supports_doors() || obj.windows.is_empty() {
+                if !scene.is_object_active_in_scene(obj)
+                    || obj.floor_level != active_floor
+                    || !obj.supports_doors()
+                    || obj.windows.is_empty()
+                {
                     continue;
                 }
                 let (pts, closed, _) = shape_centerline_points_grid(&obj.kind);
@@ -1271,11 +1296,12 @@ impl Canvas2DState {
                 };
             } else {
                 let tol_hit = (12.0 / self.px_per_sq).max(0.18);
-                if scene
-                    .objects
-                    .iter()
-                    .any(|o| o.visible && !o.supports_doors() && hit_test_object(w_raw, o, tol_hit))
-                {
+                if scene.objects.iter().any(|o| {
+                    scene.is_object_active_in_scene(o)
+                        && o.floor_level == active_floor
+                        && !o.supports_doors()
+                        && hit_test_object(w_raw, o, tol_hit)
+                }) {
                     return Canvas2DAction::Status(
                         "Windows only apply to non-filled (open or Hollow) walls.".into(),
                     );
@@ -1295,8 +1321,8 @@ impl Canvas2DState {
         ui_theme: UiTheme,
     ) {
         let pal = ui_theme.palette();
-        let gw = scene.grid.width_squares as f32;
-        let gh = scene.grid.height_squares as f32;
+        let gw = scene.grid.width_squares.max(0.25);
+        let gh = scene.grid.height_squares.max(0.25);
 
         let p_bl = self.grid_to_screen(Vec2::new(0.0, 0.0), rect);
         let p_tr = self.grid_to_screen(Vec2::new(gw, gh), rect);
@@ -1331,7 +1357,8 @@ impl Canvas2DState {
         let border_stroke = Stroke::new(1.8_f32, pal.grid_border);
 
         if self.px_per_sq >= 28.0 {
-            for ix in 1..(scene.grid.width_squares * 4) {
+            let sub_x_max = (gw * 4.0 - 1e-3).floor().max(0.0) as i32;
+            for ix in 1..=sub_x_max {
                 if ix % 4 == 0 {
                     continue;
                 }
@@ -1340,7 +1367,8 @@ impl Canvas2DState {
                 let b = self.grid_to_screen(Vec2::new(x, gh), rect);
                 painter.line_segment([a, b], minor_stroke);
             }
-            for iy in 1..(scene.grid.height_squares * 4) {
+            let sub_y_max = (gh * 4.0 - 1e-3).floor().max(0.0) as i32;
+            for iy in 1..=sub_y_max {
                 if iy % 4 == 0 {
                     continue;
                 }
@@ -1351,13 +1379,15 @@ impl Canvas2DState {
             }
         }
 
-        for ix in 1..scene.grid.width_squares {
+        let maj_x_max = (gw - 1e-3).floor().max(0.0) as i32;
+        for ix in 1..=maj_x_max {
             let x = ix as f32;
             let a = self.grid_to_screen(Vec2::new(x, 0.0), rect);
             let b = self.grid_to_screen(Vec2::new(x, gh), rect);
             painter.line_segment([a, b], major_stroke);
         }
-        for iy in 1..scene.grid.height_squares {
+        let maj_y_max = (gh - 1e-3).floor().max(0.0) as i32;
+        for iy in 1..=maj_y_max {
             let y = iy as f32;
             let a = self.grid_to_screen(Vec2::new(0.0, y), rect);
             let b = self.grid_to_screen(Vec2::new(gw, y), rect);
@@ -1369,7 +1399,7 @@ impl Canvas2DState {
         // Axis labels (inches)
         let label_col = pal.axis_label;
         let sq_in = scene.grid.square_size_in;
-        for ix in 0..=scene.grid.width_squares {
+        for ix in 0..=(gw.floor().max(0.0) as i32) {
             let p = self.grid_to_screen(Vec2::new(ix as f32, 0.0), rect);
             painter.text(
                 p + EguiVec2::new(0.0, 6.0),
@@ -1379,7 +1409,7 @@ impl Canvas2DState {
                 label_col,
             );
         }
-        for iy in 0..=scene.grid.height_squares {
+        for iy in 0..=(gh.floor().max(0.0) as i32) {
             let p = self.grid_to_screen(Vec2::new(0.0, iy as f32), rect);
             painter.text(
                 p + EguiVec2::new(-6.0, 0.0),
@@ -1403,9 +1433,146 @@ impl Canvas2DState {
         let pal = ui_theme.palette();
         let sq_mm = scene.grid.square_size_mm().max(1.0);
         let show_handles = selected_ids.len() == 1;
+        let active_floor = scene.effective_active_floor();
 
+        // Pass 1: Translucent underlay for floor(s) below the active floor
+        if active_floor > 0 {
+            for obj in &scene.objects {
+                if !scene.is_object_active_in_scene(obj) || obj.floor_level >= active_floor {
+                    continue;
+                }
+                let mut alpha = scene.floors.lower_floor_opacity.clamp(0.05, 0.90);
+                if obj.floor_level + 1 < active_floor {
+                    alpha *= 0.55;
+                }
+                let reaches_up = scene.object_reaches_floor(obj, active_floor);
+
+                if let Some(floor_fp) = build_floor_footprint_mm(obj, &scene.grid) {
+                    let floor_col = match obj.floor.as_ref().map(|f| f.texture) {
+                        Some(FloorTexture::WoodPlanks) => {
+                            scale_alpha(Color32::from_rgba_unmultiplied(150, 108, 66, 96), alpha)
+                        }
+                        _ => scale_alpha(Color32::from_rgba_unmultiplied(155, 165, 180, 84), alpha),
+                    };
+                    self.paint_footprint_fill(
+                        painter,
+                        rect,
+                        &floor_fp.outer_ccw,
+                        &floor_fp.holes_cw,
+                        sq_mm,
+                        floor_col,
+                    );
+                }
+
+                if obj.is_rocks() {
+                    let blockers = collect_wall_priority_footprints(scene, obj.id);
+                    let rocks = compute_rock_placements(obj, &scene.grid, &blockers, 0.45);
+                    let rock_fill =
+                        scale_alpha(Color32::from_rgba_unmultiplied(132, 128, 120, 200), alpha);
+                    let rock_stroke =
+                        Stroke::new(0.8_f32, scale_alpha(Color32::from_rgb(76, 74, 70), alpha));
+                    for rk in rocks {
+                        let ux = Vec2::new(rk.rot_rad.cos(), rk.rot_rad.sin());
+                        let uy = Vec2::new(-ux.y, ux.x);
+                        let pts_scr: Vec<Pos2> = (0..6)
+                            .map(|k| {
+                                let ang = (k as f32) * (std::f32::consts::TAU / 6.0);
+                                let p_mm = rk.center
+                                    + ux * (ang.cos() * rk.rx * 0.9)
+                                    + uy * (ang.sin() * rk.ry * 0.9);
+                                self.grid_to_screen(p_mm / sq_mm, rect)
+                            })
+                            .collect();
+                        painter.add(egui::Shape::convex_polygon(pts_scr, rock_fill, rock_stroke));
+                    }
+                }
+
+                let eff_thick_mm = obj.effective_thickness_mm(scene);
+                let footprints =
+                    build_shape_footprints_with_thickness(obj, &scene.grid, eff_thick_mm);
+                let fill_col = scale_alpha(
+                    Color32::from_rgba_unmultiplied(
+                        pal.wall_fill.r(),
+                        pal.wall_fill.g(),
+                        pal.wall_fill.b(),
+                        if reaches_up { 190 } else { 145 },
+                    ),
+                    alpha,
+                );
+                let outline_col = if reaches_up {
+                    scale_alpha(pal.wall_outline_selected, (alpha + 0.35).min(0.85))
+                } else {
+                    scale_alpha(pal.wall_outline, alpha)
+                };
+                let wall_stroke =
+                    Stroke::new(if reaches_up { 1.6_f32 } else { 0.9_f32 }, outline_col);
+                for fp in footprints {
+                    self.paint_footprint_fill(
+                        painter,
+                        rect,
+                        &fp.outer_ccw,
+                        &fp.holes_cw,
+                        sq_mm,
+                        fill_col,
+                    );
+                    let outer_screen: Vec<Pos2> = fp
+                        .outer_ccw
+                        .iter()
+                        .map(|p| self.grid_to_screen(*p / sq_mm, rect))
+                        .collect();
+                    painter.add(egui::Shape::closed_line(outer_screen, wall_stroke));
+                    for hole in &fp.holes_cw {
+                        let hole_screen: Vec<Pos2> = hole
+                            .iter()
+                            .map(|p| self.grid_to_screen(*p / sq_mm, rect))
+                            .collect();
+                        painter.add(egui::Shape::closed_line(hole_screen, wall_stroke));
+                    }
+                }
+
+                let (pts, closed, is_freehand) = shape_centerline_points_grid(&obj.kind);
+                if pts.len() >= 2 {
+                    let line_col = scale_alpha(
+                        if is_freehand {
+                            pal.line_freehand
+                        } else {
+                            pal.line_straight
+                        },
+                        alpha,
+                    );
+                    let screen_pts: Vec<Pos2> =
+                        pts.iter().map(|&p| self.grid_to_screen(p, rect)).collect();
+                    if closed {
+                        painter.add(egui::Shape::closed_line(
+                            screen_pts,
+                            Stroke::new(1.3_f32, line_col),
+                        ));
+                    } else {
+                        painter.add(egui::Shape::line(
+                            screen_pts,
+                            Stroke::new(1.3_f32, line_col),
+                        ));
+                    }
+                }
+
+                if reaches_up && !pts.is_empty() {
+                    let centroid =
+                        pts.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / pts.len() as f32;
+                    let c_pos = self.grid_to_screen(centroid, rect);
+                    painter.text(
+                        c_pos,
+                        Align2::CENTER_CENTER,
+                        format!("↑F{}", obj.floor_level + 1),
+                        FontId::proportional(10.5),
+                        scale_alpha(pal.wall_outline_selected, (alpha + 0.40).min(0.90)),
+                    );
+                }
+            }
+        }
+
+        // Pass 2: Active floor objects
         for obj in &scene.objects {
-            if !obj.visible {
+            if !scene.is_object_active_in_scene(obj) || obj.floor_level != active_floor {
                 continue;
             }
             let is_sel = selected_ids.contains(&obj.id);
@@ -1495,7 +1662,8 @@ impl Canvas2DState {
             }
 
             // 1. Draw exact wall footprint fill & outline (including any doorway breaks)
-            let footprints = build_shape_footprints(obj, &scene.grid, &scene.wall);
+            let eff_thick_mm = obj.effective_thickness_mm(scene);
+            let footprints = build_shape_footprints_with_thickness(obj, &scene.grid, eff_thick_mm);
             for fp in footprints {
                 let fill_col = if is_sel {
                     pal.wall_fill_selected
@@ -1561,8 +1729,7 @@ impl Canvas2DState {
 
             // 2b. Draw placed doorways (threshold + jamb ticks + center handle)
             if obj.supports_doors() && !obj.doors.is_empty() && pts.len() >= 2 {
-                let thickness_grid =
-                    obj.custom_thickness_mm.unwrap_or(scene.wall.thickness_mm) / sq_mm;
+                let thickness_grid = eff_thick_mm / sq_mm;
                 let tick_half_px = (thickness_grid * 0.5 * self.px_per_sq + 3.0).max(6.0);
                 let door_col = if is_sel {
                     pal.door_marker_selected
@@ -1583,8 +1750,8 @@ impl Canvas2DState {
                             tick_half_px,
                             door_col,
                             show_door_handle,
-                            d.effective_frame(&scene.wall),
-                            d.effective_lintel(&scene.wall),
+                            obj.effective_door_frame(d, scene),
+                            obj.effective_door_lintel(d, scene),
                             tag_str.as_deref(),
                         );
                     }
@@ -1593,8 +1760,7 @@ impl Canvas2DState {
 
             // 2c. Draw placed windows (glass double-line + frame ticks + center handle)
             if obj.supports_doors() && !obj.windows.is_empty() && pts.len() >= 2 {
-                let thickness_grid =
-                    obj.custom_thickness_mm.unwrap_or(scene.wall.thickness_mm) / sq_mm;
+                let thickness_grid = eff_thick_mm / sq_mm;
                 let tick_half_px = (thickness_grid * 0.5 * self.px_per_sq + 3.0).max(6.0);
                 let win_col = if is_sel {
                     Color32::from_rgb(130, 232, 255)
@@ -1615,7 +1781,8 @@ impl Canvas2DState {
                             tick_half_px,
                             win_col,
                             show_win_handle,
-                            w.effective_frame(&scene.wall),
+                            obj.effective_window_frame(w, scene),
+                            obj.effective_window_shape(w, scene),
                             tag_str.as_deref(),
                         );
                     }
@@ -1693,6 +1860,29 @@ impl Canvas2DState {
                     }
                 }
             }
+        }
+
+        if scene.floors.enabled {
+            let badge_txt = format!(
+                "Floor {}  ·  Z = {:.1} mm",
+                active_floor + 1,
+                scene.floor_base_z_mm(active_floor)
+            );
+            let pill_pos = rect.left_top() + EguiVec2::new(10.0, 10.0);
+            let galley = painter.layout_no_wrap(
+                badge_txt,
+                FontId::proportional(11.5),
+                pal.wall_outline_selected,
+            );
+            let pad = EguiVec2::new(8.0, 4.0);
+            let pill_rect = Rect::from_min_size(pill_pos, galley.size() + pad * 2.0);
+            painter.rect(
+                pill_rect,
+                4.0,
+                scale_alpha(pal.list_bg, 0.88),
+                Stroke::new(1.0_f32, pal.grid_border),
+            );
+            painter.galley(pill_pos + pad, galley, pal.wall_outline_selected);
         }
     }
 
@@ -1870,6 +2060,7 @@ impl Canvas2DState {
         color: Color32,
         draw_handle: bool,
         frame_style: WindowFrameStyle,
+        shape: WindowShape,
         tag: Option<&str>,
     ) {
         let half_w = width_squares * 0.5;
@@ -1877,6 +2068,7 @@ impl Canvas2DState {
         let b_grid = pos + tan * half_w;
         let a_scr = self.grid_to_screen(a_grid, rect);
         let b_scr = self.grid_to_screen(b_grid, rect);
+        let c_scr = self.grid_to_screen(pos, rect);
         let dir_scr = (b_scr - a_scr).normalized();
         let nrm_scr = EguiVec2::new(-dir_scr.y, dir_scr.x);
         let perp_scr = nrm_scr * tick_half_px;
@@ -1891,7 +2083,6 @@ impl Canvas2DState {
 
         match frame_style {
             WindowFrameStyle::WoodenMullions => {
-                let c_scr = self.grid_to_screen(pos, rect);
                 painter.line_segment([c_scr - glass_off, c_scr + glass_off], glass_stroke);
             }
             WindowFrameStyle::DungeonBars => {
@@ -1905,8 +2096,45 @@ impl Canvas2DState {
             | WindowFrameStyle::StoneFrame => {}
         }
 
+        let shape_stroke = Stroke::new(1.3_f32, color);
+        let apex_off = nrm_scr * (tick_half_px * 0.95).max(glass_off.length() + 3.0);
+        match shape {
+            WindowShape::Square => {}
+            WindowShape::PointedArch => {
+                let p_l = a_scr.lerp(b_scr, 0.22) + glass_off;
+                let p_r = a_scr.lerp(b_scr, 0.78) + glass_off;
+                let sh_off = glass_off + (apex_off - glass_off) * 0.62;
+                let mid_l = a_scr.lerp(b_scr, 0.34) + sh_off;
+                let mid_r = a_scr.lerp(b_scr, 0.66) + sh_off;
+                let apex = c_scr + apex_off;
+                painter.line_segment([p_l, mid_l], shape_stroke);
+                painter.line_segment([mid_l, apex], shape_stroke);
+                painter.line_segment([p_r, mid_r], shape_stroke);
+                painter.line_segment([mid_r, apex], shape_stroke);
+            }
+            WindowShape::RoundArch => {
+                let base_off = glass_off;
+                let peak_off = nrm_scr * (tick_half_px * 0.85).max(glass_off.length() + 2.5);
+                let arch_pts: Vec<Pos2> = (0..=4)
+                    .map(|k| {
+                        let u = (k as f32 / 2.0) - 1.0;
+                        let f = 0.20 + 0.60 * (k as f32 / 4.0);
+                        let h = (1.0 - u * u).max(0.0).sqrt();
+                        a_scr.lerp(b_scr, f) + (base_off + (peak_off - base_off) * h)
+                    })
+                    .collect();
+                for pair in arch_pts.windows(2) {
+                    painter.line_segment([pair[0], pair[1]], shape_stroke);
+                }
+            }
+            WindowShape::Triangular => {
+                let apex = c_scr + apex_off;
+                painter.line_segment([a_scr + glass_off, apex], shape_stroke);
+                painter.line_segment([b_scr + glass_off, apex], shape_stroke);
+            }
+        }
+
         if draw_handle {
-            let c_scr = self.grid_to_screen(pos, rect);
             painter.circle(
                 c_scr,
                 4.2,
@@ -1915,8 +2143,8 @@ impl Canvas2DState {
             );
         }
         if let Some(lbl) = tag {
-            let c_scr = self.grid_to_screen(pos, rect) + nrm_scr * (tick_half_px + 9.0);
-            self.draw_opening_tag(painter, c_scr, lbl, color);
+            let tag_c = c_scr + nrm_scr * (tick_half_px + 9.0);
+            self.draw_opening_tag(painter, tag_c, lbl, color);
         }
     }
 
@@ -2081,6 +2309,7 @@ impl Canvas2DState {
                         Color32::from_rgb(130, 232, 255),
                         true,
                         scene.wall.window_frame_style,
+                        scene.wall.window_shape,
                         None,
                     );
                     cursor_snapped = Some(pos);
@@ -2130,4 +2359,9 @@ impl Canvas2DState {
             );
         }
     }
+}
+
+fn scale_alpha(c: Color32, factor: f32) -> Color32 {
+    let a = ((c.a() as f32) * factor.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }

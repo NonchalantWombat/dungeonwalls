@@ -162,10 +162,88 @@ impl PresetTexture {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildPlatePreset {
+    Default8x8,
+    BambuA1Mini,
+    Ender3K1,
+    PrusaMk4s,
+    PrusaCoreOne,
+    BambuP1s,
+    CrealityK1Max,
+    BambuH2c,
+    PrusaXl,
+}
+
+impl BuildPlatePreset {
+    pub const ALL: [BuildPlatePreset; 9] = [
+        BuildPlatePreset::Default8x8,
+        BuildPlatePreset::BambuA1Mini,
+        BuildPlatePreset::Ender3K1,
+        BuildPlatePreset::PrusaMk4s,
+        BuildPlatePreset::PrusaCoreOne,
+        BuildPlatePreset::BambuP1s,
+        BuildPlatePreset::CrealityK1Max,
+        BuildPlatePreset::BambuH2c,
+        BuildPlatePreset::PrusaXl,
+    ];
+
+    pub fn size_mm(self) -> (f32, f32) {
+        match self {
+            BuildPlatePreset::Default8x8 => (203.2, 203.2),
+            BuildPlatePreset::BambuA1Mini => (180.0, 180.0),
+            BuildPlatePreset::Ender3K1 => (220.0, 220.0),
+            BuildPlatePreset::PrusaMk4s => (250.0, 210.0),
+            BuildPlatePreset::PrusaCoreOne => (250.0, 220.0),
+            BuildPlatePreset::BambuP1s => (256.0, 256.0),
+            BuildPlatePreset::CrealityK1Max => (300.0, 300.0),
+            BuildPlatePreset::BambuH2c => (330.0, 320.0),
+            BuildPlatePreset::PrusaXl => (360.0, 360.0),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BuildPlatePreset::Default8x8 => "Default (8.0×8.0\" / 203×203 mm)",
+            BuildPlatePreset::BambuA1Mini => "Bambu A1 mini (180×180 mm / 7.1×7.1\")",
+            BuildPlatePreset::Ender3K1 => "Ender 3 / K1 (220×220 mm / 8.7×8.7\")",
+            BuildPlatePreset::PrusaMk4s => "Prusa MK4S (250×210 mm / 9.8×8.3\")",
+            BuildPlatePreset::PrusaCoreOne => "Prusa CORE One (250×220 mm / 9.8×8.7\")",
+            BuildPlatePreset::BambuP1s => "Bambu P1S / X1C / A1 (256×256 mm / 10.1×10.1\")",
+            BuildPlatePreset::CrealityK1Max => "Creality K1 Max (300×300 mm / 11.8×11.8\")",
+            BuildPlatePreset::BambuH2c => "Bambu H2C (330×320 mm / 13.0×12.6\")",
+            BuildPlatePreset::PrusaXl => "Prusa XL (360×360 mm / 14.2×14.2\")",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            BuildPlatePreset::Default8x8 => "Default (8×8\")",
+            BuildPlatePreset::BambuA1Mini => "Bambu A1 mini (180×180 mm)",
+            BuildPlatePreset::Ender3K1 => "Ender 3 / K1 (220×220 mm)",
+            BuildPlatePreset::PrusaMk4s => "Prusa MK4S (250×210 mm)",
+            BuildPlatePreset::PrusaCoreOne => "Prusa CORE One (250×220 mm)",
+            BuildPlatePreset::BambuP1s => "Bambu P1S / X1C (256×256 mm)",
+            BuildPlatePreset::CrealityK1Max => "Creality K1 Max (300×300 mm)",
+            BuildPlatePreset::BambuH2c => "Bambu H2C (330×320 mm)",
+            BuildPlatePreset::PrusaXl => "Prusa XL (360×360 mm)",
+        }
+    }
+
+    pub fn detect(grid: &GridConfig) -> Option<BuildPlatePreset> {
+        let cur_w = grid.width_mm();
+        let cur_h = grid.height_mm();
+        Self::ALL.into_iter().find(|&p| {
+            let (pw, ph) = p.size_mm();
+            (cur_w - pw).abs() < 0.6 && (cur_h - ph).abs() < 0.6
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GridConfig {
-    pub width_squares: u32,
-    pub height_squares: u32,
+    pub width_squares: f32,
+    pub height_squares: f32,
     pub square_size_in: f32,
     pub snap_increment: f32,
 }
@@ -173,8 +251,8 @@ pub struct GridConfig {
 impl Default for GridConfig {
     fn default() -> Self {
         Self {
-            width_squares: 8,
-            height_squares: 8,
+            width_squares: 8.0,
+            height_squares: 8.0,
             square_size_in: 1.0,
             snap_increment: 0.25,
         }
@@ -186,12 +264,27 @@ impl GridConfig {
         self.square_size_in * MM_PER_INCH
     }
 
+    pub fn width_in(&self) -> f32 {
+        self.width_squares * self.square_size_in
+    }
+
+    pub fn height_in(&self) -> f32 {
+        self.height_squares * self.square_size_in
+    }
+
     pub fn width_mm(&self) -> f32 {
-        self.width_squares as f32 * self.square_size_mm()
+        self.width_squares * self.square_size_mm()
     }
 
     pub fn height_mm(&self) -> f32 {
-        self.height_squares as f32 * self.square_size_mm()
+        self.height_squares * self.square_size_mm()
+    }
+
+    pub fn apply_build_plate(&mut self, preset: BuildPlatePreset) {
+        let (w_mm, h_mm) = preset.size_mm();
+        let sq_mm = self.square_size_mm().max(1.0);
+        self.width_squares = (w_mm / sq_mm).clamp(1.0, 30.0);
+        self.height_squares = (h_mm / sq_mm).clamp(1.0, 30.0);
     }
 }
 
@@ -305,6 +398,42 @@ impl WindowFrameStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WindowShape {
+    #[default]
+    Square,
+    PointedArch,
+    RoundArch,
+    Triangular,
+}
+
+impl WindowShape {
+    pub const ALL: [WindowShape; 4] = [
+        WindowShape::Square,
+        WindowShape::PointedArch,
+        WindowShape::RoundArch,
+        WindowShape::Triangular,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WindowShape::Square => "Square",
+            WindowShape::PointedArch => "Pointed Arch (Gothic)",
+            WindowShape::RoundArch => "Round Arch",
+            WindowShape::Triangular => "Triangular (Gable)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            WindowShape::Square => "Square",
+            WindowShape::PointedArch => "Pointed Arch",
+            WindowShape::RoundArch => "Round Arch",
+            WindowShape::Triangular => "Triangular",
+        }
+    }
+}
+
 fn default_jagged_amp() -> f32 {
     6.0
 }
@@ -338,6 +467,8 @@ pub struct WallConfig {
     pub door_frame_lintel: bool,
     #[serde(default)]
     pub window_frame_style: WindowFrameStyle,
+    #[serde(default)]
+    pub window_shape: WindowShape,
 }
 
 impl Default for WallConfig {
@@ -353,6 +484,7 @@ impl Default for WallConfig {
             door_frame_style: DoorFrameStyle::None,
             door_frame_lintel: false,
             window_frame_style: WindowFrameStyle::default(),
+            window_shape: WindowShape::default(),
         }
     }
 }
@@ -539,10 +671,12 @@ impl WallDoor {
         }
     }
 
+    #[allow(dead_code)]
     pub fn effective_frame(&self, wall: &WallConfig) -> DoorFrameStyle {
         self.custom_frame.unwrap_or(wall.door_frame_style)
     }
 
+    #[allow(dead_code)]
     pub fn effective_lintel(&self, wall: &WallConfig) -> bool {
         self.custom_lintel.unwrap_or(wall.door_frame_lintel)
     }
@@ -570,6 +704,8 @@ pub struct WallWindow {
     pub sill_height_mm: f32,
     #[serde(default)]
     pub custom_frame: Option<WindowFrameStyle>,
+    #[serde(default)]
+    pub custom_shape: Option<WindowShape>,
 }
 
 impl WallWindow {
@@ -587,11 +723,18 @@ impl WallWindow {
             height_mm,
             sill_height_mm,
             custom_frame: None,
+            custom_shape: None,
         }
     }
 
+    #[allow(dead_code)]
     pub fn effective_frame(&self, wall: &WallConfig) -> WindowFrameStyle {
         self.custom_frame.unwrap_or(wall.window_frame_style)
+    }
+
+    #[allow(dead_code)]
+    pub fn effective_shape(&self, wall: &WallConfig) -> WindowShape {
+        self.custom_shape.unwrap_or(wall.window_shape)
     }
 }
 
@@ -735,16 +878,181 @@ impl Default for RocksConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopParamsOverride {
+    pub jagged_amplitude_mm: f32,
+    pub jagged_frequency: f32,
+    pub dome_height_mm: f32,
+    pub dome_roundness: f32,
+}
+
+impl TopParamsOverride {
+    pub fn from_wall(wall: &WallConfig) -> Self {
+        Self {
+            jagged_amplitude_mm: wall.jagged_amplitude_mm,
+            jagged_frequency: wall.jagged_frequency,
+            dome_height_mm: wall.dome_height_mm,
+            dome_roundness: wall.dome_roundness,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SurfaceReliefOverride {
+    pub preset: PresetTexture,
+    pub relief_depth_mm: f32,
+    pub tile_size_in: f32,
+    pub invert: bool,
+    pub contrast: f32,
+    pub blur_passes: u32,
+    pub texture_top: bool,
+}
+
+impl SurfaceReliefOverride {
+    pub fn from_texture(tex: &TextureConfig) -> Self {
+        Self {
+            preset: tex.preset,
+            relief_depth_mm: tex.relief_depth_mm,
+            tile_size_in: tex.tile_size_in,
+            invert: tex.invert,
+            contrast: tex.contrast,
+            blur_passes: tex.blur_passes,
+            texture_top: tex.texture_top,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrimeOverride {
+    pub enabled: bool,
+    pub depth_mm: f32,
+    pub scale_mm: f32,
+    pub roughness: f32,
+    pub wear: f32,
+    pub base_buildup: f32,
+    pub seed: u32,
+}
+
+impl GrimeOverride {
+    pub fn from_texture(tex: &TextureConfig) -> Self {
+        Self {
+            enabled: tex.grime_enabled,
+            depth_mm: tex.grime_depth_mm,
+            scale_mm: tex.grime_scale_mm,
+            roughness: tex.grime_roughness,
+            wear: tex.grime_wear,
+            base_buildup: tex.grime_base_buildup,
+            seed: tex.grime_seed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DoorSettingsOverride {
+    pub frame_style: DoorFrameStyle,
+    pub lintel: bool,
+}
+
+impl DoorSettingsOverride {
+    pub fn from_wall(wall: &WallConfig) -> Self {
+        Self {
+            frame_style: wall.door_frame_style,
+            lintel: wall.door_frame_lintel,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct WindowSettingsOverride {
+    pub frame_style: WindowFrameStyle,
+    pub shape: WindowShape,
+}
+
+impl WindowSettingsOverride {
+    pub fn from_wall(wall: &WallConfig) -> Self {
+        Self {
+            frame_style: wall.window_frame_style,
+            shape: wall.window_shape,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ObjectOverrides {
+    #[serde(default)]
+    pub top_params: Option<TopParamsOverride>,
+    #[serde(default)]
+    pub relief: Option<SurfaceReliefOverride>,
+    #[serde(default)]
+    pub grime: Option<GrimeOverride>,
+    #[serde(default)]
+    pub doors: Option<DoorSettingsOverride>,
+    #[serde(default)]
+    pub windows: Option<WindowSettingsOverride>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalOverrides {
+    #[serde(default)]
+    pub thickness: bool,
+    #[serde(default)]
+    pub height: bool,
+    #[serde(default)]
+    pub top_style: bool,
+    #[serde(default)]
+    pub relief: bool,
+    #[serde(default)]
+    pub grime: bool,
+    #[serde(default)]
+    pub doors: bool,
+    #[serde(default)]
+    pub windows: bool,
+}
+
+fn default_floor_count() -> u32 {
+    1
+}
+fn default_lower_floor_opacity() -> f32 {
+    0.25
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildingFloorsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_floor_count")]
+    pub count: u32,
+    #[serde(default)]
+    pub active_floor: u32,
+    #[serde(default = "default_lower_floor_opacity")]
+    pub lower_floor_opacity: f32,
+}
+
+impl Default for BuildingFloorsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            count: default_floor_count(),
+            active_floor: 0,
+            lower_floor_opacity: default_lower_floor_opacity(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VectorObject {
     pub id: u64,
     pub name: String,
     pub visible: bool,
+    #[serde(default)]
+    pub floor_level: u32,
     pub kind: ShapeKind,
     pub fill_mode: FillMode,
     pub custom_height_mm: Option<f32>,
     pub custom_thickness_mm: Option<f32>,
     #[serde(default)]
     pub custom_top_style: Option<TopStyle>,
+    #[serde(default)]
+    pub overrides: ObjectOverrides,
     #[serde(default)]
     pub doors: Vec<WallDoor>,
     #[serde(default)]
@@ -768,6 +1076,7 @@ impl VectorObject {
         self.kind.is_enclosed() && self.fill_mode == FillMode::Rocks
     }
 
+    #[allow(dead_code)]
     pub fn effective_top_style(&self, wall: &WallConfig) -> TopStyle {
         let style = self.custom_top_style.unwrap_or(wall.top_style);
         if style == TopStyle::Domed
@@ -776,6 +1085,143 @@ impl VectorObject {
             TopStyle::Flat
         } else {
             style
+        }
+    }
+
+    pub fn effective_thickness_mm(&self, scene: &SceneConfig) -> f32 {
+        if scene.global_overrides.thickness {
+            scene.wall.thickness_mm
+        } else {
+            self.custom_thickness_mm.unwrap_or(scene.wall.thickness_mm)
+        }
+    }
+
+    pub fn effective_height_mm(&self, scene: &SceneConfig) -> f32 {
+        if scene.global_overrides.height {
+            scene.wall.height_mm
+        } else {
+            self.custom_height_mm.unwrap_or(scene.wall.height_mm)
+        }
+    }
+
+    pub fn effective_top_config(&self, scene: &SceneConfig) -> (TopStyle, f32, f32, f32, f32) {
+        let mut style = if scene.global_overrides.top_style {
+            scene.wall.top_style
+        } else {
+            self.custom_top_style.unwrap_or(scene.wall.top_style)
+        };
+        if style == TopStyle::Domed
+            && !(self.kind.is_enclosed() && self.fill_mode == FillMode::Filled)
+        {
+            style = TopStyle::Flat;
+        }
+        if scene.global_overrides.top_style {
+            (
+                style,
+                scene.wall.jagged_amplitude_mm,
+                scene.wall.jagged_frequency,
+                scene.wall.dome_height_mm,
+                scene.wall.dome_roundness,
+            )
+        } else if let Some(tp) = &self.overrides.top_params {
+            (
+                style,
+                tp.jagged_amplitude_mm,
+                tp.jagged_frequency,
+                tp.dome_height_mm,
+                tp.dome_roundness,
+            )
+        } else {
+            (
+                style,
+                scene.wall.jagged_amplitude_mm,
+                scene.wall.jagged_frequency,
+                scene.wall.dome_height_mm,
+                scene.wall.dome_roundness,
+            )
+        }
+    }
+
+    pub fn effective_texture_config(&self, scene: &SceneConfig) -> TextureConfig {
+        let mut tex = scene.texture.clone();
+        if !scene.global_overrides.relief {
+            if let Some(rel) = &self.overrides.relief {
+                tex.preset = rel.preset;
+                tex.relief_depth_mm = rel.relief_depth_mm;
+                tex.tile_size_in = rel.tile_size_in;
+                tex.invert = rel.invert;
+                tex.contrast = rel.contrast;
+                tex.blur_passes = rel.blur_passes;
+                tex.texture_top = rel.texture_top;
+            }
+        }
+        if !scene.global_overrides.grime {
+            if let Some(gr) = &self.overrides.grime {
+                tex.grime_enabled = gr.enabled;
+                tex.grime_depth_mm = gr.depth_mm;
+                tex.grime_scale_mm = gr.scale_mm;
+                tex.grime_roughness = gr.roughness;
+                tex.grime_wear = gr.wear;
+                tex.grime_base_buildup = gr.base_buildup;
+                tex.grime_seed = gr.seed;
+            }
+        }
+        tex
+    }
+
+    pub fn effective_door_defaults(&self, scene: &SceneConfig) -> (DoorFrameStyle, bool) {
+        if scene.global_overrides.doors {
+            (scene.wall.door_frame_style, scene.wall.door_frame_lintel)
+        } else if let Some(d) = self.overrides.doors {
+            (d.frame_style, d.lintel)
+        } else {
+            (scene.wall.door_frame_style, scene.wall.door_frame_lintel)
+        }
+    }
+
+    pub fn effective_door_frame(&self, door: &WallDoor, scene: &SceneConfig) -> DoorFrameStyle {
+        if scene.global_overrides.doors {
+            scene.wall.door_frame_style
+        } else {
+            door.custom_frame
+                .unwrap_or_else(|| self.effective_door_defaults(scene).0)
+        }
+    }
+
+    pub fn effective_door_lintel(&self, door: &WallDoor, scene: &SceneConfig) -> bool {
+        if scene.global_overrides.doors {
+            scene.wall.door_frame_lintel
+        } else {
+            door.custom_lintel
+                .unwrap_or_else(|| self.effective_door_defaults(scene).1)
+        }
+    }
+
+    pub fn effective_window_defaults(&self, scene: &SceneConfig) -> (WindowFrameStyle, WindowShape) {
+        if scene.global_overrides.windows {
+            (scene.wall.window_frame_style, scene.wall.window_shape)
+        } else if let Some(w) = self.overrides.windows {
+            (w.frame_style, w.shape)
+        } else {
+            (scene.wall.window_frame_style, scene.wall.window_shape)
+        }
+    }
+
+    pub fn effective_window_frame(&self, win: &WallWindow, scene: &SceneConfig) -> WindowFrameStyle {
+        if scene.global_overrides.windows {
+            scene.wall.window_frame_style
+        } else {
+            win.custom_frame
+                .unwrap_or_else(|| self.effective_window_defaults(scene).0)
+        }
+    }
+
+    pub fn effective_window_shape(&self, win: &WallWindow, scene: &SceneConfig) -> WindowShape {
+        if scene.global_overrides.windows {
+            scene.wall.window_shape
+        } else {
+            win.custom_shape
+                .unwrap_or_else(|| self.effective_window_defaults(scene).1)
         }
     }
 }
@@ -817,15 +1263,15 @@ impl ReferenceImageConfig {
         let aspect = (img_w.max(1) as f32) / (img_h.max(1) as f32);
         let w = self.width_squares.max(0.25);
         let h = w / aspect;
-        let cx = grid.width_squares as f32 * 0.5 + self.offset_x;
-        let cy = grid.height_squares as f32 * 0.5 + self.offset_y;
+        let cx = grid.width_squares * 0.5 + self.offset_x;
+        let cy = grid.height_squares * 0.5 + self.offset_y;
         ([cx - w * 0.5, cy - h * 0.5], [cx + w * 0.5, cy + h * 0.5])
     }
 
     pub fn fit_to_grid(&mut self, grid: &GridConfig, img_w: u32, img_h: u32) {
         let aspect = (img_w.max(1) as f32) / (img_h.max(1) as f32);
-        let gw = grid.width_squares.max(1) as f32;
-        let gh = grid.height_squares.max(1) as f32;
+        let gw = grid.width_squares.max(1.0);
+        let gh = grid.height_squares.max(1.0);
         self.offset_x = 0.0;
         self.offset_y = 0.0;
         self.width_squares = if aspect >= gw / gh { gw } else { gh * aspect };
@@ -843,6 +1289,10 @@ pub struct SceneConfig {
     pub top_color: [f32; 3],
     #[serde(default)]
     pub reference_image: ReferenceImageConfig,
+    #[serde(default)]
+    pub global_overrides: GlobalOverrides,
+    #[serde(default)]
+    pub floors: BuildingFloorsConfig,
 }
 
 impl Default for SceneConfig {
@@ -852,6 +1302,7 @@ impl Default for SceneConfig {
 }
 
 impl SceneConfig {
+    #[allow(dead_code)]
     pub fn empty() -> Self {
         Self {
             grid: GridConfig::default(),
@@ -859,10 +1310,43 @@ impl SceneConfig {
             texture: TextureConfig::default(),
             objects: Vec::new(),
             next_id: 1,
-            wall_color: [0.58, 0.57, 0.54],
-            top_color: [0.44, 0.47, 0.52],
+            wall_color: [0.56, 0.59, 0.64],
+            top_color: [0.38, 0.46, 0.58],
             reference_image: ReferenceImageConfig::default(),
+            global_overrides: GlobalOverrides::default(),
+            floors: BuildingFloorsConfig::default(),
         }
+    }
+
+    pub fn effective_active_floor(&self) -> u32 {
+        if self.floors.enabled {
+            self.floors.active_floor.min(self.floors.count.max(1) - 1)
+        } else {
+            0
+        }
+    }
+
+    pub fn floor_step_height_mm(&self) -> f32 {
+        (self.wall.height_mm - 0.02).max(1.0)
+    }
+
+    pub fn floor_base_z_mm(&self, floor_level: u32) -> f32 {
+        if floor_level == 0 {
+            0.0
+        } else {
+            (floor_level as f32) * self.floor_step_height_mm()
+        }
+    }
+
+    pub fn is_object_active_in_scene(&self, obj: &VectorObject) -> bool {
+        obj.visible
+            && (obj.floor_level == 0 || (self.floors.enabled && obj.floor_level < self.floors.count))
+    }
+
+    pub fn object_reaches_floor(&self, obj: &VectorObject, target_floor: u32) -> bool {
+        obj.floor_level < target_floor
+            && (self.floor_base_z_mm(obj.floor_level) + obj.effective_height_mm(self))
+                > (self.floor_base_z_mm(target_floor) + 0.5)
     }
 
     pub fn alloc_id(&mut self) -> u64 {
@@ -873,15 +1357,18 @@ impl SceneConfig {
 
     pub fn add_object(&mut self, name: String, kind: ShapeKind, fill_mode: FillMode) -> u64 {
         let id = self.alloc_id();
+        let floor_level = self.effective_active_floor();
         self.objects.push(VectorObject {
             id,
             name,
             visible: true,
+            floor_level,
             kind,
             fill_mode,
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: Vec::new(),
             windows: Vec::new(),
             floor: None,
@@ -894,49 +1381,8 @@ impl SceneConfig {
     }
 
     pub fn demo_scene() -> Self {
-        let mut scene = Self::empty();
-        scene.add_object(
-            "Guard Room".into(),
-            ShapeKind::Rectangle {
-                min: [1.0, 1.0],
-                max: [4.5, 4.5],
-            },
-            FillMode::Hollow,
-        );
-        scene.add_object(
-            "Stone Pillar".into(),
-            ShapeKind::Circle {
-                center: [6.0, 2.5],
-                radius: 0.75,
-                segments: 32,
-            },
-            FillMode::Filled,
-        );
-        scene.add_object(
-            "Corridor Wall".into(),
-            ShapeKind::StraightPolyline {
-                points: vec![[4.5, 4.5], [6.5, 4.5], [6.5, 6.5]],
-                closed: false,
-            },
-            FillMode::Hollow,
-        );
-        scene.add_object(
-            "Cavern Wall".into(),
-            ShapeKind::FreehandSquiggle {
-                points: vec![
-                    [1.0, 5.5],
-                    [1.35, 6.1],
-                    [1.85, 6.35],
-                    [2.4, 6.2],
-                    [2.9, 6.65],
-                    [3.5, 7.0],
-                ],
-                closed: false,
-                smooth_passes: 2,
-                snap_points: false,
-            },
-            FillMode::Hollow,
-        );
-        scene
+        const DEMO_JSON: &str = include_str!("default_demo_layout.json");
+        serde_json::from_str(DEMO_JSON)
+            .expect("embedded default_demo_layout.json should deserialize")
     }
 }

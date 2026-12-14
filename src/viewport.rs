@@ -1,5 +1,5 @@
 use eframe::glow::{self, HasContext};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 
 use crate::heightmap::ReferenceImageData;
 use crate::mesh_gen::{MeshVertex, WallMesh};
@@ -65,6 +65,67 @@ impl OrbitCamera {
         self.target -= right * (dx * scale);
         self.target += cam_up * (dy * scale);
     }
+
+    pub fn ndc_ray(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> (Vec3, Vec3) {
+        let inv_vp = (self.projection_matrix(aspect) * self.view_matrix()).inverse();
+        let near4 = inv_vp * Vec4::new(ndc_x, ndc_y, -1.0, 1.0);
+        let far4 = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        let near = if near4.w.abs() > 1e-6 {
+            near4.truncate() / near4.w
+        } else {
+            near4.truncate()
+        };
+        let far = if far4.w.abs() > 1e-6 {
+            far4.truncate() / far4.w
+        } else {
+            far4.truncate()
+        };
+        (near, (far - near).normalize_or_zero())
+    }
+}
+
+pub fn pick_object_id(mesh: &WallMesh, ray_origin: Vec3, ray_dir: Vec3) -> Option<u64> {
+    let dir = ray_dir.normalize_or_zero();
+    if dir.length_squared() < 0.5 || mesh.indices.is_empty() {
+        return None;
+    }
+    let mut best_t = f32::INFINITY;
+    let mut best_id: Option<u64> = None;
+    for tri in mesh.indices.chunks_exact(3) {
+        let i0 = tri[0] as usize;
+        let i1 = tri[1] as usize;
+        let i2 = tri[2] as usize;
+        let v0 = Vec3::from_array(mesh.vertices[i0].position);
+        let v1 = Vec3::from_array(mesh.vertices[i1].position);
+        let v2 = Vec3::from_array(mesh.vertices[i2].position);
+        let e1 = v1 - v0;
+        let e2 = v2 - v0;
+        let h = dir.cross(e2);
+        let a = e1.dot(h);
+        if a.abs() < 1e-6 {
+            continue;
+        }
+        let f = 1.0 / a;
+        let s = ray_origin - v0;
+        let u = f * s.dot(h);
+        if !(0.0..=1.0).contains(&u) {
+            continue;
+        }
+        let q = s.cross(e1);
+        let v = f * dir.dot(q);
+        if v < 0.0 || u + v > 1.0 {
+            continue;
+        }
+        let t = f * e2.dot(q);
+        if t > 0.05 && t < best_t {
+            let id = mesh.vertices[i0].object_id.round();
+            if id >= 0.5 {
+                best_t = t;
+                best_id = Some(id as u64);
+            }
+        }
+    }
+    best_id
 }
 
 #[repr(C)]
@@ -148,10 +209,19 @@ uniform vec3 u_top_color;
 uniform int u_selected_count;
 uniform float u_selected_ids[16];
 uniform float u_wireframe_tint;
+uniform float u_active_floor_z;
+uniform float u_lower_opacity;
+uniform int u_floor_pass;
 
 out vec4 o_color;
 
 void main() {{
+    if (u_floor_pass == 1 && v_world_pos.z < u_active_floor_z - 0.05) {{
+        discard;
+    }}
+    if (u_floor_pass == 2 && v_world_pos.z >= u_active_floor_z - 0.05) {{
+        discard;
+    }}
     vec3 N = normalize(v_normal);
     vec3 V = normalize(u_camera_pos - v_world_pos);
 
@@ -214,7 +284,8 @@ void main() {{
         color = vec3(0.92, 0.96, 1.0);
     }}
 
-    o_color = vec4(color, 1.0);
+    float out_alpha = (u_floor_pass == 2) ? u_lower_opacity : 1.0;
+    o_color = vec4(color, out_alpha);
 }}
 "#
         );
@@ -374,6 +445,7 @@ void main() {{
         grid: &GridConfig,
         generation: u64,
         ui_theme: UiTheme,
+        active_floor_z: f32,
     ) {
         if self.uploaded_grid_gen == generation {
             return;
@@ -388,8 +460,8 @@ void main() {{
         let major_col = pal.grid_3d_major;
         let border_col = pal.grid_3d_border;
 
-        let sub_x = grid.width_squares * 4;
-        for i in 1..sub_x {
+        let sub_x_max = (grid.width_squares * 4.0 - 1e-3).floor().max(0.0) as i32;
+        for i in 1..=sub_x_max {
             if i % 4 == 0 {
                 continue;
             }
@@ -403,8 +475,8 @@ void main() {{
                 color: minor_col,
             });
         }
-        let sub_y = grid.height_squares * 4;
-        for j in 1..sub_y {
+        let sub_y_max = (grid.height_squares * 4.0 - 1e-3).floor().max(0.0) as i32;
+        for j in 1..=sub_y_max {
             if j % 4 == 0 {
                 continue;
             }
@@ -419,7 +491,8 @@ void main() {{
             });
         }
 
-        for i in 1..grid.width_squares {
+        let maj_x_max = (grid.width_squares - 1e-3).floor().max(0.0) as i32;
+        for i in 1..=maj_x_max {
             let x = i as f32 * sq;
             verts.push(GridVertex {
                 pos: [x, 0.0, 0.02],
@@ -430,7 +503,8 @@ void main() {{
                 color: major_col,
             });
         }
-        for j in 1..grid.height_squares {
+        let maj_y_max = (grid.height_squares - 1e-3).floor().max(0.0) as i32;
+        for j in 1..=maj_y_max {
             let y = j as f32 * sq;
             verts.push(GridVertex {
                 pos: [0.0, y, 0.02],
@@ -458,6 +532,54 @@ void main() {{
                 pos: b,
                 color: border_col,
             });
+        }
+
+        // Elevated active-floor guide grid when editing upper stories
+        if active_floor_z > 0.1 {
+            let z_up = active_floor_z + 0.04;
+            let elev_major = [
+                major_col[0] * 0.5 + border_col[0] * 0.5,
+                major_col[1] * 0.5 + border_col[1] * 0.5,
+                major_col[2] * 0.5 + border_col[2] * 0.5,
+            ];
+            for i in 1..=maj_x_max {
+                let x = i as f32 * sq;
+                verts.push(GridVertex {
+                    pos: [x, 0.0, z_up],
+                    color: elev_major,
+                });
+                verts.push(GridVertex {
+                    pos: [x, h, z_up],
+                    color: elev_major,
+                });
+            }
+            for j in 1..=maj_y_max {
+                let y = j as f32 * sq;
+                verts.push(GridVertex {
+                    pos: [0.0, y, z_up],
+                    color: elev_major,
+                });
+                verts.push(GridVertex {
+                    pos: [w, y, z_up],
+                    color: elev_major,
+                });
+            }
+            let elev_border = [
+                ([0.0, 0.0, z_up], [w, 0.0, z_up]),
+                ([w, 0.0, z_up], [w, h, z_up]),
+                ([w, h, z_up], [0.0, h, z_up]),
+                ([0.0, h, z_up], [0.0, 0.0, z_up]),
+            ];
+            for (a, b) in elev_border {
+                verts.push(GridVertex {
+                    pos: a,
+                    color: border_col,
+                });
+                verts.push(GridVertex {
+                    pos: b,
+                    color: border_col,
+                });
+            }
         }
 
         unsafe {
@@ -550,6 +672,8 @@ void main() {{
         selected_ids: &[u64],
         ref_plane: Option<RefPlaneQuad>,
         wireframe: bool,
+        active_floor_z: f32,
+        lower_floor_opacity: f32,
     ) {
         let view = camera.view_matrix();
         let proj = camera.projection_matrix(aspect);
@@ -629,12 +753,17 @@ void main() {{
                 let loc_sel_cnt = gl.get_uniform_location(self.mesh_program, "u_selected_count");
                 let loc_sel_ids = gl.get_uniform_location(self.mesh_program, "u_selected_ids");
                 let loc_wire = gl.get_uniform_location(self.mesh_program, "u_wireframe_tint");
+                let loc_floor_z = gl.get_uniform_location(self.mesh_program, "u_active_floor_z");
+                let loc_lower_op = gl.get_uniform_location(self.mesh_program, "u_lower_opacity");
+                let loc_floor_pass = gl.get_uniform_location(self.mesh_program, "u_floor_pass");
 
                 gl.uniform_matrix_4_f32_slice(loc_mvp.as_ref(), false, mvp.as_ref());
                 gl.uniform_matrix_4_f32_slice(loc_model.as_ref(), false, model.as_ref());
                 gl.uniform_3_f32(loc_cam.as_ref(), eye.x, eye.y, eye.z);
                 gl.uniform_3_f32(loc_wall.as_ref(), wall_color[0], wall_color[1], wall_color[2]);
                 gl.uniform_3_f32(loc_top.as_ref(), top_color[0], top_color[1], top_color[2]);
+                gl.uniform_1_f32(loc_floor_z.as_ref(), active_floor_z);
+                gl.uniform_1_f32(loc_lower_op.as_ref(), lower_floor_opacity.clamp(0.05, 0.90));
 
                 let mut sel_arr = [-1.0_f32; 16];
                 let count = selected_ids.len().min(16);
@@ -643,22 +772,58 @@ void main() {{
                 }
                 gl.uniform_1_i32(loc_sel_cnt.as_ref(), count as i32);
                 gl.uniform_1_f32_slice(loc_sel_ids.as_ref(), &sel_arr);
-                gl.uniform_1_f32(loc_wire.as_ref(), 0.0);
 
-                #[cfg(not(target_arch = "wasm32"))]
-                if wireframe {
-                    gl.polygon_mode(glow::FRONT_AND_BACK, glow::LINE);
-                    gl.uniform_1_f32(loc_wire.as_ref(), 1.0);
-                    gl.draw_elements(glow::TRIANGLES, self.mesh_index_count, glow::UNSIGNED_INT, 0);
-                    gl.polygon_mode(glow::FRONT_AND_BACK, glow::FILL);
+                let draw_pass = |use_wire: bool| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if use_wire {
+                        gl.polygon_mode(glow::FRONT_AND_BACK, glow::LINE);
+                        gl.uniform_1_f32(loc_wire.as_ref(), 1.0);
+                        gl.draw_elements(glow::TRIANGLES, self.mesh_index_count, glow::UNSIGNED_INT, 0);
+                        gl.polygon_mode(glow::FRONT_AND_BACK, glow::FILL);
+                    } else {
+                        gl.uniform_1_f32(loc_wire.as_ref(), 0.0);
+                        gl.draw_elements(glow::TRIANGLES, self.mesh_index_count, glow::UNSIGNED_INT, 0);
+                    }
+
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = use_wire;
+                        gl.uniform_1_f32(loc_wire.as_ref(), 0.0);
+                        gl.draw_elements(glow::TRIANGLES, self.mesh_index_count, glow::UNSIGNED_INT, 0);
+                    }
+                };
+
+                if active_floor_z <= 0.1 {
+                    gl.uniform_1_i32(loc_floor_pass.as_ref(), 0);
+                    draw_pass(wireframe);
                 } else {
-                    gl.draw_elements(glow::TRIANGLES, self.mesh_index_count, glow::UNSIGNED_INT, 0);
-                }
+                    // Pass 1: Opaque active floor and tall walls extending upward
+                    gl.uniform_1_i32(loc_floor_pass.as_ref(), 1);
+                    gl.color_mask(true, true, true, true);
+                    gl.depth_mask(true);
+                    gl.depth_func(glow::LESS);
+                    gl.disable(glow::BLEND);
+                    draw_pass(wireframe);
 
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = wireframe;
-                    gl.draw_elements(glow::TRIANGLES, self.mesh_index_count, glow::UNSIGNED_INT, 0);
+                    // Pass 2a: Depth pre-pass for translucent lower floor(s)
+                    gl.uniform_1_i32(loc_floor_pass.as_ref(), 2);
+                    gl.color_mask(false, false, false, false);
+                    gl.depth_mask(true);
+                    gl.depth_func(glow::LESS);
+                    gl.disable(glow::BLEND);
+                    draw_pass(false);
+
+                    // Pass 2b: Translucent blended pass for lower floor(s)
+                    gl.color_mask(true, true, true, true);
+                    gl.depth_mask(false);
+                    gl.depth_func(glow::LEQUAL);
+                    gl.enable(glow::BLEND);
+                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                    draw_pass(wireframe);
+
+                    gl.depth_mask(true);
+                    gl.depth_func(glow::LESS);
+                    gl.disable(glow::BLEND);
                 }
 
                 gl.bind_vertex_array(None);

@@ -86,11 +86,14 @@ mod tests {
     use crate::heightmap::{Heightmap, ReferenceImageData};
     use crate::mesh_gen::{build_scene_mesh, build_single_object_mesh, WallMesh};
     use crate::model::{
-        DoorFrameStyle, FillMode, FloorConfig, FloorTexture, GridConfig, PresetTexture,
-        ReferenceImageConfig, RegularPolyInfo, RocksConfig, SceneConfig, ShapeKind, TopStyle,
-        VectorObject, ViewMode, WallConfig, WallDoor, WallWindow, WindowFrameStyle,
+        BuildPlatePreset, DoorFrameStyle, DoorSettingsOverride, FillMode, FloorConfig,
+        FloorTexture, GlobalOverrides, GridConfig, GrimeOverride, ObjectOverrides, PresetTexture,
+        ReferenceImageConfig, RegularPolyInfo, RocksConfig, SceneConfig, ShapeKind,
+        SurfaceReliefOverride, TopParamsOverride, TopStyle, VectorObject, ViewMode, WallConfig,
+        WallDoor, WallWindow, WindowFrameStyle, WindowSettingsOverride, WindowShape,
     };
     use crate::stl::{to_ascii_stl, to_binary_stl};
+    use crate::viewport::{pick_object_id, OrbitCamera};
 
     fn assert_watertight_2_manifold(mesh: &WallMesh, label: &str) {
         let q = |p: [f32; 3]| -> (i64, i64, i64) {
@@ -147,6 +150,7 @@ mod tests {
             id: 1,
             name: "Straight".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: pts.clone(),
                 closed: false,
@@ -154,12 +158,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let freehand = VectorObject {
             id: 2,
             name: "Freehand".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::FreehandSquiggle {
                 points: pts,
                 closed: false,
@@ -169,7 +174,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         scene.objects.push(straight.clone());
@@ -198,6 +203,7 @@ mod tests {
             id: 1,
             name: "RectH".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [4.0, 4.0],
@@ -205,7 +211,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let rect_filled = VectorObject {
             fill_mode: FillMode::Filled,
@@ -236,6 +242,7 @@ mod tests {
             id: 2,
             name: "Tiny".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Circle {
                 center: [2.0, 2.0],
                 radius: 0.1,
@@ -244,7 +251,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let fp_tiny = build_shape_footprints(&tiny_circle, &scene.grid, &scene.wall)
             .into_iter()
@@ -269,6 +276,7 @@ mod tests {
                     id: 1,
                     name: "StraightOpen".into(),
                     visible: true,
+                    floor_level: 0,
                     kind: ShapeKind::StraightPolyline {
                         points: vec![[1.0, 1.0], [3.0, 1.0], [3.0, 3.0]],
                         closed: false,
@@ -276,7 +284,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
             (
@@ -285,6 +293,7 @@ mod tests {
                     id: 2,
                     name: "FreehandOpen".into(),
                     visible: true,
+                    floor_level: 0,
                     kind: ShapeKind::FreehandSquiggle {
                         points: vec![[1.0, 1.0], [1.6, 1.5], [2.4, 1.2], [3.0, 2.0]],
                         closed: false,
@@ -294,7 +303,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
             (
@@ -303,6 +312,7 @@ mod tests {
                     id: 3,
                     name: "RectHollow".into(),
                     visible: true,
+                    floor_level: 0,
                     kind: ShapeKind::Rectangle {
                         min: [1.0, 1.0],
                         max: [4.0, 3.5],
@@ -310,7 +320,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
             (
@@ -319,6 +329,7 @@ mod tests {
                     id: 4,
                     name: "RectFilled".into(),
                     visible: true,
+                    floor_level: 0,
                     kind: ShapeKind::Rectangle {
                         min: [1.0, 1.0],
                         max: [4.0, 3.5],
@@ -326,7 +337,7 @@ mod tests {
                     fill_mode: FillMode::Filled,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
             (
@@ -335,6 +346,7 @@ mod tests {
                     id: 5,
                     name: "CircleHollow".into(),
                     visible: true,
+                    floor_level: 0,
                     kind: ShapeKind::Circle {
                         center: [4.0, 4.0],
                         radius: 1.5,
@@ -343,7 +355,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
             (
@@ -352,6 +364,7 @@ mod tests {
                     id: 6,
                     name: "CircleFilled".into(),
                     visible: true,
+                    floor_level: 0,
                     kind: ShapeKind::Circle {
                         center: [4.0, 4.0],
                         radius: 1.5,
@@ -360,7 +373,7 @@ mod tests {
                     fill_mode: FillMode::Filled,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
             (
@@ -369,6 +382,7 @@ mod tests {
                     id: 7,
                     name: "HexHollow".into(),
                     visible: true,
+                    floor_level: 0,
                     kind: ShapeKind::Polygon {
                         points: poly_info.compute_points(),
                         regular_info: Some(poly_info.clone()),
@@ -376,7 +390,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
             (
@@ -385,6 +399,7 @@ mod tests {
                     id: 8,
                     name: "HexFilled".into(),
                     visible: true,
+                    floor_level: 0,
                     kind: ShapeKind::Polygon {
                         points: poly_info.compute_points(),
                         regular_info: Some(poly_info),
@@ -392,7 +407,7 @@ mod tests {
                     fill_mode: FillMode::Filled,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
         ];
@@ -452,6 +467,7 @@ mod tests {
             id: 1,
             name: "TestWall".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[1.0, 2.0], [5.0, 2.0]],
                 closed: false,
@@ -459,7 +475,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         let flat = build_single_object_mesh(&scene, &wall, None);
@@ -519,6 +535,7 @@ mod tests {
             id: 1,
             name: "RectA".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [4.0, 4.0],
@@ -526,12 +543,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let rect_b = VectorObject {
             id: 2,
             name: "RectB".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [3.0, 1.0],
                 max: [6.0, 4.0],
@@ -539,12 +557,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let rect_c = VectorObject {
             id: 3,
             name: "RectC".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [2.0, 2.0],
                 max: [5.0, 5.0],
@@ -552,7 +571,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         // Shared/overlapping edge union: [1..4,1..4] U [3..6,1..4] = [1..6, 1..4] (area 15.0)
@@ -580,6 +599,7 @@ mod tests {
                 id: 10,
                 name: "MergedL".into(),
                 visible: true,
+                floor_level: 0,
                 kind: ShapeKind::Polygon {
                     points: merged_l[0].clone(),
                     regular_info: None,
@@ -587,7 +607,7 @@ mod tests {
                 fill_mode: fm,
                 custom_height_mm: None,
                 custom_thickness_mm: None,
-                custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+                custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
             };
             let flat = build_single_object_mesh(&SceneConfig::empty(), &obj, None);
             assert_watertight_2_manifold(&flat, &format!("MergedRect_{lbl}_flat"));
@@ -602,6 +622,7 @@ mod tests {
             id: 1,
             name: "Keep".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [4.0, 4.0],
@@ -609,12 +630,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let circle = VectorObject {
             id: 2,
             name: "Tower".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Circle {
                 center: [4.0, 2.5],
                 radius: 1.0,
@@ -623,7 +645,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         let merged = merge_enclosed_objects(&[&rect, &circle]).expect("rect + circle merge");
@@ -648,6 +670,7 @@ mod tests {
                 id: 20,
                 name: "MergedKeepTower".into(),
                 visible: true,
+                floor_level: 0,
                 kind: ShapeKind::Polygon {
                     points: merged[0].clone(),
                     regular_info: None,
@@ -655,7 +678,7 @@ mod tests {
                 fill_mode: fm,
                 custom_height_mm: None,
                 custom_thickness_mm: None,
-                custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+                custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
             };
             let disp = build_single_object_mesh(&scene, &obj, Some(&hm));
             assert_watertight_2_manifold(&disp, &format!("MergedKeepTower_{lbl}_textured"));
@@ -668,6 +691,7 @@ mod tests {
             id: 1,
             name: "A".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [0.0, 0.0],
                 max: [2.0, 2.0],
@@ -675,12 +699,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let b = VectorObject {
             id: 2,
             name: "B".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [4.0, 4.0],
                 max: [6.0, 6.0],
@@ -688,7 +713,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         assert!(merge_enclosed_objects(&[&a, &b]).is_err());
     }
@@ -709,8 +734,8 @@ mod tests {
         assert_eq!(ref_data.height, 32);
 
         let grid = GridConfig {
-            width_squares: 8,
-            height_squares: 8,
+            width_squares: 8.0,
+            height_squares: 8.0,
             square_size_in: 1.0,
             snap_increment: 0.25,
         };
@@ -748,6 +773,7 @@ mod tests {
             id: 1,
             name: "FineWall".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[1.0, 1.0], [2.5, 1.0]],
                 closed: false,
@@ -755,7 +781,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let mesh = build_single_object_mesh(&scene, &wall, Some(&hm));
         assert_watertight_2_manifold(&mesh, "default_0_6_mm_wall");
@@ -777,6 +803,7 @@ mod tests {
             id: 1,
             name: "BigSlab".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [5.0, 5.0],
@@ -784,7 +811,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         let mesh = build_single_object_mesh(&scene, &slab, Some(&hm));
@@ -834,6 +861,7 @@ mod tests {
             id: 1,
             name: "JaggedLine".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[1.0, 1.0], [4.0, 1.0], [4.0, 3.0]],
                 closed: false,
@@ -841,12 +869,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Jagged), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: Some(TopStyle::Jagged), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let rect_h = VectorObject {
             id: 2,
             name: "JaggedRectH".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [4.0, 4.0],
@@ -854,12 +883,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Jagged), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: Some(TopStyle::Jagged), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let circle_f = VectorObject {
             id: 3,
             name: "JaggedCircleF".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Circle {
                 center: [4.0, 4.0],
                 radius: 1.5,
@@ -868,7 +898,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Jagged), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: Some(TopStyle::Jagged), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         for (lbl, obj) in [("JaggedLine", &line), ("JaggedRectH", &rect_h), ("JaggedCircleF", &circle_f)] {
@@ -897,6 +927,7 @@ mod tests {
             id: 4,
             name: "DomedCircle".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Circle {
                 center: [4.0, 4.0],
                 radius: 1.5,
@@ -905,12 +936,13 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Domed), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: Some(TopStyle::Domed), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let dome_rect = VectorObject {
             id: 5,
             name: "DomedRect".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [4.5, 4.5],
@@ -918,7 +950,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Domed), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: Some(TopStyle::Domed), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         for (lbl, obj) in [("DomedCircle", &dome_circle), ("DomedRect", &dome_rect)] {
@@ -947,6 +979,7 @@ mod tests {
             id: 6,
             name: "HollowDomeFallback".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [4.0, 4.0],
@@ -954,7 +987,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Domed), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: Some(TopStyle::Domed), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         assert_eq!(
             hollow_dome.effective_top_style(&scene.wall),
@@ -963,11 +996,112 @@ mod tests {
     }
 
     #[test]
+    fn jagged_top_does_not_distort_textured_wall_below() {
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::StoneBrick;
+        scene.texture.relief_depth_mm = 1.2;
+        scene.texture.mesh_step_mm = 2.0;
+        scene.wall.height_mm = 38.1;
+        scene.wall.jagged_amplitude_mm = 22.0;
+        scene.wall.jagged_frequency = 1.5;
+
+        let make_rect = |top_style| VectorObject {
+            id: 1,
+            name: "StoneRect".into(),
+            visible: true,
+            floor_level: 0,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [5.0, 4.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: Some(top_style),
+            overrides: ObjectOverrides::default(),
+            doors: Vec::new(),
+            windows: Vec::new(),
+            floor: None,
+            rocks: RocksConfig::default(),
+        };
+
+        let flat_obj = make_rect(TopStyle::Flat);
+        let jagged_obj = make_rect(TopStyle::Jagged);
+
+        let flat_mesh = build_single_object_mesh(&scene, &flat_obj, Some(&hm));
+        let jagged_mesh = build_single_object_mesh(&scene, &jagged_obj, Some(&hm));
+
+        assert_watertight_2_manifold(&flat_mesh, "stone_rect_flat");
+        assert_watertight_2_manifold(&jagged_mesh, "stone_rect_jagged_high_amp");
+
+        // Collect jagged rim Z range from the top cap vertices (material_id == 1.0, z > 1.0)
+        let mut min_rim_z = f32::MAX;
+        let mut max_rim_z = f32::MIN;
+        for v in &jagged_mesh.vertices {
+            if (v.material_id - 1.0).abs() < 0.1 && v.position[2] > 1.0 {
+                min_rim_z = min_rim_z.min(v.position[2]);
+                max_rim_z = max_rim_z.max(v.position[2]);
+            }
+        }
+        assert!(
+            (max_rim_z - min_rim_z) > 8.0,
+            "Expected pronounced jagged rim range, got {min_rim_z}..{max_rim_z}"
+        );
+
+        // Below the lowest jagged valley minus a transition margin, side-wall geometry (material_id == 0.0)
+        // must match the Flat wall bit-for-bit (strictly horizontal rows, zero Z-shear or ripple distortion).
+        let z_cutoff = min_rim_z - 2.5;
+        assert!(z_cutoff > 15.0, "Expected substantial lower wall below cutoff {z_cutoff}");
+
+        let quant_lower = |mesh: &WallMesh| -> std::collections::BTreeSet<(i64, i64, i64)> {
+            mesh.vertices
+                .iter()
+                .filter(|v| v.material_id < 0.5 && v.position[2] < z_cutoff)
+                .map(|v| {
+                    (
+                        (v.position[0] as f64 * 1000.0).round() as i64,
+                        (v.position[1] as f64 * 1000.0).round() as i64,
+                        (v.position[2] as f64 * 1000.0).round() as i64,
+                    )
+                })
+                .collect()
+        };
+
+        let flat_lower = quant_lower(&flat_mesh);
+        let jagged_lower = quant_lower(&jagged_mesh);
+        assert!(
+            !flat_lower.is_empty(),
+            "Expected non-empty lower wall vertices below {z_cutoff}"
+        );
+        assert_eq!(
+            flat_lower, jagged_lower,
+            "Side-wall vertices below jagged rim must remain undistorted and match Flat wall"
+        );
+
+        // Short wall with extreme jagged amplitude (valleys clamping near 2.0mm) must remain watertight
+        let mut short_scene = scene.clone();
+        short_scene.wall.height_mm = 16.0;
+        short_scene.wall.jagged_amplitude_mm = 25.0;
+        let short_jagged = build_single_object_mesh(&short_scene, &jagged_obj, Some(&hm));
+        assert_watertight_2_manifold(&short_jagged, "stone_rect_short_extreme_jagged");
+
+        // Jagged wall with a window cutout must also remain watertight
+        let mut windowed_jagged = make_rect(TopStyle::Jagged);
+        windowed_jagged.windows = vec![WallWindow::new(801, 0.15, 1.0, 14.0, 12.0)];
+        let win_mesh = build_single_object_mesh(&scene, &windowed_jagged, Some(&hm));
+        assert_watertight_2_manifold(&win_mesh, "stone_rect_windowed_jagged");
+    }
+
+    #[test]
     fn merge_open_lines_into_continuous_chain_in_arbitrary_order() {
         let l_mid_rev = VectorObject {
             id: 1,
             name: "SegMidRev".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[3.5, 2.0], [2.0, 1.0]],
                 closed: false,
@@ -975,12 +1109,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let l_end = VectorObject {
             id: 2,
             name: "SegEnd".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[3.5, 2.0], [4.5, 2.0]],
                 closed: false,
@@ -988,12 +1123,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let l_start = VectorObject {
             id: 3,
             name: "SegStart".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[1.0, 1.0], [2.0, 1.0]],
                 closed: false,
@@ -1001,7 +1137,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         let chains = merge_open_lines(&[&l_mid_rev, &l_end, &l_start])
@@ -1025,11 +1161,12 @@ mod tests {
             id: 10,
             name: "MergedChain".into(),
             visible: true,
+            floor_level: 0,
             kind: chains[0].kind.clone(),
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let plain = build_single_object_mesh(&scene, &merged_obj, None);
         assert_watertight_2_manifold(&plain, "merged_open_chain_plain");
@@ -1046,6 +1183,7 @@ mod tests {
             id: 1,
             name: "Bottom".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[1.0, 1.0], [3.0, 1.0]],
                 closed: false,
@@ -1053,12 +1191,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let e2 = VectorObject {
             id: 2,
             name: "TopRev".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[1.0, 3.0], [3.0, 3.0]],
                 closed: false,
@@ -1066,12 +1205,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let e3 = VectorObject {
             id: 3,
             name: "RightRev".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[3.0, 3.0], [3.0, 1.0]],
                 closed: false,
@@ -1079,12 +1219,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let e4 = VectorObject {
             id: 4,
             name: "Left".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[1.0, 1.0], [1.0, 3.0]],
                 closed: false,
@@ -1092,7 +1233,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         let chains =
@@ -1114,11 +1255,12 @@ mod tests {
                 id: 20,
                 name: "ClosedChain".into(),
                 visible: true,
+                floor_level: 0,
                 kind: chains[0].kind.clone(),
                 fill_mode: fm,
                 custom_height_mm: None,
                 custom_thickness_mm: None,
-                custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+                custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
             };
             let mesh = build_single_object_mesh(&scene, &obj, None);
             assert_watertight_2_manifold(&mesh, &format!("merged_closed_loop_{lbl}"));
@@ -1132,6 +1274,7 @@ mod tests {
             id: 1,
             name: "FH1".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::FreehandSquiggle {
                 points: vec![[0.5, 1.0], [1.0, 1.4], [1.5, 1.0]],
                 closed: false,
@@ -1141,12 +1284,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let fh2 = VectorObject {
             id: 2,
             name: "FH2".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::FreehandSquiggle {
                 points: vec![[2.5, 1.0], [2.0, 0.6], [1.5, 1.0]],
                 closed: false,
@@ -1156,7 +1300,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let fh_chains = merge_open_lines(&[&fh1, &fh2]).expect("freehand lines should merge");
         assert_eq!(fh_chains.len(), 1);
@@ -1179,6 +1323,7 @@ mod tests {
             id: 3,
             name: "StraightLead".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[0.0, 1.0], [0.5, 1.0]],
                 closed: false,
@@ -1186,7 +1331,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let mixed_chains =
             merge_open_lines(&[&st, &fh1]).expect("mixed straight+freehand lines should merge");
@@ -1196,11 +1341,12 @@ mod tests {
             id: 30,
             name: "MixedChain".into(),
             visible: true,
+            floor_level: 0,
             kind: mixed_chains[0].kind.clone(),
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let mixed_mesh = build_single_object_mesh(&scene, &mixed_obj, None);
         assert_watertight_2_manifold(&mixed_mesh, "merged_mixed_straight_freehand");
@@ -1210,6 +1356,7 @@ mod tests {
             id: 4,
             name: "HLeft".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[1.0, 1.0], [2.0, 1.0]],
                 closed: false,
@@ -1217,12 +1364,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let h_right = VectorObject {
             id: 5,
             name: "HRight".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[2.0, 1.0], [3.5, 1.0]],
                 closed: false,
@@ -1230,12 +1378,13 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let v_up = VectorObject {
             id: 6,
             name: "VUp".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[2.0, 1.0], [2.0, 3.0]],
                 closed: false,
@@ -1243,7 +1392,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let t_chains =
             merge_open_lines(&[&h_left, &v_up, &h_right]).expect("T-junction should pair 2");
@@ -1264,6 +1413,7 @@ mod tests {
             id: 7,
             name: "Far".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[6.0, 6.0], [7.0, 6.0]],
                 closed: false,
@@ -1271,7 +1421,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         assert!(merge_open_lines(&[&h_left, &far]).is_err());
     }
@@ -1325,6 +1475,7 @@ mod tests {
             id: 1,
             name: "StraightWithDoors".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[1.0, 2.0], [5.0, 2.0]],
                 closed: false,
@@ -1333,6 +1484,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(101, 0.5, 1.0)],
             windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
@@ -1384,6 +1536,7 @@ mod tests {
             id: 2,
             name: "HollowRoomDoors".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [4.0, 4.0],
@@ -1392,6 +1545,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(201, 0.125, 1.0)],
             windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
@@ -1422,6 +1576,7 @@ mod tests {
             id: 3,
             name: "CircleSeamDoor".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Circle {
                 center: [4.0, 4.0],
                 radius: 1.5,
@@ -1431,6 +1586,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(301, 0.0, 1.0)],
             windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
@@ -1447,6 +1603,7 @@ mod tests {
             id: 4,
             name: "FilledIgnoresDoors".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [4.0, 4.0],
@@ -1455,6 +1612,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(401, 0.5, 1.0)],
             windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
@@ -1478,8 +1636,13 @@ mod tests {
         assert_eq!(default_pal.line_straight, Color32::from_rgb(107, 200, 255));
         assert_eq!(default_pal.icon_dark, Color32::from_rgb(36, 68, 118));
 
+        let empty_scene = SceneConfig::empty();
+        assert_eq!(empty_scene.wall_color, default_pal.default_wall_color);
+        assert_eq!(empty_scene.top_color, default_pal.default_top_color);
+
         let mut keys = HashSet::new();
         let mut swatches = HashSet::new();
+        let mut wall_top_pairs = HashSet::new();
         for theme in UiTheme::ALL {
             assert!(keys.insert(theme.storage_key()));
             assert_eq!(UiTheme::from_storage_key(theme.storage_key()), Some(theme));
@@ -1487,6 +1650,17 @@ mod tests {
 
             let pal = theme.palette();
             swatches.insert(pal.swatch.to_array());
+            for c in pal.default_wall_color.into_iter().chain(pal.default_top_color) {
+                assert!((0.0..=1.0).contains(&c), "{theme:?} color channel out of range: {c}");
+            }
+            let key_pair = (
+                pal.default_wall_color.map(|v| (v * 255.0).round() as u8),
+                pal.default_top_color.map(|v| (v * 255.0).round() as u8),
+            );
+            assert!(
+                wall_top_pairs.insert(key_pair),
+                "{theme:?} should have distinct default wall/top colors"
+            );
 
             let visuals = theme.build_egui_visuals();
             assert!(visuals.dark_mode);
@@ -1546,6 +1720,7 @@ mod tests {
             id: 1,
             name: "LongWall".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[1.0, 2.0], [5.0, 2.0]],
                 closed: false,
@@ -1554,6 +1729,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
@@ -1642,6 +1818,7 @@ mod tests {
             id: 2,
             name: "WeatheredSlab".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [3.0, 3.0],
@@ -1650,6 +1827,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let standalone_mesh = build_single_object_mesh(&standalone_scene, &slab, None);
@@ -1672,6 +1850,7 @@ mod tests {
             id: 3,
             name: "WeatheredRoom".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [4.0, 4.0],
@@ -1680,6 +1859,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(1, 0.125, 1.0)],
             windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
@@ -1716,6 +1896,7 @@ mod tests {
             id: 1,
             name: "DoorFrameWall".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[1.0, 2.0], [5.0, 2.0]],
                 closed: false,
@@ -1724,6 +1905,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(11, 0.5, 1.0)],
             windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
@@ -1731,6 +1913,7 @@ mod tests {
             id: 2,
             name: "DoorFrameRoom".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [4.0, 4.0],
@@ -1739,6 +1922,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(22, 0.125, 1.0)],
             windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
@@ -1746,6 +1930,7 @@ mod tests {
             id: 3,
             name: "DoorFrameCircle".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Circle {
                 center: [4.0, 4.0],
                 radius: 1.5,
@@ -1755,6 +1940,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(33, 0.0, 1.0)],
             windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
@@ -1831,6 +2017,7 @@ mod tests {
             id: 4,
             name: "FilledNoDoorFrame".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [4.0, 4.0],
@@ -1839,6 +2026,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: vec![WallDoor {
                 id: 44,
                 t: 0.5,
@@ -1865,6 +2053,7 @@ mod tests {
             id: 1,
             name: "TexturedDoorWall".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[1.0, 2.0], [5.0, 2.0]],
                 closed: false,
@@ -1873,6 +2062,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(71, 0.5, 1.0)],
             windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
@@ -1985,6 +2175,7 @@ mod tests {
         let legacy_wall: WallConfig =
             serde_json::from_str(legacy_wall_json).expect("legacy WallConfig deserialize");
         assert_eq!(legacy_wall.window_frame_style, WindowFrameStyle::WoodenFrame);
+        assert_eq!(legacy_wall.window_shape, WindowShape::Square);
 
         let legacy_obj_json = r#"{
             "id": 9,
@@ -2003,6 +2194,7 @@ mod tests {
             id: 1,
             name: "WindowWall".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[1.0, 2.0], [5.0, 2.0]],
                 closed: false,
@@ -2011,6 +2203,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: Vec::new(),
             windows: vec![WallWindow::new(201, 0.5, 1.0, 18.0, 16.0)],
             floor: None, rocks: RocksConfig::default(),
@@ -2050,6 +2243,7 @@ mod tests {
             id: 2,
             name: "RoomDoorAndWindow".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [5.0, 5.0],
@@ -2058,6 +2252,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(301, 0.125, 1.0)],
             windows: vec![WallWindow::new(302, 0.625, 1.0, 18.0, 16.0)],
             floor: None, rocks: RocksConfig::default(),
@@ -2066,6 +2261,7 @@ mod tests {
             id: 3,
             name: "CircleSeamWindow".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Circle {
                 center: [4.0, 4.0],
                 radius: 1.5,
@@ -2075,6 +2271,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: Vec::new(),
             windows: vec![WallWindow::new(303, 0.0, 0.75, 16.0, 16.0)],
             floor: None, rocks: RocksConfig::default(),
@@ -2154,6 +2351,7 @@ mod tests {
             id: 4,
             name: "FilledIgnoresWindows".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [4.0, 4.0],
@@ -2162,6 +2360,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: Vec::new(),
             windows: vec![WallWindow::new(401, 0.5, 1.0, 18.0, 16.0)],
             floor: None, rocks: RocksConfig::default(),
@@ -2194,6 +2393,7 @@ mod tests {
             id: 1,
             name: "FlooredRoom".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [5.0, 5.0],
@@ -2202,6 +2402,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(101, 0.125, 1.0)],
             windows: vec![WallWindow::new(102, 0.625, 1.0, 18.0, 16.0)],
             floor: None, rocks: RocksConfig::default(),
@@ -2285,6 +2486,7 @@ mod tests {
             id: 2,
             name: "FlooredTower".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Circle {
                 center: [4.0, 4.0],
                 radius: 1.5,
@@ -2294,6 +2496,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: Vec::new(),
             windows: Vec::new(),
             floor: Some(FloorConfig::default()),
@@ -2338,6 +2541,7 @@ mod tests {
             id: 1,
             name: "BoulderPile".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [5.0, 5.0],
@@ -2346,6 +2550,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: Vec::new(),
             windows: Vec::new(),
             floor: None,
@@ -2401,6 +2606,7 @@ mod tests {
             id: 2,
             name: "RockCircle".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Circle {
                 center: [4.0, 4.0],
                 radius: 1.5,
@@ -2410,6 +2616,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: Vec::new(),
             windows: Vec::new(),
             floor: None,
@@ -2424,6 +2631,7 @@ mod tests {
             id: 3,
             name: "RockFreehand".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::FreehandSquiggle {
                 points: vec![[1.0, 1.0], [3.5, 1.2], [4.0, 3.5], [1.2, 3.2]],
                 closed: true,
@@ -2434,6 +2642,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: Vec::new(),
             windows: Vec::new(),
             floor: None,
@@ -2449,6 +2658,7 @@ mod tests {
             id: 4,
             name: "BisectingWall".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::StraightPolyline {
                 points: vec![[0.5, 3.0], [5.5, 3.0]],
                 closed: false,
@@ -2457,6 +2667,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: Vec::new(),
             windows: Vec::new(),
             floor: None,
@@ -2496,6 +2707,7 @@ mod tests {
             id: 5,
             name: "HollowRoom".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [1.0, 1.0],
                 max: [4.0, 4.0],
@@ -2504,6 +2716,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: Vec::new(),
             windows: Vec::new(),
             floor: None,
@@ -2533,6 +2746,7 @@ mod tests {
             id: 6,
             name: "FilledCover".into(),
             visible: true,
+            floor_level: 0,
             kind: ShapeKind::Rectangle {
                 min: [0.5, 0.5],
                 max: [6.0, 6.0],
@@ -2541,6 +2755,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
+            overrides: ObjectOverrides::default(),
             doors: Vec::new(),
             windows: Vec::new(),
             floor: None,
@@ -2553,6 +2768,633 @@ mod tests {
         assert!(
             !covered_mesh.vertices.iter().any(|v| (v.material_id - 7.0).abs() < 0.1),
             "rocks completely inside a Filled shape should be fully suppressed"
+        );
+    }
+
+    #[test]
+    fn window_shapes_pointed_arch_round_arch_and_triangular_are_watertight() {
+        let legacy_win_json = r#"{
+            "id": 42,
+            "t": 0.5,
+            "width_squares": 1.0,
+            "height_mm": 18.0,
+            "sill_height_mm": 16.0
+        }"#;
+        let legacy_win: WallWindow =
+            serde_json::from_str(legacy_win_json).expect("legacy WallWindow deserialize");
+        assert_eq!(legacy_win.custom_shape, None);
+
+        let wall = VectorObject {
+            id: 1,
+            name: "ShapeWall".into(),
+            visible: true,
+            floor_level: 0,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 2.0], [5.0, 2.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            overrides: ObjectOverrides::default(),
+            doors: Vec::new(),
+            windows: vec![WallWindow::new(501, 0.5, 1.0, 18.0, 16.0)],
+            floor: None,
+            rocks: RocksConfig::default(),
+        };
+        let room_door_and_window = VectorObject {
+            id: 2,
+            name: "ShapeRoom".into(),
+            visible: true,
+            floor_level: 0,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [5.0, 5.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            overrides: ObjectOverrides::default(),
+            doors: vec![WallDoor::new(601, 0.125, 1.0)],
+            windows: vec![WallWindow::new(602, 0.625, 1.0, 18.0, 16.0)],
+            floor: None,
+            rocks: RocksConfig::default(),
+        };
+        let circle_seam_win = VectorObject {
+            id: 3,
+            name: "ShapeCircleSeam".into(),
+            visible: true,
+            floor_level: 0,
+            kind: ShapeKind::Circle {
+                center: [4.0, 4.0],
+                radius: 1.5,
+                segments: 32,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            overrides: ObjectOverrides::default(),
+            doors: Vec::new(),
+            windows: vec![WallWindow::new(701, 0.0, 0.75, 16.0, 16.0)],
+            floor: None,
+            rocks: RocksConfig::default(),
+        };
+
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+
+        let mut base_scene = SceneConfig::empty();
+        base_scene.texture.preset = PresetTexture::None;
+
+        let mid_x = 3.0 * 25.4;
+        let mut open_tri_counts = Vec::new();
+
+        for shape in WindowShape::ALL {
+            let mut open_scene = base_scene.clone();
+            open_scene.wall.window_frame_style = WindowFrameStyle::None;
+            open_scene.wall.window_shape = shape;
+            let m_open = build_single_object_mesh(&open_scene, &wall, None);
+            assert_watertight_2_manifold(&m_open, &format!("win_open_{}", shape.short_label()));
+            open_tri_counts.push((shape, m_open.triangle_count()));
+
+            // Center lower opening stays clear of wall geometry for all shapes
+            let center_blocked = m_open.vertices.iter().any(|v| {
+                v.material_id < 0.5
+                    && (v.position[0] - mid_x).abs() < 3.0
+                    && v.position[2] > 18.0
+                    && v.position[2] < 22.0
+            });
+            assert!(
+                !center_blocked,
+                "{:?}: lower center cutout should remain open",
+                shape
+            );
+
+            // Upper corner spandrel exists for non-square shapes and is absent for Square
+            let has_upper_corner_spandrel = m_open.vertices.iter().any(|v| {
+                v.material_id < 0.5
+                    && (v.position[0] - mid_x).abs() > 5.0
+                    && v.position[2] >= 19.0
+                    && v.position[2] <= 33.5
+            });
+            if shape == WindowShape::Square {
+                assert!(
+                    !has_upper_corner_spandrel,
+                    "Square window should have no spandrel inside upper corners"
+                );
+            } else {
+                assert!(
+                    has_upper_corner_spandrel,
+                    "{:?} window should emit upper corner spandrel wall geometry",
+                    shape
+                );
+            }
+
+            for style in WindowFrameStyle::ALL {
+                let mut s = base_scene.clone();
+                s.wall.window_shape = shape;
+                s.wall.window_frame_style = style;
+
+                let m_wall = build_single_object_mesh(&s, &wall, None);
+                assert_watertight_2_manifold(
+                    &m_wall,
+                    &format!("win_shape_{}_{}", shape.short_label(), style.short_label()),
+                );
+
+                s.wall.door_frame_style = DoorFrameStyle::StoneColumns;
+                s.wall.door_frame_lintel = true;
+                let m_room = build_single_object_mesh(&s, &room_door_and_window, None);
+                assert_watertight_2_manifold(
+                    &m_room,
+                    &format!("win_room_shape_{}_{}", shape.short_label(), style.short_label()),
+                );
+
+                let m_circle = build_single_object_mesh(&s, &circle_seam_win, None);
+                assert_watertight_2_manifold(
+                    &m_circle,
+                    &format!("win_circle_shape_{}_{}", shape.short_label(), style.short_label()),
+                );
+
+                let mut j = s.clone();
+                j.wall.top_style = TopStyle::Jagged;
+                let m_jag = build_single_object_mesh(&j, &wall, None);
+                assert_watertight_2_manifold(
+                    &m_jag,
+                    &format!("win_jagged_shape_{}_{}", shape.short_label(), style.short_label()),
+                );
+            }
+
+            let mut tex_s = SceneConfig::empty();
+            tex_s.texture.preset = PresetTexture::StoneBrick;
+            tex_s.texture.relief_depth_mm = 2.4;
+            tex_s.texture.mesh_step_mm = 1.2;
+            tex_s.texture.grime_enabled = true;
+            tex_s.texture.grime_depth_mm = 0.8;
+            tex_s.wall.window_shape = shape;
+            tex_s.wall.window_frame_style = WindowFrameStyle::StoneFrame;
+            let m_tex = build_single_object_mesh(&tex_s, &wall, Some(&hm));
+            assert_watertight_2_manifold(&m_tex, &format!("win_tex_shape_{}", shape.short_label()));
+        }
+
+        // Verify per-shape open spandrel geometry differs across Square / Arches / Triangular
+        assert!(open_tri_counts[0].1 < open_tri_counts[3].1);
+        assert!(open_tri_counts[3].1 < open_tri_counts[1].1);
+
+        // Verify per-window custom_shape override produces distinct geometry from Square default
+        let mut custom_wall = wall;
+        custom_wall.windows[0].custom_shape = Some(WindowShape::Triangular);
+        let mut def_scene = base_scene;
+        def_scene.wall.window_frame_style = WindowFrameStyle::WoodenFrame;
+        def_scene.wall.window_shape = WindowShape::Square;
+        let m_custom = build_single_object_mesh(&def_scene, &custom_wall, None);
+        assert_watertight_2_manifold(&m_custom, "win_custom_shape_override");
+        let has_triangular_corner = m_custom.vertices.iter().any(|v| {
+            v.material_id < 0.5
+                && (v.position[0] - mid_x).abs() > 5.0
+                && v.position[2] >= 19.0
+                && v.position[2] <= 33.5
+        });
+        assert!(has_triangular_corner, "per-window custom_shape override should take effect");
+    }
+
+    #[test]
+    fn build_plate_presets_and_legacy_integer_grid_deserialize() {
+        let legacy_grid_json = r#"{
+            "width_squares": 8,
+            "height_squares": 8,
+            "square_size_in": 1.0,
+            "snap_increment": 0.25
+        }"#;
+        let mut grid: GridConfig =
+            serde_json::from_str(legacy_grid_json).expect("legacy integer GridConfig deserialize");
+        assert!((grid.width_squares - 8.0).abs() < 1e-4);
+        assert!((grid.height_squares - 8.0).abs() < 1e-4);
+        assert_eq!(
+            BuildPlatePreset::detect(&grid),
+            Some(BuildPlatePreset::Default8x8)
+        );
+
+        for preset in BuildPlatePreset::ALL {
+            grid.apply_build_plate(preset);
+            let (exp_w, exp_h) = preset.size_mm();
+            assert!(
+                (grid.width_mm() - exp_w).abs() < 0.05
+                    && (grid.height_mm() - exp_h).abs() < 0.05,
+                "{preset:?}: expected {exp_w}x{exp_h} mm, got {:.2}x{:.2}",
+                grid.width_mm(),
+                grid.height_mm()
+            );
+            assert_eq!(
+                BuildPlatePreset::detect(&grid),
+                Some(preset),
+                "{preset:?} should round-trip through detect"
+            );
+            assert!(!preset.label().is_empty() && !preset.short_label().is_empty());
+        }
+
+        // Verify key popular printers have expected bed sizes
+        assert_eq!(BuildPlatePreset::PrusaMk4s.size_mm(), (250.0, 210.0));
+        assert_eq!(BuildPlatePreset::BambuP1s.size_mm(), (256.0, 256.0));
+        assert_eq!(BuildPlatePreset::BambuH2c.size_mm(), (330.0, 320.0));
+
+        // Non-preset custom dimensions should return None
+        grid.width_squares = 11.25;
+        grid.height_squares = 7.5;
+        assert_eq!(BuildPlatePreset::detect(&grid), None);
+    }
+
+    #[test]
+    fn embedded_default_demo_layout_loads_and_is_watertight() {
+        let demo = SceneConfig::demo_scene();
+        assert!((demo.grid.width_squares - 9.75).abs() < 1e-4);
+        assert!((demo.grid.height_squares - 8.25).abs() < 1e-4);
+        assert_eq!(demo.texture.preset, PresetTexture::WoodPlanks);
+        let names: Vec<&str> = demo.objects.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Guard Room",
+                "Stone Pillar",
+                "Wall Line 3",
+                "Freehand Wall 4",
+                "7-Gon 6"
+            ]
+        );
+
+        let hm = Heightmap::from_preset(demo.texture.preset);
+        let mesh = build_scene_mesh(&demo, hm.as_ref());
+        assert_watertight_2_manifold(&mesh, "embedded_default_demo_layout");
+        for obj in &demo.objects {
+            let expected_id = obj.id as f32;
+            assert!(
+                mesh.vertices
+                    .iter()
+                    .any(|v| (v.object_id - expected_id).abs() < 0.1),
+                "demo object '{}' should contribute vertices",
+                obj.name
+            );
+        }
+    }
+
+    #[test]
+    fn ray_picking_selects_individual_3d_objects_and_misses_empty_space() {
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::None;
+        let id_a = scene.add_object(
+            "Wall A".into(),
+            ShapeKind::StraightPolyline {
+                points: vec![[1.0, 2.0], [3.0, 2.0]],
+                closed: false,
+            },
+            FillMode::Hollow,
+        );
+        let id_b = scene.add_object(
+            "Pillar B".into(),
+            ShapeKind::Circle {
+                center: [6.0, 6.0],
+                radius: 0.75,
+                segments: 24,
+            },
+            FillMode::Filled,
+        );
+
+        let mesh = build_scene_mesh(&scene, None);
+        assert_watertight_2_manifold(&mesh, "ray_pick_scene");
+
+        let cam = OrbitCamera::for_grid(
+            scene.grid.width_mm(),
+            scene.grid.height_mm(),
+            scene.wall.height_mm,
+        );
+        let aspect = 1.6_f32;
+        let vp = cam.projection_matrix(aspect) * cam.view_matrix();
+
+        for (target_id, world_pt) in [
+            (id_a, glam::Vec3::new(2.0 * 25.4, 2.0 * 25.4, 25.0)),
+            (id_b, glam::Vec3::new(6.0 * 25.4, 6.0 * 25.4, 25.0)),
+        ] {
+            let clip = vp * world_pt.extend(1.0);
+            assert!(clip.w > 0.0);
+            let ndc = clip.truncate() / clip.w;
+            let (origin, dir) = cam.ndc_ray(ndc.x, ndc.y, aspect);
+            assert_eq!(
+                pick_object_id(&mesh, origin, dir),
+                Some(target_id),
+                "ray through object {target_id} center should hit that exact object"
+            );
+        }
+
+        // Far outside corner of the grid/sky should return None
+        let (sky_origin, sky_dir) = cam.ndc_ray(0.98, 0.98, aspect);
+        assert_eq!(pick_object_id(&mesh, sky_origin, sky_dir), None);
+    }
+
+    #[test]
+    fn per_object_overrides_and_global_override_locks_work_watertight() {
+        let mut scene = SceneConfig::empty();
+        scene.wall.thickness_mm = 6.0;
+        scene.wall.height_mm = 40.0;
+        scene.wall.top_style = TopStyle::Flat;
+        scene.wall.door_frame_style = DoorFrameStyle::None;
+        scene.wall.window_frame_style = WindowFrameStyle::None;
+        scene.wall.window_shape = WindowShape::Square;
+        scene.texture.preset = PresetTexture::None;
+        scene.texture.mesh_step_mm = 1.5;
+        scene.texture.grime_enabled = false;
+
+        let id_a = scene.add_object(
+            "Global Wall A".into(),
+            ShapeKind::StraightPolyline {
+                points: vec![[1.0, 1.5], [5.0, 1.5]],
+                closed: false,
+            },
+            FillMode::Hollow,
+        );
+        let id_b = scene.add_object(
+            "Custom Wall B".into(),
+            ShapeKind::StraightPolyline {
+                points: vec![[1.0, 5.5], [5.0, 5.5]],
+                closed: false,
+            },
+            FillMode::Hollow,
+        );
+
+        for obj in &mut scene.objects {
+            obj.doors.push(WallDoor::new(900 + obj.id, 0.25, 0.75));
+            obj.windows
+                .push(WallWindow::new(950 + obj.id, 0.75, 0.75, 16.0, 12.0));
+        }
+
+        // Customize Wall B across every override category
+        {
+            let wall_b = scene.objects.iter_mut().find(|o| o.id == id_b).unwrap();
+            wall_b.custom_thickness_mm = Some(12.0);
+            wall_b.custom_height_mm = Some(70.0);
+            wall_b.custom_top_style = Some(TopStyle::Jagged);
+            wall_b.overrides = ObjectOverrides {
+                top_params: Some(TopParamsOverride {
+                    jagged_amplitude_mm: 9.0,
+                    jagged_frequency: 1.4,
+                    dome_height_mm: 12.0,
+                    dome_roundness: 0.5,
+                }),
+                relief: Some(SurfaceReliefOverride {
+                    preset: PresetTexture::Cobblestone,
+                    relief_depth_mm: 2.0,
+                    tile_size_in: 1.0,
+                    invert: false,
+                    contrast: 1.0,
+                    blur_passes: 0,
+                    texture_top: false,
+                }),
+                grime: Some(GrimeOverride {
+                    enabled: true,
+                    depth_mm: 1.0,
+                    scale_mm: 14.0,
+                    roughness: 0.6,
+                    wear: 0.4,
+                    base_buildup: 0.5,
+                    seed: 77,
+                }),
+                doors: Some(DoorSettingsOverride {
+                    frame_style: DoorFrameStyle::StoneColumns,
+                    lintel: true,
+                }),
+                windows: Some(WindowSettingsOverride {
+                    frame_style: WindowFrameStyle::StoneFrame,
+                    shape: WindowShape::PointedArch,
+                }),
+            };
+        }
+
+        let mesh_custom = build_scene_mesh(&scene, None);
+        assert_watertight_2_manifold(&mesh_custom, "per_object_custom_scene");
+
+        let max_z_for = |mesh: &WallMesh, id: u64| -> f32 {
+            let fid = id as f32;
+            mesh.vertices
+                .iter()
+                .filter(|v| (v.object_id - fid).abs() < 0.1)
+                .map(|v| v.position[2])
+                .fold(0.0_f32, f32::max)
+        };
+        let has_mat = |mesh: &WallMesh, id: u64, mat: f32| -> bool {
+            let fid = id as f32;
+            mesh.vertices
+                .iter()
+                .any(|v| (v.object_id - fid).abs() < 0.1 && (v.material_id - mat).abs() < 0.1)
+        };
+        let tri_count_for = |mesh: &WallMesh, id: u64| -> usize {
+            let fid = id as f32;
+            mesh.indices
+                .chunks_exact(3)
+                .filter(|t| (mesh.vertices[t[0] as usize].object_id - fid).abs() < 0.1)
+                .count()
+        };
+
+        let za = max_z_for(&mesh_custom, id_a);
+        let zb = max_z_for(&mesh_custom, id_b);
+        assert!((za - 40.0).abs() < 0.2, "Wall A should use global height 40, got {za}");
+        assert!(zb > 62.0, "Wall B should use overridden ~70mm height + jagged, got {zb}");
+        assert!(!has_mat(&mesh_custom, id_a, 3.0), "Wall A has no stone frames");
+        assert!(has_mat(&mesh_custom, id_b, 3.0), "Wall B has stone door/window frames");
+        assert!(
+            tri_count_for(&mesh_custom, id_b) > tri_count_for(&mesh_custom, id_a) * 4,
+            "Wall B textured+grime+jagged+arched should have far more triangles than plain Wall A"
+        );
+
+        // Now turn ON all global override locks and confirm Wall B matches Wall A's global behavior
+        scene.global_overrides = GlobalOverrides {
+            thickness: true,
+            height: true,
+            top_style: true,
+            relief: true,
+            grime: true,
+            doors: true,
+            windows: true,
+        };
+        let mesh_locked = build_scene_mesh(&scene, None);
+        assert_watertight_2_manifold(&mesh_locked, "per_object_globally_locked");
+
+        let zb_locked = max_z_for(&mesh_locked, id_b);
+        assert!(
+            (zb_locked - 40.0).abs() < 0.2,
+            "With global locks on, Wall B should match global 40mm height, got {zb_locked}"
+        );
+        assert!(
+            !has_mat(&mesh_locked, id_b, 3.0),
+            "With global door/window lock on, Wall B should drop its stone frames"
+        );
+        assert_eq!(
+            tri_count_for(&mesh_locked, id_a),
+            tri_count_for(&mesh_locked, id_b),
+            "With all global locks on, symmetric Wall A and Wall B should emit matching triangle counts"
+        );
+    }
+
+    #[test]
+    fn multi_story_floors_stacking_extrusion_and_rock_priority_are_watertight() {
+        let legacy_scene_json = serde_json::to_string(&SceneConfig::empty()).unwrap();
+        let legacy_stripped: serde_json::Value = serde_json::from_str(&legacy_scene_json).unwrap();
+        assert!(legacy_stripped.get("floors").is_some());
+
+        let legacy_minimal = r#"{
+            "grid": { "width_squares": 8, "height_squares": 8, "square_size_in": 1.0, "snap_increment": 0.25 },
+            "wall": { "thickness_mm": 6.35, "height_mm": 50.8 },
+            "texture": {
+                "preset": "None",
+                "custom_name": null,
+                "relief_depth_mm": 0.0,
+                "tile_size_in": 1.0,
+                "invert": false,
+                "contrast": 1.0,
+                "blur_passes": 0,
+                "texture_top": false,
+                "mesh_step_mm": 0.6
+            },
+            "objects": [{
+                "id": 1,
+                "name": "Legacy",
+                "visible": true,
+                "kind": { "Rectangle": { "min": [1.0, 1.0], "max": [3.0, 3.0] } },
+                "fill_mode": "Hollow",
+                "custom_height_mm": null,
+                "custom_thickness_mm": null
+            }],
+            "next_id": 2,
+            "wall_color": [0.5, 0.5, 0.5],
+            "top_color": [0.4, 0.4, 0.4]
+        }"#;
+        let leg: SceneConfig =
+            serde_json::from_str(legacy_minimal).expect("legacy scene without floors");
+        assert!(!leg.floors.enabled);
+        assert_eq!(leg.floors.count, 1);
+        assert_eq!(leg.floors.active_floor, 0);
+        assert!((leg.floors.lower_floor_opacity - 0.25).abs() < 1e-4);
+        assert_eq!(leg.objects[0].floor_level, 0);
+
+        // Multi-story 2-floor scene
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::None;
+        scene.wall.height_mm = 50.8;
+        scene.global_overrides.height = false;
+
+        // Floor 1 room + Floor 1 tall watchtower reaching into Floor 2
+        scene.floors.enabled = false;
+        let room_f1_id = scene.add_object(
+            "Room F1".into(),
+            ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [3.5, 3.5],
+            },
+            FillMode::Hollow,
+        );
+        let tower_f1_id = scene.add_object(
+            "Tall Tower F1".into(),
+            ShapeKind::Circle {
+                center: [5.5, 2.5],
+                radius: 0.75,
+                segments: 24,
+            },
+            FillMode::Filled,
+        );
+        scene
+            .objects
+            .iter_mut()
+            .find(|o| o.id == tower_f1_id)
+            .unwrap()
+            .custom_height_mm = Some(95.0);
+
+        // Enable Floor 2 and add an identically stacked room + overlapping Floor 2 rocks
+        scene.floors.enabled = true;
+        scene.floors.count = 2;
+        scene.floors.active_floor = 1;
+        let room_f2_id = scene.add_object(
+            "Room F2".into(),
+            ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [3.5, 3.5],
+            },
+            FillMode::Hollow,
+        );
+        let rocks_f2_id = scene.add_object(
+            "Rubble F2".into(),
+            ShapeKind::Rectangle {
+                min: [4.25, 1.25],
+                max: [6.75, 3.75],
+            },
+            FillMode::Rocks,
+        );
+
+        assert_eq!(
+            scene.objects.iter().find(|o| o.id == room_f2_id).unwrap().floor_level,
+            1
+        );
+        let room_f1 = scene.objects.iter().find(|o| o.id == room_f1_id).unwrap();
+        let tower_f1 = scene.objects.iter().find(|o| o.id == tower_f1_id).unwrap();
+        assert!(!scene.object_reaches_floor(room_f1, 1));
+        assert!(scene.object_reaches_floor(tower_f1, 1));
+
+        let mesh = build_scene_mesh(&scene, None);
+        assert_watertight_2_manifold(&mesh, "multi_story_2_floors");
+
+        let base_f2 = scene.floor_base_z_mm(1);
+        let mut f2_min_z = f32::MAX;
+        let mut f2_max_z = f32::MIN;
+        for v in &mesh.vertices {
+            if (v.object_id - room_f2_id as f32).abs() < 0.1 {
+                f2_min_z = f2_min_z.min(v.position[2]);
+                f2_max_z = f2_max_z.max(v.position[2]);
+            }
+        }
+        assert!(
+            (f2_min_z - base_f2).abs() < 0.05 && (f2_max_z - (base_f2 + 50.8)).abs() < 0.05,
+            "Floor 2 room Z should span [{base_f2}, {}], got [{f2_min_z}, {f2_max_z}]",
+            base_f2 + 50.8
+        );
+
+        let tower_max_z = mesh
+            .vertices
+            .iter()
+            .filter(|v| (v.object_id - tower_f1_id as f32).abs() < 0.1)
+            .map(|v| v.position[2])
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (tower_max_z - 95.0).abs() < 0.05,
+            "Tall Floor 1 tower should extrude to 95mm, got {tower_max_z}"
+        );
+
+        // Floor 2 rocks should yield priority to the extruded Floor 1 watchtower
+        let tower_c = glam::Vec2::new(5.5 * 25.4, 2.5 * 25.4);
+        let rocks_inside_tower = mesh.vertices.iter().any(|v| {
+            (v.object_id - rocks_f2_id as f32).abs() < 0.1
+                && glam::Vec2::new(v.position[0], v.position[1]).distance(tower_c)
+                    < (0.75 * 25.4 - 0.1)
+        });
+        assert!(
+            !rocks_inside_tower,
+            "Floor 2 rocks should be suppressed inside extruded Floor 1 watchtower"
+        );
+        assert!(
+            mesh.vertices
+                .iter()
+                .any(|v| (v.object_id - rocks_f2_id as f32).abs() < 0.1 && v.position[2] >= base_f2 - 0.01),
+            "Floor 2 rocks outside watchtower should sit on Floor 2 elevation"
+        );
+
+        // Turning floors off excludes Floor 2 objects cleanly
+        scene.floors.enabled = false;
+        let single_mesh = build_scene_mesh(&scene, None);
+        assert_watertight_2_manifold(&single_mesh, "multi_story_disabled");
+        assert!(
+            !single_mesh
+                .vertices
+                .iter()
+                .any(|v| (v.object_id - room_f2_id as f32).abs() < 0.1),
+            "Disabling floors should hide Floor 2 geometry"
         );
     }
 }

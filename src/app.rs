@@ -10,12 +10,14 @@ use crate::heightmap::{Heightmap, ReferenceImageData};
 use crate::icon::draw_dungeonwalls_icon;
 use crate::mesh_gen::{build_scene_mesh, build_single_object_mesh, WallMesh};
 use crate::model::{
-    DoorFrameStyle, DrawTool, FillMode, FloorConfig, FloorTexture, PolygonToolMode, PresetTexture,
-    RocksConfig, SceneConfig, ShapeKind, TopStyle, ViewMode, WindowFrameStyle, MM_PER_INCH,
+    BuildPlatePreset, DoorFrameStyle, DoorSettingsOverride, DrawTool, FillMode, FloorConfig,
+    FloorTexture, GrimeOverride, PolygonToolMode, PresetTexture, RocksConfig, SceneConfig,
+    ShapeKind, SurfaceReliefOverride, TopParamsOverride, TopStyle, ViewMode, WindowFrameStyle,
+    WindowSettingsOverride, WindowShape, MM_PER_INCH,
 };
 use crate::stl::{to_ascii_stl, to_binary_stl};
-use crate::theme::{UiTheme, UI_THEME_STORAGE_KEY};
-use crate::viewport::{OrbitCamera, RefPlaneQuad, WallGlRenderer};
+use crate::theme::{ThemePalette, UiTheme, UI_THEME_STORAGE_KEY};
+use crate::viewport::{pick_object_id, OrbitCamera, RefPlaneQuad, WallGlRenderer};
 
 enum AsyncEvent {
     LoadedImage { name: String, bytes: Vec<u8> },
@@ -78,7 +80,16 @@ pub struct DungeonWallsApp {
 
 impl DungeonWallsApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let scene = SceneConfig::demo_scene();
+        let ui_theme = cc
+            .storage
+            .and_then(|s| s.get_string(UI_THEME_STORAGE_KEY))
+            .and_then(|s| UiTheme::from_storage_key(&s))
+            .unwrap_or_default();
+        let pal = ui_theme.palette();
+
+        let mut scene = SceneConfig::demo_scene();
+        scene.wall_color = pal.default_wall_color;
+        scene.top_color = pal.default_top_color;
         let mut export_selected_ids = HashSet::new();
         for o in &scene.objects {
             export_selected_ids.insert(o.id);
@@ -99,17 +110,12 @@ impl DungeonWallsApp {
             scene.wall.height_mm,
         );
         let gl_renderer = cc.gl.as_ref().map(|gl| WallGlRenderer::new(gl));
-        let ui_theme = cc
-            .storage
-            .and_then(|s| s.get_string(UI_THEME_STORAGE_KEY))
-            .and_then(|s| UiTheme::from_storage_key(&s))
-            .unwrap_or_default();
 
         Self {
             scene,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            view_mode: ViewMode::View2D,
+            view_mode: ViewMode::Split,
             split_ratio: 0.5,
             active_tool: DrawTool::Select,
             polygon_mode: PolygonToolMode::default(),
@@ -187,9 +193,18 @@ impl DungeonWallsApp {
         let mut count = 0usize;
         let mut all_enclosed = true;
         let mut all_open_lines = true;
+        let mut same_floor = true;
+        let mut first_floor: Option<u32> = None;
         for obj in &self.scene.objects {
             if self.selected_ids.contains(&obj.id) {
                 count += 1;
+                if let Some(f) = first_floor {
+                    if f != obj.floor_level {
+                        same_floor = false;
+                    }
+                } else {
+                    first_floor = Some(obj.floor_level);
+                }
                 if !obj.kind.is_enclosed() {
                     all_enclosed = false;
                 }
@@ -198,7 +213,7 @@ impl DungeonWallsApp {
                 }
             }
         }
-        if count < 2 {
+        if count < 2 || !same_floor {
             None
         } else if all_enclosed {
             Some(MergeKind::EnclosedShapes)
@@ -236,9 +251,11 @@ impl DungeonWallsApp {
                         .and_then(|id| selected_refs.iter().copied().find(|o| o.id == id))
                         .unwrap_or(selected_refs[0]);
                     let fill_mode = primary.fill_mode;
+                    let donor_floor_level = primary.floor_level;
                     let custom_h = primary.custom_height_mm;
                     let custom_t = primary.custom_thickness_mm;
                     let custom_top = primary.custom_top_style;
+                    let donor_overrides = primary.overrides.clone();
                     let donor_floor = primary.floor.clone();
                     let donor_rocks = primary.rocks.clone();
 
@@ -255,6 +272,7 @@ impl DungeonWallsApp {
                             id,
                             name: format!("Merged Shape {n}"),
                             visible: true,
+                            floor_level: donor_floor_level,
                             kind: ShapeKind::Polygon {
                                 points: pts,
                                 regular_info: None,
@@ -263,6 +281,7 @@ impl DungeonWallsApp {
                             custom_height_mm: custom_h,
                             custom_thickness_mm: custom_t,
                             custom_top_style: custom_top,
+                            overrides: donor_overrides.clone(),
                             doors: Vec::new(),
                             windows: Vec::new(),
                             floor: donor_floor.clone(),
@@ -304,10 +323,12 @@ impl DungeonWallsApp {
                             }
                             new_records.push((
                                 chain.kind,
+                                donor.floor_level,
                                 donor.fill_mode,
                                 donor.custom_height_mm,
                                 donor.custom_thickness_mm,
                                 donor.custom_top_style,
+                                donor.overrides.clone(),
                             ));
                         }
                     }
@@ -321,7 +342,9 @@ impl DungeonWallsApp {
                         .retain(|o| !replaced_ids.contains(&o.id));
 
                     let mut new_ids = Vec::with_capacity(new_records.len());
-                    for (kind, fill_mode, custom_h, custom_t, custom_top) in new_records {
+                    for (kind, floor_level, fill_mode, custom_h, custom_t, custom_top, donor_ov) in
+                        new_records
+                    {
                         let id = self.scene.alloc_id();
                         let n = self.scene.objects.len() + 1;
                         let name = if kind.is_enclosed() {
@@ -333,11 +356,13 @@ impl DungeonWallsApp {
                             id,
                             name,
                             visible: true,
+                            floor_level,
                             kind,
                             fill_mode,
                             custom_height_mm: custom_h,
                             custom_thickness_mm: custom_t,
                             custom_top_style: custom_top,
+                            overrides: donor_ov,
                             doors: Vec::new(),
                             windows: Vec::new(),
                             floor: None,
@@ -574,7 +599,9 @@ impl DungeonWallsApp {
         }
         let mut items: Vec<(String, WallMesh)> = Vec::new();
         for obj in &self.scene.objects {
-            if self.export_selected_ids.contains(&obj.id) {
+            if self.export_selected_ids.contains(&obj.id)
+                && self.scene.is_object_active_in_scene(obj)
+            {
                 let m = build_single_object_mesh(
                     &self.scene,
                     obj,
@@ -753,6 +780,7 @@ impl DungeonWallsApp {
     fn show_3d_pane(&mut self, ui: &mut egui::Ui) {
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        let aspect = rect.width() / rect.height().max(1.0);
 
         if response.dragged_by(egui::PointerButton::Primary) {
             let delta = response.drag_delta();
@@ -772,15 +800,56 @@ impl DungeonWallsApp {
                     (self.camera.distance * (1.0 - scroll * 0.002)).clamp(30.0, 2200.0);
             }
         }
+        let active_floor = self.scene.effective_active_floor();
+        let active_floor_z = self.scene.floor_base_z_mm(active_floor);
+        let lower_opacity = self.scene.floors.lower_floor_opacity;
+
         if response.double_clicked() {
             self.camera = OrbitCamera::for_grid(
                 self.scene.grid.width_mm(),
                 self.scene.grid.height_mm(),
                 self.scene.wall.height_mm,
             );
+            self.camera.target.z = active_floor_z + self.scene.wall.height_mm * 0.35;
+        } else if response.clicked_by(egui::PointerButton::Primary) {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let ndc_x = ((pos.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0;
+                let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height().max(1.0)) * 2.0;
+                let (ray_origin, ray_dir) = self.camera.ndc_ray(ndc_x, ndc_y, aspect);
+                let hit_id = pick_object_id(&self.mesh, ray_origin, ray_dir);
+                let multi = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
+                if let Some(id) = hit_id.filter(|id| {
+                    self.scene
+                        .objects
+                        .iter()
+                        .any(|o| o.id == *id && self.scene.is_object_active_in_scene(o))
+                }) {
+                    if multi {
+                        if let Some(pos_i) = self.selected_ids.iter().position(|x| *x == id) {
+                            self.selected_ids.remove(pos_i);
+                        } else {
+                            self.selected_ids.push(id);
+                        }
+                    } else {
+                        self.selected_ids = vec![id];
+                    }
+                    if let Some(obj) = self.scene.objects.iter().find(|o| o.id == id) {
+                        self.status_message = if self.scene.floors.enabled {
+                            format!(
+                                "Selected '{}' (Floor {}) in 3D view.",
+                                obj.name,
+                                obj.floor_level + 1
+                            )
+                        } else {
+                            format!("Selected '{}' in 3D view.", obj.name)
+                        };
+                    }
+                } else if !multi {
+                    self.selected_ids.clear();
+                }
+            }
         }
 
-        let aspect = rect.width() / rect.height().max(1.0);
         let camera = self.camera;
         let mesh = self.mesh.clone();
         let grid = self.scene.grid.clone();
@@ -823,7 +892,13 @@ impl DungeonWallsApp {
                             ref_data.as_deref(),
                             ref_gen,
                         );
-                        renderer.upload_grid_if_needed(gl, &grid, grid_gen, ui_theme);
+                        renderer.upload_grid_if_needed(
+                            gl,
+                            &grid,
+                            grid_gen,
+                            ui_theme,
+                            active_floor_z,
+                        );
                         renderer.upload_mesh_if_needed(gl, &mesh, mesh_gen);
                         renderer.paint(
                             gl,
@@ -834,6 +909,8 @@ impl DungeonWallsApp {
                             &selected_ids,
                             ref_plane,
                             wireframe,
+                            active_floor_z,
+                            lower_opacity,
                         );
                     }
                 },
@@ -1046,6 +1123,24 @@ impl eframe::App for DungeonWallsApp {
                                         }
                                     }
                                 });
+                            ui.label("Shape:");
+                            egui::ComboBox::from_id_salt("toolbar_window_shape")
+                                .width(105.0)
+                                .selected_text(self.scene.wall.window_shape.short_label())
+                                .show_ui(ui, |ui| {
+                                    for shape in WindowShape::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.scene.wall.window_shape,
+                                                shape,
+                                                shape.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            self.dirty_mesh = true;
+                                        }
+                                    }
+                                });
                         }
 
                         ui.separator();
@@ -1082,11 +1177,19 @@ impl eframe::App for DungeonWallsApp {
                         {
                             self.push_undo(self.scene.clone());
                             self.scene = SceneConfig::demo_scene();
+                            let pal = self.ui_theme.palette();
+                            self.scene.wall_color = pal.default_wall_color;
+                            self.scene.top_color = pal.default_top_color;
                             self.sync_selection_and_export();
                             self.dirty_heightmap = true;
                             self.dirty_mesh = true;
                             self.grid_generation += 1;
                             self.canvas_2d.initialized_fit = false;
+                            self.camera = OrbitCamera::for_grid(
+                                self.scene.grid.width_mm(),
+                                self.scene.grid.height_mm(),
+                                self.scene.wall.height_mm,
+                            );
                             self.status_message = "Loaded D&D demo dungeon layout.".into();
                         }
                         if ui
@@ -1146,6 +1249,42 @@ impl eframe::App for DungeonWallsApp {
                         }
                         if self.view_mode.shows_3d() {
                             ui.checkbox(&mut self.wireframe, "Wireframe");
+                        }
+                        if self.scene.floors.enabled {
+                            ui.separator();
+                            let active_f = self.scene.effective_active_floor();
+                            ui.label("Floor:");
+                            for f in 0..self.scene.floors.count.max(1) {
+                                if ui
+                                    .selectable_label(active_f == f, format!("F{}", f + 1))
+                                    .on_hover_text(format!(
+                                        "Switch to Floor {} (Z = {:.1} mm)",
+                                        f + 1,
+                                        self.scene.floor_base_z_mm(f)
+                                    ))
+                                    .clicked()
+                                {
+                                    self.scene.floors.active_floor = f;
+                                    self.grid_generation += 1;
+                                    self.camera.target.z =
+                                        self.scene.floor_base_z_mm(f) + self.scene.wall.height_mm * 0.35;
+                                }
+                            }
+                            if self.scene.floors.count < 6
+                                && ui
+                                    .small_button("+")
+                                    .on_hover_text("Add another upper floor")
+                                    .clicked()
+                            {
+                                self.push_undo(self.scene.clone());
+                                self.scene.floors.count += 1;
+                                let nf = self.scene.floors.count - 1;
+                                self.scene.floors.active_floor = nf;
+                                self.grid_generation += 1;
+                                self.dirty_mesh = true;
+                                self.camera.target.z =
+                                    self.scene.floor_base_z_mm(nf) + self.scene.wall.height_mm * 0.35;
+                            }
                         }
                     });
                 });
@@ -1288,8 +1427,8 @@ impl eframe::App for DungeonWallsApp {
             ui.horizontal(|ui| {
                 ui.label(&self.status_message);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let w_in = self.scene.grid.width_squares as f32 * self.scene.grid.square_size_in;
-                    let h_in = self.scene.grid.height_squares as f32 * self.scene.grid.square_size_in;
+                    let w_in = self.scene.grid.width_in();
+                    let h_in = self.scene.grid.height_in();
                     ui.label(format!(
                         "{:.1}\" × {:.1}\" ({:.0} × {:.0} mm)  |  {} objects  |  {} tris  |  {} verts",
                         w_in,
@@ -1312,540 +1451,706 @@ impl eframe::App for DungeonWallsApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let mut open_img_clicked = false;
                     let mut open_ref_clicked = false;
+                    let left_pal = self.ui_theme.palette();
+                    let lock_badge = ("Global Lock", egui::Color32::from_rgb(242, 186, 92));
+                    let on_badge_col = left_pal.line_straight;
 
-                    ui.heading("Grid Dimensions");
-                    ui.separator();
-
-                    ui.label("Grid Width (squares)");
-                    if ui
-                        .add(egui::Slider::new(&mut self.scene.grid.width_squares, 1..=24).suffix(" sq"))
-                        .changed()
-                    {
-                        self.grid_generation += 1;
-                        self.dirty_mesh = true;
-                    }
-
-                    ui.label("Grid Height (squares)");
-                    if ui
-                        .add(egui::Slider::new(&mut self.scene.grid.height_squares, 1..=24).suffix(" sq"))
-                        .changed()
-                    {
-                        self.grid_generation += 1;
-                        self.dirty_mesh = true;
-                    }
-
-                    ui.label("Square Size (default 1.00\" = 25.4 mm)");
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut self.scene.grid.square_size_in, 0.5..=2.0)
-                                .step_by(0.05)
-                                .suffix("\""),
-                        )
-                        .changed()
-                    {
-                        self.grid_generation += 1;
-                        self.dirty_mesh = true;
-                    }
-
-                    ui.small(format!(
-                        "Scene: {:.2}\" × {:.2}\" ({:.1} × {:.1} mm)",
-                        self.scene.grid.width_squares as f32 * self.scene.grid.square_size_in,
-                        self.scene.grid.height_squares as f32 * self.scene.grid.square_size_in,
-                        self.scene.grid.width_mm(),
-                        self.scene.grid.height_mm()
-                    ));
-
-                    ui.add_space(4.0);
-                    ui.label("Grid Snap Increment");
-                    ui.horizontal(|ui| {
-                        for (val, lbl) in [
-                            (0.25_f32, "0.25"),
-                            (0.50_f32, "0.50"),
-                            (1.00_f32, "1.00"),
-                            (0.0_f32, "Off"),
-                        ] {
-                            let active = (self.scene.grid.snap_increment - val).abs() < 1e-4;
-                            if ui.selectable_label(active, lbl).clicked() {
-                                self.scene.grid.snap_increment = val;
+                    submenu_card(
+                        ui,
+                        "global_floorplan_menu",
+                        "Floorplan & Grid",
+                        None,
+                        true,
+                        &left_pal,
+                        |ui| {
+                            ui.label("Floorplan / Printer Plate");
+                            let cur_plate_label = BuildPlatePreset::detect(&self.scene.grid)
+                                .map(|p| p.short_label())
+                                .unwrap_or("Custom");
+                            let mut chosen_plate: Option<BuildPlatePreset> = None;
+                            egui::ComboBox::from_id_salt("build_plate_preset_combo")
+                                .width(220.0)
+                                .selected_text(cur_plate_label)
+                                .show_ui(ui, |ui| {
+                                    let cur_plate = BuildPlatePreset::detect(&self.scene.grid);
+                                    for preset in BuildPlatePreset::ALL {
+                                        if ui
+                                            .selectable_label(cur_plate == Some(preset), preset.label())
+                                            .clicked()
+                                        {
+                                            chosen_plate = Some(preset);
+                                        }
+                                    }
+                                });
+                            if let Some(preset) = chosen_plate {
+                                self.push_undo(self.scene.clone());
+                                self.scene.grid.apply_build_plate(preset);
+                                self.grid_generation += 1;
+                                self.dirty_mesh = true;
+                                self.canvas_2d.initialized_fit = false;
+                                self.camera = OrbitCamera::for_grid(
+                                    self.scene.grid.width_mm(),
+                                    self.scene.grid.height_mm(),
+                                    self.scene.wall.height_mm,
+                                );
+                                self.status_message = format!("Floorplan set to {}.", preset.label());
                             }
-                        }
-                    });
+                            ui.add_space(4.0);
 
-                    ui.add_space(10.0);
-                    ui.heading("Battlemap Reference");
-                    ui.separator();
-
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button("Import Image…")
-                            .on_hover_text("Import a 2D battlemap image centered onto the grid")
-                            .clicked()
-                        {
-                            open_ref_clicked = true;
-                        }
-                        if self.ref_image_data.is_some() && ui.button("Clear").clicked() {
-                            self.ref_image_data = None;
-                            self.ref_image_tex = None;
-                            self.scene.reference_image.name = None;
-                            self.ref_image_generation += 1;
-                            self.status_message = "Cleared battlemap reference image.".into();
-                        }
-                    });
-
-                    if let Some(ref_data) = &self.ref_image_data {
-                        let rw = ref_data.width;
-                        let rh = ref_data.height;
-                        let rname = self
-                            .scene
-                            .reference_image
-                            .name
-                            .as_deref()
-                            .unwrap_or("Battlemap");
-                        ui.small(format!("{rname} ({rw}×{rh} px)"));
-
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.scene.reference_image.show_in_2d, "Show in 2D");
-                            ui.checkbox(&mut self.scene.reference_image.show_in_3d, "Show in 3D");
-                        });
-
-                        ui.label("Opacity");
-                        ui.add(
-                            egui::Slider::new(&mut self.scene.reference_image.opacity, 0.05..=1.0)
-                                .step_by(0.05),
-                        );
-
-                        let aspect = (rw.max(1) as f32) / (rh.max(1) as f32);
-                        let h_sq = self.scene.reference_image.width_squares / aspect;
-                        ui.label(format!(
-                            "Scale Width ({:.2} × {:.2} squares)",
-                            self.scene.reference_image.width_squares, h_sq
-                        ));
-                        ui.add(
-                            egui::Slider::new(
-                                &mut self.scene.reference_image.width_squares,
-                                0.5..=48.0,
-                            )
-                            .step_by(0.05)
-                            .suffix(" sq"),
-                        );
-
-                        ui.label("Offset X (squares)");
-                        ui.add(
-                            egui::Slider::new(&mut self.scene.reference_image.offset_x, -12.0..=12.0)
-                                .step_by(0.05)
-                                .suffix(" sq"),
-                        );
-                        ui.label("Offset Y (squares)");
-                        ui.add(
-                            egui::Slider::new(&mut self.scene.reference_image.offset_y, -12.0..=12.0)
-                                .step_by(0.05)
-                                .suffix(" sq"),
-                        );
-
-                        ui.horizontal(|ui| {
-                            if ui.button("Center").clicked() {
-                                self.scene.reference_image.offset_x = 0.0;
-                                self.scene.reference_image.offset_y = 0.0;
-                            }
-                            if ui.button("Fit to Grid").clicked() {
-                                self.scene.reference_image.fit_to_grid(&self.scene.grid, rw, rh);
-                            }
-                        });
-                    } else {
-                        ui.small("Import a battlemap PNG/JPG to trace walls directly on the grid.");
-                    }
-
-                    ui.add_space(10.0);
-                    ui.heading("3D Wall Dimensions");
-                    ui.separator();
-
-                    ui.label(format!(
-                        "Wall Thickness ({:.2}\" / {:.1} mm)",
-                        self.scene.wall.thickness_mm / MM_PER_INCH,
-                        self.scene.wall.thickness_mm
-                    ));
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut self.scene.wall.thickness_mm, 1.5..=25.0)
-                                .step_by(0.25)
-                                .suffix(" mm"),
-                        )
-                        .changed()
-                    {
-                        self.dirty_mesh = true;
-                    }
-
-                    ui.label(format!(
-                        "Wall Height ({:.2}\" / {:.1} mm)",
-                        self.scene.wall.height_mm / MM_PER_INCH,
-                        self.scene.wall.height_mm
-                    ));
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut self.scene.wall.height_mm, 5.0..=150.0)
-                                .step_by(0.5)
-                                .suffix(" mm"),
-                        )
-                        .changed()
-                    {
-                        self.dirty_mesh = true;
-                    }
-
-                    ui.add_space(6.0);
-                    ui.label("Default Top Style");
-                    ui.horizontal(|ui| {
-                        for ts in TopStyle::ALL {
-                            let tip = match ts {
-                                TopStyle::Flat => "Flat level wall tops",
-                                TopStyle::Jagged => {
-                                    "Organic uneven heights along walls & tops"
-                                }
-                                TopStyle::Domed => {
-                                    "Rounded bubble/mound top (applies to Filled enclosed shapes)"
-                                }
-                            };
+                            ui.label("Grid Width (squares)");
                             if ui
-                                .selectable_value(&mut self.scene.wall.top_style, ts, ts.label())
-                                .on_hover_text(tip)
+                                .add(
+                                    egui::Slider::new(&mut self.scene.grid.width_squares, 1.0..=30.0)
+                                        .step_by(0.25)
+                                        .max_decimals(2)
+                                        .suffix(" sq"),
+                                )
+                                .changed()
+                            {
+                                self.grid_generation += 1;
+                                self.dirty_mesh = true;
+                            }
+
+                            ui.label("Grid Height (squares)");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.scene.grid.height_squares, 1.0..=30.0)
+                                        .step_by(0.25)
+                                        .max_decimals(2)
+                                        .suffix(" sq"),
+                                )
+                                .changed()
+                            {
+                                self.grid_generation += 1;
+                                self.dirty_mesh = true;
+                            }
+
+                            ui.label("Square Size (default 1.00\" = 25.4 mm)");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.scene.grid.square_size_in, 0.5..=2.0)
+                                        .step_by(0.05)
+                                        .suffix("\""),
+                                )
+                                .changed()
+                            {
+                                self.grid_generation += 1;
+                                self.dirty_mesh = true;
+                            }
+
+                            ui.small(format!(
+                                "Scene: {:.2}\" × {:.2}\" ({:.1} × {:.1} mm)",
+                                self.scene.grid.width_in(),
+                                self.scene.grid.height_in(),
+                                self.scene.grid.width_mm(),
+                                self.scene.grid.height_mm()
+                            ));
+
+                            ui.add_space(4.0);
+                            ui.label("Grid Snap Increment");
+                            ui.horizontal(|ui| {
+                                for (val, lbl) in [
+                                    (0.25_f32, "0.25"),
+                                    (0.50_f32, "0.50"),
+                                    (1.00_f32, "1.00"),
+                                    (0.0_f32, "Off"),
+                                ] {
+                                    let active = (self.scene.grid.snap_increment - val).abs() < 1e-4;
+                                    if ui.selectable_label(active, lbl).clicked() {
+                                        self.scene.grid.snap_increment = val;
+                                    }
+                                }
+                            });
+                        },
+                    );
+
+                    let active_f = self.scene.effective_active_floor();
+                    let floors_badge_str = if self.scene.floors.enabled {
+                        format!("F{} / {}", active_f + 1, self.scene.floors.count)
+                    } else {
+                        String::new()
+                    };
+                    let floors_badge = self
+                        .scene
+                        .floors
+                        .enabled
+                        .then_some((floors_badge_str.as_str(), on_badge_col));
+                    submenu_card(
+                        ui,
+                        "global_floors_menu",
+                        "Building Floors",
+                        floors_badge,
+                        true,
+                        &left_pal,
+                        |ui| {
+                            let mut enabled = self.scene.floors.enabled;
+                            if ui
+                                .checkbox(&mut enabled, "Add Upper Floor (Multi-Story)")
+                                .on_hover_text(
+                                    "Stack additional floors at the default wall height with translucent lower-floor underlay",
+                                )
+                                .changed()
+                            {
+                                self.push_undo(self.scene.clone());
+                                self.scene.floors.enabled = enabled;
+                                if enabled {
+                                    self.scene.floors.count = self.scene.floors.count.max(2);
+                                    self.scene.floors.active_floor = 1;
+                                    self.status_message = format!(
+                                        "Enabled Multi-Story Floors (editing Floor 2 at Z = {:.1} mm).",
+                                        self.scene.floor_base_z_mm(1)
+                                    );
+                                } else {
+                                    self.scene.floors.active_floor = 0;
+                                    self.status_message =
+                                        "Returned to single-floor mode (Floor 1).".into();
+                                }
+                                let af = self.scene.effective_active_floor();
+                                self.selected_ids
+                                    .retain(|id| self.scene.objects.iter().any(|o| o.id == *id && o.floor_level == af));
+                                self.grid_generation += 1;
+                                self.dirty_mesh = true;
+                                self.camera.target.z =
+                                    self.scene.floor_base_z_mm(af) + self.scene.wall.height_mm * 0.35;
+                            }
+
+                            if self.scene.floors.enabled {
+                                ui.add_space(4.0);
+                                ui.label("Active Floor:");
+                                ui.horizontal_wrapped(|ui| {
+                                    let af = self.scene.effective_active_floor();
+                                    for f in 0..self.scene.floors.count.max(1) {
+                                        if ui
+                                            .selectable_label(af == f, format!("Floor {}", f + 1))
+                                            .clicked()
+                                        {
+                                            self.scene.floors.active_floor = f;
+                                            self.grid_generation += 1;
+                                            self.camera.target.z = self.scene.floor_base_z_mm(f)
+                                                + self.scene.wall.height_mm * 0.35;
+                                        }
+                                    }
+                                    if self.scene.floors.count < 6
+                                        && ui
+                                            .small_button("+ Add")
+                                            .on_hover_text("Add another story")
+                                            .clicked()
+                                    {
+                                        self.push_undo(self.scene.clone());
+                                        self.scene.floors.count += 1;
+                                        let nf = self.scene.floors.count - 1;
+                                        self.scene.floors.active_floor = nf;
+                                        self.grid_generation += 1;
+                                        self.dirty_mesh = true;
+                                        self.camera.target.z = self.scene.floor_base_z_mm(nf)
+                                            + self.scene.wall.height_mm * 0.35;
+                                    }
+                                    if self.scene.floors.count > 2
+                                        && ui
+                                            .small_button("- Remove")
+                                            .on_hover_text("Remove top floor level")
+                                            .clicked()
+                                    {
+                                        self.push_undo(self.scene.clone());
+                                        self.scene.floors.count -= 1;
+                                        if self.scene.floors.active_floor >= self.scene.floors.count
+                                        {
+                                            self.scene.floors.active_floor =
+                                                self.scene.floors.count - 1;
+                                        }
+                                        let af2 = self.scene.effective_active_floor();
+                                        self.grid_generation += 1;
+                                        self.dirty_mesh = true;
+                                        self.camera.target.z = self.scene.floor_base_z_mm(af2)
+                                            + self.scene.wall.height_mm * 0.35;
+                                    }
+                                });
+
+                                let cur_f = self.scene.effective_active_floor();
+                                ui.small(format!(
+                                    "Base elevation: {:.1} mm (step = {:.1} mm default wall height)",
+                                    self.scene.floor_base_z_mm(cur_f),
+                                    self.scene.wall.height_mm
+                                ));
+
+                                ui.add_space(4.0);
+                                ui.label("Lower Floor Opacity (Underlay)");
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.scene.floors.lower_floor_opacity,
+                                        0.05..=0.90,
+                                    )
+                                    .step_by(0.05),
+                                )
+                                .on_hover_text(
+                                    "Controls translucency of floors below in both 2D Blueprint and 3D Viewport",
+                                );
+                            }
+                        },
+                    );
+
+                    let dims_badge = (self.scene.global_overrides.thickness
+                        || self.scene.global_overrides.height)
+                        .then_some(lock_badge);
+                    submenu_card(
+                        ui,
+                        "global_dims_menu",
+                        "Wall Dimensions (Defaults)",
+                        dims_badge,
+                        true,
+                        &left_pal,
+                        |ui| {
+                            ui.label(format!(
+                                "Wall Thickness ({:.2}\" / {:.1} mm)",
+                                self.scene.wall.thickness_mm / MM_PER_INCH,
+                                self.scene.wall.thickness_mm
+                            ));
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.scene.wall.thickness_mm, 1.5..=25.0)
+                                        .step_by(0.25)
+                                        .suffix(" mm"),
+                                )
                                 .changed()
                             {
                                 self.dirty_mesh = true;
                             }
-                        }
-                    });
-
-                    let any_jagged = self.scene.wall.top_style == TopStyle::Jagged
-                        || self
-                            .scene
-                            .objects
-                            .iter()
-                            .any(|o| o.custom_top_style == Some(TopStyle::Jagged));
-                    if any_jagged {
-                        ui.label("Jagged Amplitude (mm)");
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.scene.wall.jagged_amplitude_mm,
-                                    1.0..=25.0,
+                            if ui
+                                .checkbox(
+                                    &mut self.scene.global_overrides.thickness,
+                                    "Control thickness globally",
                                 )
-                                .step_by(0.5)
-                                .suffix(" mm"),
-                            )
-                            .changed()
-                        {
-                            self.dirty_mesh = true;
-                        }
-                        ui.label("Jagged Frequency");
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.scene.wall.jagged_frequency,
-                                    0.25..=3.0,
+                                .on_hover_text(
+                                    "Override individual piece thickness settings and apply this thickness to all objects",
                                 )
-                                .step_by(0.05),
-                            )
-                            .changed()
-                        {
-                            self.dirty_mesh = true;
-                        }
-                    }
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
+                            }
 
-                    let any_domed = self.scene.wall.top_style == TopStyle::Domed
-                        || self
-                            .scene
-                            .objects
-                            .iter()
-                            .any(|o| o.custom_top_style == Some(TopStyle::Domed));
-                    if any_domed {
-                        ui.label("Dome Height (mm)");
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.scene.wall.dome_height_mm, 2.0..=50.0)
-                                    .step_by(0.5)
-                                    .suffix(" mm"),
-                            )
-                            .changed()
-                        {
-                            self.dirty_mesh = true;
-                        }
-                        ui.label("Dome Roundness")
-                            .on_hover_text("0.50 = spherical bubble, lower = fuller pillow, higher = peaked mound");
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.scene.wall.dome_roundness, 0.25..=1.2)
-                                    .step_by(0.05),
-                            )
-                            .changed()
-                        {
-                            self.dirty_mesh = true;
-                        }
-                    }
+                            ui.add_space(4.0);
+                            ui.label(format!(
+                                "Wall Height ({:.2}\" / {:.1} mm)",
+                                self.scene.wall.height_mm / MM_PER_INCH,
+                                self.scene.wall.height_mm
+                            ));
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.scene.wall.height_mm, 5.0..=150.0)
+                                        .step_by(0.5)
+                                        .suffix(" mm"),
+                                )
+                                .changed()
+                            {
+                                if self.scene.floors.enabled && self.scene.effective_active_floor() > 0 {
+                                    self.grid_generation += 1;
+                                }
+                                self.dirty_mesh = true;
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.scene.global_overrides.height,
+                                    "Control height globally",
+                                )
+                                .on_hover_text(
+                                    "Override individual piece height settings and apply this height to all objects",
+                                )
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
+                            }
+                        },
+                    );
 
-                    ui.add_space(6.0);
-                    ui.label("Doorway Frame (Default)");
-                    egui::ComboBox::from_id_salt("wall_door_frame_combo")
-                        .width(195.0)
-                        .selected_text(self.scene.wall.door_frame_style.label())
-                        .show_ui(ui, |ui| {
-                            for style in DoorFrameStyle::ALL {
+                    let top_badge = self.scene.global_overrides.top_style.then_some(lock_badge);
+                    submenu_card(
+                        ui,
+                        "global_top_menu",
+                        "Top Style (Default)",
+                        top_badge,
+                        false,
+                        &left_pal,
+                        |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.scene.global_overrides.top_style,
+                                    "Control top style globally",
+                                )
+                                .on_hover_text(
+                                    "Force all objects to use the global top style and jagged/domed parameters",
+                                )
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
+                            }
+                            ui.horizontal(|ui| {
+                                for ts in TopStyle::ALL {
+                                    let tip = match ts {
+                                        TopStyle::Flat => "Flat level wall tops",
+                                        TopStyle::Jagged => {
+                                            "Organic uneven heights along walls & tops"
+                                        }
+                                        TopStyle::Domed => {
+                                            "Rounded bubble/mound top (applies to Filled enclosed shapes)"
+                                        }
+                                    };
+                                    if ui
+                                        .selectable_value(&mut self.scene.wall.top_style, ts, ts.label())
+                                        .on_hover_text(tip)
+                                        .changed()
+                                    {
+                                        self.dirty_mesh = true;
+                                    }
+                                }
+                            });
+
+                            let any_jagged = self.scene.wall.top_style == TopStyle::Jagged
+                                || self
+                                    .scene
+                                    .objects
+                                    .iter()
+                                    .any(|o| o.custom_top_style == Some(TopStyle::Jagged));
+                            if any_jagged {
+                                ui.label("Jagged Amplitude (mm)");
                                 if ui
-                                    .selectable_value(
-                                        &mut self.scene.wall.door_frame_style,
-                                        style,
-                                        style.label(),
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.scene.wall.jagged_amplitude_mm,
+                                            1.0..=25.0,
+                                        )
+                                        .step_by(0.5)
+                                        .suffix(" mm"),
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+                                ui.label("Jagged Frequency");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.scene.wall.jagged_frequency,
+                                            0.25..=3.0,
+                                        )
+                                        .step_by(0.05),
                                     )
                                     .changed()
                                 {
                                     self.dirty_mesh = true;
                                 }
                             }
-                        });
-                    if self.scene.wall.door_frame_style != DoorFrameStyle::None
-                        && ui
-                            .checkbox(
-                                &mut self.scene.wall.door_frame_lintel,
-                                self.scene.wall.door_frame_style.lintel_label(),
-                            )
-                            .on_hover_text("Span the top of doorway pillars with a matching beam, stone arch, or lintel")
-                            .changed()
-                    {
-                        self.dirty_mesh = true;
-                    }
 
-                    ui.add_space(6.0);
-                    ui.label("Window Frame (Default)");
-                    egui::ComboBox::from_id_salt("wall_window_frame_combo")
-                        .width(195.0)
-                        .selected_text(self.scene.wall.window_frame_style.label())
-                        .show_ui(ui, |ui| {
-                            for style in WindowFrameStyle::ALL {
+                            let any_domed = self.scene.wall.top_style == TopStyle::Domed
+                                || self
+                                    .scene
+                                    .objects
+                                    .iter()
+                                    .any(|o| o.custom_top_style == Some(TopStyle::Domed));
+                            if any_domed {
+                                ui.label("Dome Height (mm)");
                                 if ui
-                                    .selectable_value(
-                                        &mut self.scene.wall.window_frame_style,
-                                        style,
-                                        style.label(),
+                                    .add(
+                                        egui::Slider::new(&mut self.scene.wall.dome_height_mm, 2.0..=50.0)
+                                            .step_by(0.5)
+                                            .suffix(" mm"),
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+                                ui.label("Dome Roundness")
+                                    .on_hover_text("0.50 = spherical bubble, lower = fuller pillow, higher = peaked mound");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.scene.wall.dome_roundness, 0.25..=1.2)
+                                            .step_by(0.05),
                                     )
                                     .changed()
                                 {
                                     self.dirty_mesh = true;
                                 }
                             }
-                        });
+                        },
+                    );
 
-                    ui.add_space(10.0);
-                    ui.heading("Surface Relief Texture");
-                    ui.separator();
-
-                    let cur_label = match self.scene.texture.preset {
-                        PresetTexture::Custom => self
-                            .scene
-                            .texture
-                            .custom_name
-                            .clone()
-                            .unwrap_or_else(|| "Custom Image".into()),
-                        p => p.label().to_string(),
+                    let rel_badge = if self.scene.global_overrides.relief {
+                        Some(lock_badge)
+                    } else if self.scene.texture.preset != PresetTexture::None {
+                        Some((self.scene.texture.preset.label(), on_badge_col))
+                    } else {
+                        None
                     };
-                    egui::ComboBox::from_label("Heightmap")
-                        .selected_text(cur_label)
-                        .show_ui(ui, |ui| {
-                            for p in PresetTexture::BUILTIN {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.scene.texture.preset,
-                                        p,
-                                        p.label(),
-                                    )
-                                    .changed()
-                                {
-                                    self.dirty_heightmap = true;
-                                    self.dirty_mesh = true;
-                                }
+                    submenu_card(
+                        ui,
+                        "global_relief_menu",
+                        "Surface Relief Texture",
+                        rel_badge,
+                        true,
+                        &left_pal,
+                        |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.scene.global_overrides.relief,
+                                    "Control texture globally",
+                                )
+                                .on_hover_text(
+                                    "Override individual piece textures and apply this surface relief across all objects",
+                                )
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
                             }
-                            if self.custom_heightmap.is_some() {
-                                let label = self
+
+                            let cur_label = match self.scene.texture.preset {
+                                PresetTexture::Custom => self
                                     .scene
                                     .texture
                                     .custom_name
-                                    .as_deref()
-                                    .unwrap_or("Custom Image");
+                                    .clone()
+                                    .unwrap_or_else(|| "Custom Image".into()),
+                                p => p.label().to_string(),
+                            };
+                            egui::ComboBox::from_label("Heightmap")
+                                .selected_text(cur_label)
+                                .show_ui(ui, |ui| {
+                                    for p in PresetTexture::BUILTIN {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.scene.texture.preset,
+                                                p,
+                                                p.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            self.dirty_heightmap = true;
+                                            self.dirty_mesh = true;
+                                        }
+                                    }
+                                    if self.custom_heightmap.is_some() {
+                                        let label = self
+                                            .scene
+                                            .texture
+                                            .custom_name
+                                            .as_deref()
+                                            .unwrap_or("Custom Image");
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.scene.texture.preset,
+                                                PresetTexture::Custom,
+                                                label,
+                                            )
+                                            .changed()
+                                        {
+                                            self.dirty_heightmap = true;
+                                            self.dirty_mesh = true;
+                                        }
+                                    }
+                                });
+
+                            ui.horizontal(|ui| {
                                 if ui
-                                    .selectable_value(
-                                        &mut self.scene.texture.preset,
-                                        PresetTexture::Custom,
-                                        label,
+                                    .button("Open Image…")
+                                    .on_hover_text("Load a square repeating texture (PNG, JPG, BMP, WebP, TGA) as a raised 3D heightmap")
+                                    .clicked()
+                                {
+                                    open_img_clicked = true;
+                                }
+                                if self.custom_heightmap.is_some() && ui.button("Clear Image").clicked() {
+                                    self.custom_heightmap = None;
+                                    self.scene.texture.custom_name = None;
+                                    if self.scene.texture.preset == PresetTexture::Custom {
+                                        self.scene.texture.preset = PresetTexture::StoneBrick;
+                                    }
+                                    self.dirty_heightmap = true;
+                                    self.dirty_mesh = true;
+                                }
+                            });
+
+                            if let Some(tex) = &self.heightmap_preview_tex {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Image::new(tex)
+                                            .fit_to_exact_size(egui::vec2(96.0, 96.0))
+                                            .rounding(4.0),
+                                    );
+                                    if let Some(hm) = &self.active_heightmap {
+                                        ui.vertical(|ui| {
+                                            ui.small(format!("{} × {} px", hm.width, hm.height));
+                                            ui.small("White = raised");
+                                            ui.small("Black = recessed");
+                                            ui.small("Tiles seamlessly");
+                                        });
+                                    }
+                                });
+                            }
+
+                            if self.scene.texture.preset != PresetTexture::None {
+                                ui.add_space(4.0);
+                                ui.label("Relief Depth (mm)");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.scene.texture.relief_depth_mm, 0.0..=4.0)
+                                            .step_by(0.05)
+                                            .suffix(" mm"),
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+
+                                ui.label("Tile Repeat Size (inches)");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.scene.texture.tile_size_in, 0.25..=4.0)
+                                            .step_by(0.05)
+                                            .suffix("\""),
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+
+                                ui.label("Heightmap Contrast");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.scene.texture.contrast, 0.4..=2.5)
+                                            .step_by(0.05),
                                     )
                                     .changed()
                                 {
                                     self.dirty_heightmap = true;
                                     self.dirty_mesh = true;
                                 }
-                            }
-                        });
 
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button("Open Image…")
-                            .on_hover_text("Load a square repeating texture (PNG, JPG, BMP, WebP, TGA) as a raised 3D heightmap")
-                            .clicked()
-                        {
-                            open_img_clicked = true;
-                        }
-                        if self.custom_heightmap.is_some() && ui.button("Clear Image").clicked() {
-                            self.custom_heightmap = None;
-                            self.scene.texture.custom_name = None;
-                            if self.scene.texture.preset == PresetTexture::Custom {
-                                self.scene.texture.preset = PresetTexture::StoneBrick;
-                            }
-                            self.dirty_heightmap = true;
-                            self.dirty_mesh = true;
-                        }
-                    });
+                                ui.label("Smoothing (Blur Passes)");
+                                if ui
+                                    .add(egui::Slider::new(&mut self.scene.texture.blur_passes, 0..=3))
+                                    .changed()
+                                {
+                                    self.dirty_heightmap = true;
+                                    self.dirty_mesh = true;
+                                }
 
-                    if let Some(tex) = &self.heightmap_preview_tex {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Image::new(tex)
-                                    .fit_to_exact_size(egui::vec2(104.0, 104.0))
-                                    .rounding(4.0),
-                            );
-                            if let Some(hm) = &self.active_heightmap {
-                                ui.vertical(|ui| {
-                                    ui.small(format!("{} × {} px", hm.width, hm.height));
-                                    ui.small("White = raised");
-                                    ui.small("Black = recessed");
-                                    ui.small("Tiles seamlessly");
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(&mut self.scene.texture.invert, "Invert")
+                                        .changed()
+                                    {
+                                        self.dirty_heightmap = true;
+                                        self.dirty_mesh = true;
+                                    }
+                                    if ui
+                                        .checkbox(&mut self.scene.texture.texture_top, "Texture Top")
+                                        .on_hover_text("Also apply relief and organic grime onto top surfaces")
+                                        .changed()
+                                    {
+                                        self.dirty_mesh = true;
+                                    }
                                 });
                             }
-                        });
-                    }
 
-                    if self.scene.texture.preset != PresetTexture::None {
-                        ui.add_space(4.0);
-                        ui.label("Relief Depth (mm)");
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.scene.texture.relief_depth_mm, 0.0..=4.0)
-                                    .step_by(0.05)
-                                    .suffix(" mm"),
-                            )
-                            .changed()
-                        {
-                            self.dirty_mesh = true;
-                        }
-
-                        ui.label("Tile Repeat Size (inches)");
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.scene.texture.tile_size_in, 0.25..=4.0)
-                                    .step_by(0.05)
-                                    .suffix("\""),
-                            )
-                            .changed()
-                        {
-                            self.dirty_mesh = true;
-                        }
-
-                        ui.label("Heightmap Contrast");
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.scene.texture.contrast, 0.4..=2.5)
-                                    .step_by(0.05),
-                            )
-                            .changed()
-                        {
-                            self.dirty_heightmap = true;
-                            self.dirty_mesh = true;
-                        }
-
-                        ui.label("Smoothing (Blur Passes)");
-                        if ui
-                            .add(egui::Slider::new(&mut self.scene.texture.blur_passes, 0..=3))
-                            .changed()
-                        {
-                            self.dirty_heightmap = true;
-                            self.dirty_mesh = true;
-                        }
-
-                        ui.horizontal(|ui| {
-                            if ui
-                                .checkbox(&mut self.scene.texture.invert, "Invert")
-                                .changed()
-                            {
-                                self.dirty_heightmap = true;
-                                self.dirty_mesh = true;
-                            }
-                            if ui
-                                .checkbox(&mut self.scene.texture.texture_top, "Texture Top")
-                                .on_hover_text("Also apply relief and organic grime onto top surfaces")
-                                .changed()
-                            {
-                                self.dirty_mesh = true;
-                            }
-                        });
-                    }
-
-                    ui.add_space(6.0);
-                    if ui
-                        .checkbox(
-                            &mut self.scene.texture.grime_enabled,
-                            "Organic Grime & Variation",
-                        )
-                        .on_hover_text(
-                            "Adds non-repeating 3D procedural weathering, grime buildup, and surface erosion on top of the base pattern or plain walls",
-                        )
-                        .changed()
-                    {
-                        self.dirty_mesh = true;
-                    }
-
-                    if self.scene.texture.grime_enabled {
-                        ui.indent("grime_controls", |ui| {
-                            ui.label("Grime Depth (mm)");
+                            ui.add_space(4.0);
+                            ui.label("Mesh Detail Step (mm)");
                             if ui
                                 .add(
-                                    egui::Slider::new(
-                                        &mut self.scene.texture.grime_depth_mm,
-                                        0.0..=3.0,
-                                    )
-                                    .step_by(0.05)
-                                    .suffix(" mm"),
+                                    egui::Slider::new(&mut self.scene.texture.mesh_step_mm, 0.25..=3.0)
+                                        .step_by(0.05)
+                                        .suffix(" mm"),
+                                )
+                                .on_hover_text("Smaller step = finer relief & top detail (0.60 mm default)")
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
+                            }
+                        },
+                    );
+
+                    let grime_badge = if self.scene.global_overrides.grime {
+                        Some(lock_badge)
+                    } else if self.scene.texture.grime_enabled {
+                        Some(("Active", on_badge_col))
+                    } else {
+                        None
+                    };
+                    submenu_card(
+                        ui,
+                        "global_grime_menu",
+                        "Grime & Weathering",
+                        grime_badge,
+                        false,
+                        &left_pal,
+                        |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.scene.global_overrides.grime,
+                                    "Control grime globally",
+                                )
+                                .on_hover_text(
+                                    "Force all objects to share global grime & weathering settings",
+                                )
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.scene.texture.grime_enabled,
+                                    "Organic Grime & Variation",
+                                )
+                                .on_hover_text(
+                                    "Adds non-repeating 3D procedural weathering, grime buildup, and surface erosion",
                                 )
                                 .changed()
                             {
                                 self.dirty_mesh = true;
                             }
 
-                            ui.label("Feature Scale (mm)");
-                            if ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.scene.texture.grime_scale_mm,
-                                        4.0..=60.0,
+                            if self.scene.texture.grime_enabled {
+                                ui.label("Grime Depth (mm)");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.scene.texture.grime_depth_mm,
+                                            0.0..=3.0,
+                                        )
+                                        .step_by(0.05)
+                                        .suffix(" mm"),
                                     )
-                                    .step_by(0.5)
-                                    .suffix(" mm"),
-                                )
-                                .changed()
-                            {
-                                self.dirty_mesh = true;
-                            }
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
 
-                            ui.label("Roughness & Pitting");
-                            if ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.scene.texture.grime_roughness,
-                                        0.0..=1.0,
+                                ui.label("Feature Scale (mm)");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.scene.texture.grime_scale_mm,
+                                            4.0..=60.0,
+                                        )
+                                        .step_by(0.5)
+                                        .suffix(" mm"),
                                     )
-                                    .step_by(0.05),
-                                )
-                                .changed()
-                            {
-                                self.dirty_mesh = true;
-                            }
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
 
-                            if self.scene.texture.preset != PresetTexture::None {
+                                ui.label("Roughness & Pitting");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.scene.texture.grime_roughness,
+                                            0.0..=1.0,
+                                        )
+                                        .step_by(0.05),
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+
                                 ui.label("Base Pattern Wear");
                                 if ui
                                     .add(
@@ -1856,150 +2161,343 @@ impl eframe::App for DungeonWallsApp {
                                         .step_by(0.05),
                                     )
                                     .on_hover_text(
-                                        "Unevenly erodes and subtly warps the repeating base pattern to break tile regularity",
+                                        "Unevenly erodes and subtly warps the repeating base pattern",
                                     )
                                     .changed()
                                 {
                                     self.dirty_mesh = true;
                                 }
-                            }
 
-                            ui.label("Base Grime Buildup");
-                            if ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.scene.texture.grime_base_buildup,
-                                        0.0..=1.0,
+                                ui.label("Base Grime Buildup");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.scene.texture.grime_base_buildup,
+                                            0.0..=1.0,
+                                        )
+                                        .step_by(0.05),
                                     )
-                                    .step_by(0.05),
+                                    .on_hover_text(
+                                        "Concentrates extra organic crust, moss, or rubble relief near the floor",
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+
+                                ui.horizontal(|ui| {
+                                    ui.label("Seed:");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut self.scene.texture.grime_seed)
+                                                .speed(1.0),
+                                        )
+                                        .changed()
+                                    {
+                                        self.dirty_mesh = true;
+                                    }
+                                    if ui.button("Randomize").clicked() {
+                                        self.scene.texture.grime_seed = self
+                                            .scene
+                                            .texture
+                                            .grime_seed
+                                            .wrapping_mul(1_664_525)
+                                            .wrapping_add(1_013_904_223)
+                                            % 100_000;
+                                        self.dirty_mesh = true;
+                                    }
+                                });
+
+                                if self.scene.texture.preset == PresetTexture::None
+                                    && ui
+                                        .checkbox(
+                                            &mut self.scene.texture.texture_top,
+                                            "Texture Top",
+                                        )
+                                        .on_hover_text("Also apply organic grime onto top surfaces")
+                                        .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+                            }
+                        },
+                    );
+
+                    let openings_badge = (self.scene.global_overrides.doors
+                        || self.scene.global_overrides.windows)
+                        .then_some(lock_badge);
+                    submenu_card(
+                        ui,
+                        "global_openings_menu",
+                        "Doors & Windows (Defaults)",
+                        openings_badge,
+                        false,
+                        &left_pal,
+                        |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.scene.global_overrides.doors,
+                                    "Control all doors globally",
                                 )
                                 .on_hover_text(
-                                    "Concentrates extra organic crust, moss, or rubble relief near the floor",
+                                    "Force every door across all objects to use the global doorway frame & lintel settings",
                                 )
                                 .changed()
                             {
                                 self.dirty_mesh = true;
                             }
-
-                            ui.horizontal(|ui| {
-                                ui.label("Seed:");
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut self.scene.texture.grime_seed)
-                                            .speed(1.0),
-                                    )
-                                    .changed()
-                                {
-                                    self.dirty_mesh = true;
-                                }
-                                if ui.button("Randomize").clicked() {
-                                    self.scene.texture.grime_seed = self
-                                        .scene
-                                        .texture
-                                        .grime_seed
-                                        .wrapping_mul(1_664_525)
-                                        .wrapping_add(1_013_904_223)
-                                        % 100_000;
-                                    self.dirty_mesh = true;
-                                }
-                            });
-
-                            if self.scene.texture.preset == PresetTexture::None
+                            ui.label("Doorway Frame (Default)");
+                            egui::ComboBox::from_id_salt("wall_door_frame_combo")
+                                .width(195.0)
+                                .selected_text(self.scene.wall.door_frame_style.label())
+                                .show_ui(ui, |ui| {
+                                    for style in DoorFrameStyle::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.scene.wall.door_frame_style,
+                                                style,
+                                                style.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            self.dirty_mesh = true;
+                                        }
+                                    }
+                                });
+                            if self.scene.wall.door_frame_style != DoorFrameStyle::None
                                 && ui
                                     .checkbox(
-                                        &mut self.scene.texture.texture_top,
-                                        "Texture Top",
+                                        &mut self.scene.wall.door_frame_lintel,
+                                        self.scene.wall.door_frame_style.lintel_label(),
                                     )
-                                    .on_hover_text("Also apply organic grime onto top surfaces")
+                                    .on_hover_text("Span the top of doorway pillars with a matching beam, stone arch, or lintel")
                                     .changed()
                             {
                                 self.dirty_mesh = true;
                             }
-                        });
-                    }
 
-                    if self.scene.texture.preset != PresetTexture::None
-                        || self.scene.texture.grime_enabled
-                        || self.scene.wall.top_style != TopStyle::Flat
-                        || self
-                            .scene
-                            .objects
-                            .iter()
-                            .any(|o| {
-                                matches!(o.custom_top_style, Some(TopStyle::Jagged | TopStyle::Domed))
-                                    || (o.supports_floor() && o.floor.is_some())
-                            })
-                    {
-                        ui.label("Mesh Detail Step (mm)");
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.scene.texture.mesh_step_mm, 0.25..=3.0)
-                                    .step_by(0.05)
-                                    .suffix(" mm"),
-                            )
-                            .on_hover_text("Smaller step = finer relief & top detail (0.60 mm default)")
-                            .changed()
-                        {
-                            self.dirty_mesh = true;
-                        }
-                    }
-
-                    ui.add_space(10.0);
-                    ui.heading("Preview Appearance");
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label("Wall Color:");
-                        ui.color_edit_button_rgb(&mut self.scene.wall_color);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Top Color:");
-                        ui.color_edit_button_rgb(&mut self.scene.top_color);
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label("UI Theme:");
-                        let (sw, _) =
-                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(sw, 3.0, self.ui_theme.palette().swatch);
-                        ui.painter().rect_stroke(
-                            sw,
-                            3.0,
-                            egui::Stroke::new(0.9_f32, egui::Color32::from_gray(165)),
-                        );
-                        egui::ComboBox::from_id_salt("ui_theme_combo")
-                            .selected_text(self.ui_theme.label())
-                            .width(146.0)
-                            .show_ui(ui, |ui| {
-                                for theme in UiTheme::ALL {
-                                    let pal = theme.palette();
-                                    ui.horizontal(|ui| {
-                                        let (item_sw, _) = ui.allocate_exact_size(
-                                            egui::vec2(12.0, 12.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().rect_filled(item_sw, 2.5, pal.swatch);
-                                        ui.painter().rect_stroke(
-                                            item_sw,
-                                            2.5,
-                                            egui::Stroke::new(
-                                                0.8_f32,
-                                                egui::Color32::from_gray(160),
-                                            ),
-                                        );
+                            ui.separator();
+                            if ui
+                                .checkbox(
+                                    &mut self.scene.global_overrides.windows,
+                                    "Control all windows globally",
+                                )
+                                .on_hover_text(
+                                    "Force every window across all objects to use the global frame & opening shape",
+                                )
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
+                            }
+                            ui.label("Window Frame (Default)");
+                            egui::ComboBox::from_id_salt("wall_window_frame_combo")
+                                .width(195.0)
+                                .selected_text(self.scene.wall.window_frame_style.label())
+                                .show_ui(ui, |ui| {
+                                    for style in WindowFrameStyle::ALL {
                                         if ui
-                                            .selectable_label(
-                                                self.ui_theme == theme,
-                                                theme.label(),
+                                            .selectable_value(
+                                                &mut self.scene.wall.window_frame_style,
+                                                style,
+                                                style.label(),
                                             )
-                                            .clicked()
+                                            .changed()
                                         {
-                                            self.ui_theme = theme;
+                                            self.dirty_mesh = true;
                                         }
-                                    });
+                                    }
+                                });
+
+                            ui.add_space(4.0);
+                            ui.label("Window Shape (Default)");
+                            egui::ComboBox::from_id_salt("wall_window_shape_combo")
+                                .width(195.0)
+                                .selected_text(self.scene.wall.window_shape.label())
+                                .show_ui(ui, |ui| {
+                                    for shape in WindowShape::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.scene.wall.window_shape,
+                                                shape,
+                                                shape.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            self.dirty_mesh = true;
+                                        }
+                                    }
+                                });
+                        },
+                    );
+
+                    let ref_badge = self.ref_image_data.is_some().then_some(("Loaded", on_badge_col));
+                    submenu_card(
+                        ui,
+                        "global_ref_menu",
+                        "Battlemap Reference",
+                        ref_badge,
+                        false,
+                        &left_pal,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button("Import Image…")
+                                    .on_hover_text("Import a 2D battlemap image centered onto the grid")
+                                    .clicked()
+                                {
+                                    open_ref_clicked = true;
+                                }
+                                if self.ref_image_data.is_some() && ui.button("Clear").clicked() {
+                                    self.ref_image_data = None;
+                                    self.ref_image_tex = None;
+                                    self.scene.reference_image.name = None;
+                                    self.ref_image_generation += 1;
+                                    self.status_message = "Cleared battlemap reference image.".into();
                                 }
                             });
-                    });
+
+                            if let Some(ref_data) = &self.ref_image_data {
+                                let rw = ref_data.width;
+                                let rh = ref_data.height;
+                                let rname = self
+                                    .scene
+                                    .reference_image
+                                    .name
+                                    .as_deref()
+                                    .unwrap_or("Battlemap");
+                                ui.small(format!("{rname} ({rw}×{rh} px)"));
+
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut self.scene.reference_image.show_in_2d, "Show in 2D");
+                                    ui.checkbox(&mut self.scene.reference_image.show_in_3d, "Show in 3D");
+                                });
+
+                                ui.label("Opacity");
+                                ui.add(
+                                    egui::Slider::new(&mut self.scene.reference_image.opacity, 0.05..=1.0)
+                                        .step_by(0.05),
+                                );
+
+                                let aspect = (rw.max(1) as f32) / (rh.max(1) as f32);
+                                let h_sq = self.scene.reference_image.width_squares / aspect;
+                                ui.label(format!(
+                                    "Scale Width ({:.2} × {:.2} squares)",
+                                    self.scene.reference_image.width_squares, h_sq
+                                ));
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.scene.reference_image.width_squares,
+                                        0.5..=48.0,
+                                    )
+                                    .step_by(0.05)
+                                    .suffix(" sq"),
+                                );
+
+                                ui.label("Offset X (squares)");
+                                ui.add(
+                                    egui::Slider::new(&mut self.scene.reference_image.offset_x, -12.0..=12.0)
+                                        .step_by(0.05)
+                                        .suffix(" sq"),
+                                );
+                                ui.label("Offset Y (squares)");
+                                ui.add(
+                                    egui::Slider::new(&mut self.scene.reference_image.offset_y, -12.0..=12.0)
+                                        .step_by(0.05)
+                                        .suffix(" sq"),
+                                );
+
+                                ui.horizontal(|ui| {
+                                    if ui.button("Center").clicked() {
+                                        self.scene.reference_image.offset_x = 0.0;
+                                        self.scene.reference_image.offset_y = 0.0;
+                                    }
+                                    if ui.button("Fit to Grid").clicked() {
+                                        self.scene.reference_image.fit_to_grid(&self.scene.grid, rw, rh);
+                                    }
+                                });
+                            } else {
+                                ui.small("Import a battlemap PNG/JPG to trace walls directly on the grid.");
+                            }
+                        },
+                    );
+
+                    submenu_card(
+                        ui,
+                        "global_appearance_menu",
+                        "Preview & Theme",
+                        Some((self.ui_theme.label(), left_pal.swatch)),
+                        false,
+                        &left_pal,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Wall Color:");
+                                ui.color_edit_button_rgb(&mut self.scene.wall_color);
+                            });
+                            let cur_pal = self.ui_theme.palette();
+                            let colors_customized = self.scene.wall_color != cur_pal.default_wall_color
+                                || self.scene.top_color != cur_pal.default_top_color;
+                            ui.horizontal(|ui| {
+                                ui.label("Top Color:");
+                                ui.color_edit_button_rgb(&mut self.scene.top_color);
+                                if colors_customized
+                                    && ui
+                                        .small_button("Reset")
+                                        .on_hover_text("Reset wall & top colors to match the active UI theme")
+                                        .clicked()
+                                {
+                                    self.scene.wall_color = cur_pal.default_wall_color;
+                                    self.scene.top_color = cur_pal.default_top_color;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("UI Theme:");
+                                let (sw, _) =
+                                    ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                                ui.painter()
+                                    .rect_filled(sw, 3.0, self.ui_theme.palette().swatch);
+                                ui.painter().rect_stroke(
+                                    sw,
+                                    3.0,
+                                    egui::Stroke::new(0.9_f32, egui::Color32::from_gray(165)),
+                                );
+                                egui::ComboBox::from_id_salt("ui_theme_combo")
+                                    .selected_text(self.ui_theme.label())
+                                    .width(136.0)
+                                    .show_ui(ui, |ui| {
+                                        for theme in UiTheme::ALL {
+                                            let pal = theme.palette();
+                                            ui.horizontal(|ui| {
+                                                let (item_sw, _) = ui.allocate_exact_size(
+                                                    egui::vec2(12.0, 12.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(item_sw, 2.5, pal.swatch);
+                                                ui.painter().rect_stroke(
+                                                    item_sw,
+                                                    2.5,
+                                                    egui::Stroke::new(
+                                                        0.8_f32,
+                                                        egui::Color32::from_gray(160),
+                                                    ),
+                                                );
+                                                if ui
+                                                    .selectable_label(
+                                                        self.ui_theme == theme,
+                                                        theme.label(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.ui_theme = theme;
+                                                    self.scene.wall_color = pal.default_wall_color;
+                                                    self.scene.top_color = pal.default_top_color;
+                                                }
+                                            });
+                                        }
+                                    });
+                            });
+                        },
+                    );
 
                     if open_img_clicked {
                         self.trigger_open_image();
@@ -2038,7 +2536,13 @@ impl eframe::App for DungeonWallsApp {
                             if self.scene.objects.is_empty() {
                                 ui.small("No objects yet. Pick a tool in the top bar and draw on the 2D grid.");
                             }
+                            let cur_active_floor = self.scene.effective_active_floor();
+                            let multi_floor = self.scene.floors.enabled;
+                            let mut switch_to_floor: Option<u32> = None;
                             for obj in &self.scene.objects {
+                                if !self.scene.is_object_active_in_scene(obj) {
+                                    continue;
+                                }
                                 let is_sel = self.selected_ids.contains(&obj.id);
                                 ui.horizontal(|ui| {
                                     let mut vis = obj.visible;
@@ -2054,8 +2558,19 @@ impl eframe::App for DungeonWallsApp {
                                     } else {
                                         format!("[{}]", obj.kind.type_tag())
                                     };
-                                    let label = format!("{}  {}", obj.name, badge);
-                                    if ui.selectable_label(is_sel, label).clicked() {
+                                    let label = if multi_floor {
+                                        format!("F{} · {}  {}", obj.floor_level + 1, obj.name, badge)
+                                    } else {
+                                        format!("{}  {}", obj.name, badge)
+                                    };
+                                    let lbl_text = if multi_floor && obj.floor_level != cur_active_floor
+                                    {
+                                        egui::RichText::new(label)
+                                            .color(egui::Color32::from_gray(145))
+                                    } else {
+                                        egui::RichText::new(label)
+                                    };
+                                    if ui.selectable_label(is_sel, lbl_text).clicked() {
                                         if shift_or_ctrl {
                                             if let Some(pos) =
                                                 self.selected_ids.iter().position(|&x| x == obj.id)
@@ -2066,6 +2581,9 @@ impl eframe::App for DungeonWallsApp {
                                             }
                                         } else {
                                             self.selected_ids = vec![obj.id];
+                                            if multi_floor && obj.floor_level != cur_active_floor {
+                                                switch_to_floor = Some(obj.floor_level);
+                                            }
                                         }
                                     }
                                     ui.with_layout(
@@ -2083,10 +2601,16 @@ impl eframe::App for DungeonWallsApp {
                                     );
                                 });
                             }
+                            if let Some(nf) = switch_to_floor {
+                                self.scene.floors.active_floor = nf;
+                                self.grid_generation += 1;
+                                self.camera.target.z =
+                                    self.scene.floor_base_z_mm(nf) + self.scene.wall.height_mm * 0.35;
+                            }
                         });
                 });
 
-                ui.small("Shift/Ctrl+Click or box-drag in 2D to multi-select.");
+                ui.small("Click in 2D or 3D to select; Shift/Ctrl+Click to multi-select.");
                 if self.selected_ids.len() >= 2 {
                     let merge_kind = self.selected_merge_kind();
                     let (btn_text, tip) = match merge_kind {
@@ -2154,7 +2678,7 @@ impl eframe::App for DungeonWallsApp {
                 ui.separator();
 
                 let Some(sel_id) = self.primary_selected_id() else {
-                    ui.small("Select an object in 2D view or from the list above to edit Hollow/Filled and per-piece dimensions.");
+                    ui.small("Select an object in 2D, 3D, or from the list above to edit dimensions, textures, grime, and openings.");
                     return;
                 };
                 if self.selected_ids.len() > 1 {
@@ -2170,14 +2694,23 @@ impl eframe::App for DungeonWallsApp {
                 };
 
                 let mut obj_changed = false;
-                let global_h = self.scene.wall.height_mm;
-                let global_t = self.scene.wall.thickness_mm;
+                let global_ov = self.scene.global_overrides;
+                let global_wall = self.scene.wall.clone();
+                let global_tex = self.scene.texture.clone();
+                let floors_enabled = self.scene.floors.enabled;
+                let floor_count = self.scene.floors.count.max(1);
+                let sq_in = self.scene.grid.square_size_in;
+                let sq_mm = self.scene.grid.square_size_mm();
                 let snap = self.scene.grid.snap_increment;
+                let has_custom_hm = self.custom_heightmap.is_some();
 
                 egui::ScrollArea::vertical()
                     .id_salt("inspector_scroll")
                     .show(ui, |ui| {
                         let obj = &mut self.scene.objects[idx];
+                        let lock_col = egui::Color32::from_rgb(242, 186, 92);
+                        let custom_col = list_pal.line_straight;
+                        let muted_col = egui::Color32::from_gray(148);
 
                         ui.horizontal(|ui| {
                             ui.label("Name:");
@@ -2186,6 +2719,23 @@ impl eframe::App for DungeonWallsApp {
                             }
                         });
                         ui.small(format!("Type: {}", obj.kind.type_tag()));
+                        if floors_enabled {
+                            ui.horizontal(|ui| {
+                                ui.label("Floor:");
+                                for f in 0..floor_count {
+                                    if ui
+                                        .selectable_label(
+                                            obj.floor_level == f,
+                                            format!("F{}", f + 1),
+                                        )
+                                        .clicked()
+                                    {
+                                        obj.floor_level = f;
+                                        obj_changed = true;
+                                    }
+                                }
+                            });
+                        }
                         ui.add_space(6.0);
 
                         if obj.kind.is_enclosed() {
@@ -2554,283 +3104,675 @@ impl eframe::App for DungeonWallsApp {
                             }
                         }
 
-                        if !obj.is_rocks() {
-                            ui.add_space(8.0);
-                            ui.label("Top Surface Style:");
-                            let allow_domed =
-                                obj.kind.is_enclosed() && obj.fill_mode == FillMode::Filled;
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .selectable_value(&mut obj.custom_top_style, None, "Default")
-                                    .changed()
-                                {
-                                    obj_changed = true;
-                                }
-                                for ts in TopStyle::ALL {
-                                    if ts == TopStyle::Domed && !allow_domed {
-                                        continue;
-                                    }
-                                    if ui
-                                        .selectable_value(
-                                            &mut obj.custom_top_style,
-                                            Some(ts),
-                                            ts.label(),
-                                        )
-                                        .changed()
-                                    {
-                                        obj_changed = true;
-                                    }
-                                }
-                            });
-
-                            ui.add_space(8.0);
-                            // Custom Height Override
-                            let mut has_h = obj.custom_height_mm.is_some();
-                            if ui.checkbox(&mut has_h, "Override Wall Height").changed() {
-                                obj.custom_height_mm = if has_h { Some(global_h) } else { None };
-                                obj_changed = true;
-                            }
-                            if let Some(h) = &mut obj.custom_height_mm {
-                                if ui
-                                    .add(egui::Slider::new(h, 5.0..=150.0).step_by(0.5).suffix(" mm"))
-                                    .changed()
-                                {
-                                    obj_changed = true;
-                                }
-                            }
-
-                            // Custom Thickness Override
-                            let mut has_t = obj.custom_thickness_mm.is_some();
-                            if ui.checkbox(&mut has_t, "Override Wall Thickness").changed() {
-                                obj.custom_thickness_mm = if has_t { Some(global_t) } else { None };
-                                obj_changed = true;
-                            }
-                            if let Some(t) = &mut obj.custom_thickness_mm {
-                                if ui
-                                    .add(egui::Slider::new(t, 1.5..=25.0).step_by(0.25).suffix(" mm"))
-                                    .changed()
-                                {
-                                    obj_changed = true;
-                                }
-                            }
-                        }
-
-                        ui.add_space(8.0);
-                        match &mut obj.kind {
-                            ShapeKind::FreehandSquiggle {
-                                points,
-                                closed,
-                                smooth_passes,
-                                snap_points,
-                            } => {
-                                ui.label("Freehand Curve Smoothing");
-                                if ui
-                                    .add(egui::Slider::new(smooth_passes, 0..=4).suffix(" passes"))
-                                    .changed()
-                                {
-                                    obj_changed = true;
-                                }
-                                if ui
-                                    .checkbox(snap_points, "Snap control points to grid")
-                                    .changed()
-                                {
-                                    if *snap_points && snap > 0.0 {
-                                        for p in points.iter_mut() {
-                                            p[0] = snap_scalar(p[0], snap);
-                                            p[1] = snap_scalar(p[1], snap);
+                        // Shape geometry parameters sub-menu when applicable
+                        let has_shape_controls = match &obj.kind {
+                            ShapeKind::Circle { .. }
+                            | ShapeKind::Polygon { regular_info: Some(_), .. }
+                            | ShapeKind::FreehandSquiggle { .. } => true,
+                            ShapeKind::StraightPolyline { points, .. } => points.len() >= 3,
+                            ShapeKind::Rectangle { .. } | ShapeKind::Polygon { regular_info: None, .. } => false,
+                        };
+                        if has_shape_controls {
+                            submenu_card(
+                                ui,
+                                ("obj_shape_geo", obj.id),
+                                "Shape Geometry",
+                                None,
+                                false,
+                                &list_pal,
+                                |ui| match &mut obj.kind {
+                                    ShapeKind::FreehandSquiggle {
+                                        points,
+                                        closed,
+                                        smooth_passes,
+                                        snap_points,
+                                    } => {
+                                        ui.label("Freehand Curve Smoothing");
+                                        if ui
+                                            .add(egui::Slider::new(smooth_passes, 0..=4).suffix(" passes"))
+                                            .changed()
+                                        {
+                                            obj_changed = true;
+                                        }
+                                        if ui
+                                            .checkbox(snap_points, "Snap control points to grid")
+                                            .changed()
+                                        {
+                                            if *snap_points && snap > 0.0 {
+                                                for p in points.iter_mut() {
+                                                    p[0] = snap_scalar(p[0], snap);
+                                                    p[1] = snap_scalar(p[1], snap);
+                                                }
+                                            }
+                                            obj_changed = true;
+                                        }
+                                        if points.len() >= 3 && ui.checkbox(closed, "Closed Loop").changed() {
+                                            obj_changed = true;
                                         }
                                     }
-                                    obj_changed = true;
-                                }
-                                if points.len() >= 3 && ui.checkbox(closed, "Closed Loop").changed()
-                                {
-                                    obj_changed = true;
-                                }
-                            }
-                            ShapeKind::StraightPolyline { points, closed } => {
-                                if points.len() >= 3 && ui.checkbox(closed, "Closed Loop").changed()
-                                {
-                                    obj_changed = true;
-                                }
-                            }
-                            ShapeKind::Circle {
-                                radius, segments, ..
-                            } => {
-                                ui.label("Circle Radius (squares)");
-                                if ui
-                                    .add(egui::Slider::new(radius, 0.25..=12.0).step_by(0.25))
-                                    .changed()
-                                {
-                                    obj_changed = true;
-                                }
-                                ui.label("Circle Smoothness");
-                                if ui
-                                    .add(egui::Slider::new(segments, 12..=64).suffix(" seg"))
-                                    .changed()
-                                {
-                                    obj_changed = true;
-                                }
-                            }
-                            ShapeKind::Polygon {
-                                points,
-                                regular_info: Some(info),
-                            } => {
-                                ui.label("Polygon Sides");
-                                let mut changed_poly = false;
-                                if ui
-                                    .add(egui::Slider::new(&mut info.sides, 3..=12).suffix(" sides"))
-                                    .changed()
-                                {
-                                    changed_poly = true;
-                                }
-                                ui.label("Radius (squares)");
-                                if ui
-                                    .add(egui::Slider::new(&mut info.radius, 0.25..=12.0).step_by(0.25))
-                                    .changed()
-                                {
-                                    changed_poly = true;
-                                }
-                                ui.label("Rotation (°)");
-                                let mut deg = info.rotation_rad.to_degrees();
-                                if ui
-                                    .add(egui::Slider::new(&mut deg, -180.0..=180.0).step_by(1.0).suffix("°"))
-                                    .changed()
-                                {
-                                    info.rotation_rad = deg.to_radians();
-                                    changed_poly = true;
-                                }
-                                if changed_poly {
-                                    *points = info.compute_points();
-                                    obj_changed = true;
-                                }
-                            }
-                            _ => {}
+                                    ShapeKind::StraightPolyline { points, closed } => {
+                                        if points.len() >= 3 && ui.checkbox(closed, "Closed Loop").changed() {
+                                            obj_changed = true;
+                                        }
+                                    }
+                                    ShapeKind::Circle {
+                                        radius, segments, ..
+                                    } => {
+                                        ui.label("Circle Radius (squares)");
+                                        if ui
+                                            .add(egui::Slider::new(radius, 0.25..=12.0).step_by(0.25))
+                                            .changed()
+                                        {
+                                            obj_changed = true;
+                                        }
+                                        ui.label("Circle Smoothness");
+                                        if ui
+                                            .add(egui::Slider::new(segments, 12..=64).suffix(" seg"))
+                                            .changed()
+                                        {
+                                            obj_changed = true;
+                                        }
+                                    }
+                                    ShapeKind::Polygon {
+                                        points,
+                                        regular_info: Some(info),
+                                    } => {
+                                        ui.label("Polygon Sides");
+                                        let mut changed_poly = false;
+                                        if ui
+                                            .add(egui::Slider::new(&mut info.sides, 3..=12).suffix(" sides"))
+                                            .changed()
+                                        {
+                                            changed_poly = true;
+                                        }
+                                        ui.label("Radius (squares)");
+                                        if ui
+                                            .add(egui::Slider::new(&mut info.radius, 0.25..=12.0).step_by(0.25))
+                                            .changed()
+                                        {
+                                            changed_poly = true;
+                                        }
+                                        ui.label("Rotation (°)");
+                                        let mut deg = info.rotation_rad.to_degrees();
+                                        if ui
+                                            .add(egui::Slider::new(&mut deg, -180.0..=180.0).step_by(1.0).suffix("°"))
+                                            .changed()
+                                        {
+                                            info.rotation_rad = deg.to_radians();
+                                            changed_poly = true;
+                                        }
+                                        if changed_poly {
+                                            *points = info.compute_points();
+                                            obj_changed = true;
+                                        }
+                                    }
+                                    _ => {}
+                                },
+                            );
+                        }
+
+                        if !obj.is_rocks() {
+                            // 1. Wall Dimensions Sub-Menu
+                            let dims_badge = if global_ov.thickness && global_ov.height {
+                                ("Locked Global", lock_col)
+                            } else if (!global_ov.thickness && obj.custom_thickness_mm.is_some())
+                                || (!global_ov.height && obj.custom_height_mm.is_some())
+                            {
+                                ("Custom", custom_col)
+                            } else if global_ov.thickness || global_ov.height {
+                                ("Partial Lock", lock_col)
+                            } else {
+                                ("Global", muted_col)
+                            };
+                            submenu_card(
+                                ui,
+                                ("obj_dims_menu", obj.id),
+                                "Wall Dimensions",
+                                Some(dims_badge),
+                                true,
+                                &list_pal,
+                                |ui| {
+                                    if global_ov.thickness {
+                                        ui.small(format!(
+                                            "Thickness: {:.2} mm (Controlled globally)",
+                                            global_wall.thickness_mm
+                                        ));
+                                    } else {
+                                        let mut use_global_t = obj.custom_thickness_mm.is_none();
+                                        if ui.checkbox(&mut use_global_t, "Use Global Thickness").changed() {
+                                            obj.custom_thickness_mm = if use_global_t {
+                                                None
+                                            } else {
+                                                Some(global_wall.thickness_mm)
+                                            };
+                                            obj_changed = true;
+                                        }
+                                        if let Some(t) = &mut obj.custom_thickness_mm {
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(t, 1.5..=25.0)
+                                                        .step_by(0.25)
+                                                        .suffix(" mm"),
+                                                )
+                                                .changed()
+                                            {
+                                                obj_changed = true;
+                                            }
+                                        }
+                                    }
+
+                                    ui.add_space(4.0);
+                                    if global_ov.height {
+                                        ui.small(format!(
+                                            "Height: {:.1} mm (Controlled globally)",
+                                            global_wall.height_mm
+                                        ));
+                                    } else {
+                                        let mut use_global_h = obj.custom_height_mm.is_none();
+                                        if ui.checkbox(&mut use_global_h, "Use Global Height").changed() {
+                                            obj.custom_height_mm = if use_global_h {
+                                                None
+                                            } else {
+                                                Some(global_wall.height_mm)
+                                            };
+                                            obj_changed = true;
+                                        }
+                                        if let Some(h) = &mut obj.custom_height_mm {
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(h, 5.0..=150.0)
+                                                        .step_by(0.5)
+                                                        .suffix(" mm"),
+                                                )
+                                                .changed()
+                                            {
+                                                obj_changed = true;
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+
+                            // 2. Top Style Sub-Menu
+                            let top_badge = if global_ov.top_style {
+                                ("Locked Global", lock_col)
+                            } else if obj.custom_top_style.is_some()
+                                || obj.overrides.top_params.is_some()
+                            {
+                                ("Custom", custom_col)
+                            } else {
+                                ("Global", muted_col)
+                            };
+                            submenu_card(
+                                ui,
+                                ("obj_top_menu", obj.id),
+                                "Top Style",
+                                Some(top_badge),
+                                false,
+                                &list_pal,
+                                |ui| {
+                                    if global_ov.top_style {
+                                        ui.small(format!(
+                                            "Top Style: {} (Controlled globally)",
+                                            global_wall.top_style.label()
+                                        ));
+                                    } else {
+                                        let mut use_global_top = obj.custom_top_style.is_none()
+                                            && obj.overrides.top_params.is_none();
+                                        if ui
+                                            .checkbox(&mut use_global_top, "Use Global Top Style")
+                                            .changed()
+                                        {
+                                            if use_global_top {
+                                                obj.custom_top_style = None;
+                                                obj.overrides.top_params = None;
+                                            } else {
+                                                obj.custom_top_style = Some(global_wall.top_style);
+                                                obj.overrides.top_params =
+                                                    Some(TopParamsOverride::from_wall(&global_wall));
+                                            }
+                                            obj_changed = true;
+                                        }
+                                        if !use_global_top {
+                                            let allow_domed = obj.kind.is_enclosed()
+                                                && obj.fill_mode == FillMode::Filled;
+                                            let mut cur_ts = obj
+                                                .custom_top_style
+                                                .unwrap_or(global_wall.top_style);
+                                            ui.horizontal_wrapped(|ui| {
+                                                for ts in TopStyle::ALL {
+                                                    if ts == TopStyle::Domed && !allow_domed {
+                                                        continue;
+                                                    }
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut cur_ts,
+                                                            ts,
+                                                            ts.label(),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        obj.custom_top_style = Some(cur_ts);
+                                                        obj_changed = true;
+                                                    }
+                                                }
+                                            });
+                                            let tp = obj
+                                                .overrides
+                                                .top_params
+                                                .get_or_insert_with(|| {
+                                                    TopParamsOverride::from_wall(&global_wall)
+                                                });
+                                            if cur_ts == TopStyle::Jagged {
+                                                ui.label("Jagged Amplitude (mm)");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut tp.jagged_amplitude_mm,
+                                                            1.0..=25.0,
+                                                        )
+                                                        .step_by(0.5)
+                                                        .suffix(" mm"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Jagged Frequency");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut tp.jagged_frequency,
+                                                            0.25..=3.0,
+                                                        )
+                                                        .step_by(0.05),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                            } else if cur_ts == TopStyle::Domed && allow_domed {
+                                                ui.label("Dome Height (mm)");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut tp.dome_height_mm,
+                                                            2.0..=50.0,
+                                                        )
+                                                        .step_by(0.5)
+                                                        .suffix(" mm"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Dome Roundness");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut tp.dome_roundness,
+                                                            0.25..=1.2,
+                                                        )
+                                                        .step_by(0.05),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+
+                            // 3. Surface Relief Texture Sub-Menu
+                            let rel_badge = if global_ov.relief {
+                                ("Locked Global", lock_col)
+                            } else if obj.overrides.relief.is_some() {
+                                ("Custom", custom_col)
+                            } else {
+                                ("Global", muted_col)
+                            };
+                            let obj_id_rel = obj.id;
+                            submenu_card(
+                                ui,
+                                ("obj_relief_menu", obj_id_rel),
+                                "Surface Relief Texture",
+                                Some(rel_badge),
+                                false,
+                                &list_pal,
+                                |ui| {
+                                    if global_ov.relief {
+                                        ui.small(format!(
+                                            "Surface Relief: {} (Controlled globally)",
+                                            global_tex.preset.label()
+                                        ));
+                                    } else {
+                                        let mut use_global_rel = obj.overrides.relief.is_none();
+                                        if ui
+                                            .checkbox(
+                                                &mut use_global_rel,
+                                                "Use Global Surface Relief",
+                                            )
+                                            .changed()
+                                        {
+                                            obj.overrides.relief = if use_global_rel {
+                                                None
+                                            } else {
+                                                Some(SurfaceReliefOverride::from_texture(
+                                                    &global_tex,
+                                                ))
+                                            };
+                                            obj_changed = true;
+                                        }
+                                        if let Some(rel) = &mut obj.overrides.relief {
+                                            let preset_lbl = match rel.preset {
+                                                PresetTexture::Custom => global_tex
+                                                    .custom_name
+                                                    .clone()
+                                                    .unwrap_or_else(|| "Custom Image".into()),
+                                                p => p.label().to_string(),
+                                            };
+                                            egui::ComboBox::from_id_salt((
+                                                "obj_relief_preset",
+                                                obj_id_rel,
+                                            ))
+                                            .selected_text(preset_lbl)
+                                            .show_ui(ui, |ui| {
+                                                for p in PresetTexture::BUILTIN {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut rel.preset,
+                                                            p,
+                                                            p.label(),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        obj_changed = true;
+                                                    }
+                                                }
+                                                if has_custom_hm {
+                                                    let clbl = global_tex
+                                                        .custom_name
+                                                        .as_deref()
+                                                        .unwrap_or("Custom Image");
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut rel.preset,
+                                                            PresetTexture::Custom,
+                                                            clbl,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        obj_changed = true;
+                                                    }
+                                                }
+                                            });
+                                            if rel.preset != PresetTexture::None {
+                                                ui.label("Relief Depth (mm)");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut rel.relief_depth_mm,
+                                                            0.0..=4.0,
+                                                        )
+                                                        .step_by(0.05)
+                                                        .suffix(" mm"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Tile Repeat Size (in)");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut rel.tile_size_in,
+                                                            0.25..=4.0,
+                                                        )
+                                                        .step_by(0.05)
+                                                        .suffix("\""),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Contrast");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut rel.contrast,
+                                                            0.4..=2.5,
+                                                        )
+                                                        .step_by(0.05),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Blur Passes");
+                                                if ui
+                                                    .add(egui::Slider::new(
+                                                        &mut rel.blur_passes,
+                                                        0..=3,
+                                                    ))
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .checkbox(&mut rel.invert, "Invert")
+                                                        .changed()
+                                                    {
+                                                        obj_changed = true;
+                                                    }
+                                                    if ui
+                                                        .checkbox(
+                                                            &mut rel.texture_top,
+                                                            "Texture Top",
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        obj_changed = true;
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+
+                            // 4. Grime & Weathering Sub-Menu
+                            let grime_badge = if global_ov.grime {
+                                ("Locked Global", lock_col)
+                            } else if obj.overrides.grime.is_some() {
+                                ("Custom", custom_col)
+                            } else {
+                                ("Global", muted_col)
+                            };
+                            submenu_card(
+                                ui,
+                                ("obj_grime_menu", obj.id),
+                                "Grime & Weathering",
+                                Some(grime_badge),
+                                false,
+                                &list_pal,
+                                |ui| {
+                                    if global_ov.grime {
+                                        ui.small("Grime & Weathering: Controlled globally");
+                                    } else {
+                                        let mut use_global_grime = obj.overrides.grime.is_none();
+                                        if ui
+                                            .checkbox(&mut use_global_grime, "Use Global Grime")
+                                            .changed()
+                                        {
+                                            obj.overrides.grime = if use_global_grime {
+                                                None
+                                            } else {
+                                                Some(GrimeOverride::from_texture(&global_tex))
+                                            };
+                                            obj_changed = true;
+                                        }
+                                        if let Some(gr) = &mut obj.overrides.grime {
+                                            if ui
+                                                .checkbox(
+                                                    &mut gr.enabled,
+                                                    "Organic Grime & Variation",
+                                                )
+                                                .changed()
+                                            {
+                                                obj_changed = true;
+                                            }
+                                            if gr.enabled {
+                                                ui.label("Grime Depth (mm)");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut gr.depth_mm,
+                                                            0.0..=3.0,
+                                                        )
+                                                        .step_by(0.05)
+                                                        .suffix(" mm"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Feature Scale (mm)");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut gr.scale_mm,
+                                                            4.0..=60.0,
+                                                        )
+                                                        .step_by(0.5)
+                                                        .suffix(" mm"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Roughness & Pitting");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut gr.roughness,
+                                                            0.0..=1.0,
+                                                        )
+                                                        .step_by(0.05),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Base Pattern Wear");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(&mut gr.wear, 0.0..=1.0)
+                                                            .step_by(0.05),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Base Grime Buildup");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut gr.base_buildup,
+                                                            0.0..=1.0,
+                                                        )
+                                                        .step_by(0.05),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Seed:");
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut gr.seed)
+                                                                .speed(1.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        obj_changed = true;
+                                                    }
+                                                    if ui.button("Randomize").clicked() {
+                                                        gr.seed = gr
+                                                            .seed
+                                                            .wrapping_mul(1_664_525)
+                                                            .wrapping_add(1_013_904_223)
+                                                            % 100_000;
+                                                        obj_changed = true;
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    }
+                                },
+                            );
                         }
 
                         if obj.supports_doors() {
                             let door_accent = list_pal.door_marker_selected;
                             let door_border = blend_rgb(list_pal.list_stroke, door_accent, 0.35);
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.colored_label(door_accent, "■");
-                                ui.strong("Doors");
-                                if !obj.doors.is_empty() {
-                                    ui.small(format!("({})", obj.doors.len()));
-                                }
-                            });
-                            if obj.doors.is_empty() {
-                                ui.small(
-                                    "Use the Door tool (D) and click a wall in 2D to add a doorway break.",
-                                );
+                            let doors_badge = if global_ov.doors {
+                                Some(("Locked Global", lock_col))
+                            } else if !obj.doors.is_empty() {
+                                Some(("Openings", door_accent))
+                            } else if obj.overrides.doors.is_some() {
+                                Some(("Custom", custom_col))
                             } else {
-                                let mut del_door_idx: Option<usize> = None;
-                                let sq_in = self.scene.grid.square_size_in;
-                                let sq_mm = self.scene.grid.square_size_mm();
-                                for (di, door) in obj.doors.iter_mut().enumerate() {
-                                    egui::Frame::none()
-                                        .fill(list_pal.list_bg)
-                                        .stroke(egui::Stroke::new(1.0_f32, door_border))
-                                        .rounding(egui::Rounding::same(5.0))
-                                        .inner_margin(egui::Margin::symmetric(7.0, 5.0))
-                                        .outer_margin(egui::Margin::symmetric(0.0, 2.5))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.colored_label(
-                                                    door_accent,
-                                                    egui::RichText::new(format!("D{}", di + 1))
-                                                        .strong(),
-                                                );
-                                                ui.small(format!(
-                                                    "{:.2}\" · {:.1} mm",
-                                                    door.width_squares * sq_in,
-                                                    door.width_squares * sq_mm
-                                                ));
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if ui
-                                                            .small_button("×")
-                                                            .on_hover_text("Remove doorway")
-                                                            .clicked()
-                                                        {
-                                                            del_door_idx = Some(di);
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                            egui::Grid::new(("door_grid", door.id))
-                                                .num_columns(4)
-                                                .spacing([5.0, 3.0])
-                                                .show(ui, |ui| {
-                                                    ui.label("Width:");
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(
-                                                                &mut door.width_squares,
-                                                            )
-                                                            .range(0.25..=4.0)
-                                                            .speed(0.05)
-                                                            .suffix(" sq"),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        obj_changed = true;
-                                                    }
-                                                    ui.label("Pos:");
-                                                    let mut pos_pct = door.t * 100.0;
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(&mut pos_pct)
-                                                                .range(0.0..=100.0)
-                                                                .speed(0.5)
-                                                                .fixed_decimals(0)
-                                                                .suffix("%"),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        door.t = (pos_pct / 100.0).clamp(0.0, 1.0);
-                                                        obj_changed = true;
-                                                    }
-                                                });
-                                            let scene_default_frame =
-                                                self.scene.wall.door_frame_style;
-                                            let frame_lbl = match door.custom_frame {
-                                                None => format!(
-                                                    "Default ({})",
-                                                    scene_default_frame.short_label()
-                                                ),
-                                                Some(s) => s.short_label().to_string(),
+                                None
+                            };
+                            let obj_id_doors = obj.id;
+                            submenu_card(
+                                ui,
+                                ("obj_doors_menu", obj_id_doors),
+                                &format!("Doors ({})", obj.doors.len()),
+                                doors_badge,
+                                !obj.doors.is_empty(),
+                                &list_pal,
+                                |ui| {
+                                    if global_ov.doors {
+                                        ui.small(format!(
+                                            "Door Frame: {} (Controlled globally)",
+                                            global_wall.door_frame_style.short_label()
+                                        ));
+                                    } else {
+                                        let mut use_global_doors = obj.overrides.doors.is_none();
+                                        if ui
+                                            .checkbox(
+                                                &mut use_global_doors,
+                                                "Use Global Door Settings",
+                                            )
+                                            .changed()
+                                        {
+                                            obj.overrides.doors = if use_global_doors {
+                                                None
+                                            } else {
+                                                Some(DoorSettingsOverride::from_wall(&global_wall))
                                             };
+                                            obj_changed = true;
+                                        }
+                                        if let Some(d_ov) = &mut obj.overrides.doors {
                                             ui.horizontal_wrapped(|ui| {
-                                                ui.label("Frame:");
+                                                ui.label("Default Frame:");
                                                 egui::ComboBox::from_id_salt((
-                                                    "door_frame_combo",
-                                                    door.id,
+                                                    "obj_door_frame_default",
+                                                    obj_id_doors,
                                                 ))
-                                                .width(112.0)
-                                                .selected_text(frame_lbl)
+                                                .width(120.0)
+                                                .selected_text(d_ov.frame_style.short_label())
                                                 .show_ui(ui, |ui| {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut door.custom_frame,
-                                                            None,
-                                                            format!(
-                                                                "Scene Default ({})",
-                                                                scene_default_frame.short_label()
-                                                            ),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        door.custom_lintel = None;
-                                                        obj_changed = true;
-                                                    }
                                                     for style in DoorFrameStyle::ALL {
                                                         if ui
                                                             .selectable_value(
-                                                                &mut door.custom_frame,
-                                                                Some(style),
+                                                                &mut d_ov.frame_style,
+                                                                style,
                                                                 style.label(),
                                                             )
                                                             .changed()
@@ -2839,28 +3781,192 @@ impl eframe::App for DungeonWallsApp {
                                                         }
                                                     }
                                                 });
-                                                let eff_frame =
-                                                    door.effective_frame(&self.scene.wall);
-                                                if eff_frame != DoorFrameStyle::None {
-                                                    let mut lintel_val =
-                                                        door.effective_lintel(&self.scene.wall);
-                                                    if ui
-                                                        .checkbox(&mut lintel_val, "Beam/Arch")
-                                                        .on_hover_text(eff_frame.lintel_label())
+                                                if d_ov.frame_style != DoorFrameStyle::None
+                                                    && ui
+                                                        .checkbox(&mut d_ov.lintel, "Beam/Arch")
+                                                        .on_hover_text(d_ov.frame_style.lintel_label())
                                                         .changed()
-                                                    {
-                                                        door.custom_lintel = Some(lintel_val);
-                                                        obj_changed = true;
-                                                    }
+                                                {
+                                                    obj_changed = true;
                                                 }
                                             });
-                                        });
-                                }
-                                if let Some(di) = del_door_idx {
-                                    obj.doors.remove(di);
-                                    obj_changed = true;
-                                }
-                            }
+                                        }
+                                    }
+
+                                    if obj.doors.is_empty() {
+                                        ui.small(
+                                            "Use the Door tool (D) and click a wall in 2D to add a doorway break.",
+                                        );
+                                    } else {
+                                        let obj_default_frame = if global_ov.doors {
+                                            global_wall.door_frame_style
+                                        } else {
+                                            obj.overrides
+                                                .doors
+                                                .map(|o| o.frame_style)
+                                                .unwrap_or(global_wall.door_frame_style)
+                                        };
+                                        let obj_default_lintel = if global_ov.doors {
+                                            global_wall.door_frame_lintel
+                                        } else {
+                                            obj.overrides
+                                                .doors
+                                                .map(|o| o.lintel)
+                                                .unwrap_or(global_wall.door_frame_lintel)
+                                        };
+                                        let mut del_door_idx: Option<usize> = None;
+                                        for (di, door) in obj.doors.iter_mut().enumerate() {
+                                            egui::Frame::none()
+                                                .fill(list_pal.list_bg)
+                                                .stroke(egui::Stroke::new(1.0_f32, door_border))
+                                                .rounding(egui::Rounding::same(5.0))
+                                                .inner_margin(egui::Margin::symmetric(7.0, 5.0))
+                                                .outer_margin(egui::Margin::symmetric(0.0, 2.5))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.colored_label(
+                                                            door_accent,
+                                                            egui::RichText::new(format!(
+                                                                "D{}",
+                                                                di + 1
+                                                            ))
+                                                            .strong(),
+                                                        );
+                                                        ui.small(format!(
+                                                            "{:.2}\" · {:.1} mm",
+                                                            door.width_squares * sq_in,
+                                                            door.width_squares * sq_mm
+                                                        ));
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if ui
+                                                                    .small_button("×")
+                                                                    .on_hover_text("Remove doorway")
+                                                                    .clicked()
+                                                                {
+                                                                    del_door_idx = Some(di);
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                    egui::Grid::new(("door_grid", door.id))
+                                                        .num_columns(4)
+                                                        .spacing([5.0, 3.0])
+                                                        .show(ui, |ui| {
+                                                            ui.label("Width:");
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut door.width_squares,
+                                                                    )
+                                                                    .range(0.25..=4.0)
+                                                                    .speed(0.05)
+                                                                    .suffix(" sq"),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                obj_changed = true;
+                                                            }
+                                                            ui.label("Pos:");
+                                                            let mut pos_pct = door.t * 100.0;
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut pos_pct,
+                                                                    )
+                                                                    .range(0.0..=100.0)
+                                                                    .speed(0.5)
+                                                                    .fixed_decimals(0)
+                                                                    .suffix("%"),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                door.t = (pos_pct / 100.0)
+                                                                    .clamp(0.0, 1.0);
+                                                                obj_changed = true;
+                                                            }
+                                                        });
+                                                    if !global_ov.doors {
+                                                        let frame_lbl = match door.custom_frame {
+                                                            None => format!(
+                                                                "Default ({})",
+                                                                obj_default_frame.short_label()
+                                                            ),
+                                                            Some(s) => s.short_label().to_string(),
+                                                        };
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label("Frame:");
+                                                            egui::ComboBox::from_id_salt((
+                                                                "door_frame_combo",
+                                                                door.id,
+                                                            ))
+                                                            .width(112.0)
+                                                            .selected_text(frame_lbl)
+                                                            .show_ui(ui, |ui| {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut door.custom_frame,
+                                                                        None,
+                                                                        format!(
+                                                                            "Default ({})",
+                                                                            obj_default_frame
+                                                                                .short_label()
+                                                                        ),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    door.custom_lintel = None;
+                                                                    obj_changed = true;
+                                                                }
+                                                                for style in DoorFrameStyle::ALL {
+                                                                    if ui
+                                                                        .selectable_value(
+                                                                            &mut door.custom_frame,
+                                                                            Some(style),
+                                                                            style.label(),
+                                                                        )
+                                                                        .changed()
+                                                                    {
+                                                                        obj_changed = true;
+                                                                    }
+                                                                }
+                                                            });
+                                                            let eff_frame = door
+                                                                .custom_frame
+                                                                .unwrap_or(obj_default_frame);
+                                                            if eff_frame != DoorFrameStyle::None {
+                                                                let mut lintel_val = door
+                                                                    .custom_lintel
+                                                                    .unwrap_or(obj_default_lintel);
+                                                                if ui
+                                                                    .checkbox(
+                                                                        &mut lintel_val,
+                                                                        "Beam/Arch",
+                                                                    )
+                                                                    .on_hover_text(
+                                                                        eff_frame.lintel_label(),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    door.custom_lintel =
+                                                                        Some(lintel_val);
+                                                                    obj_changed = true;
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                });
+                                        }
+                                        if let Some(di) = del_door_idx {
+                                            obj.doors.remove(di);
+                                            obj_changed = true;
+                                        }
+                                    }
+                                },
+                            );
                         } else if !obj.doors.is_empty() {
                             ui.add_space(6.0);
                             ui.small(
@@ -2871,154 +3977,63 @@ impl eframe::App for DungeonWallsApp {
                         if obj.supports_doors() {
                             let win_accent = egui::Color32::from_rgb(110, 212, 248);
                             let win_border = blend_rgb(list_pal.list_stroke, win_accent, 0.35);
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.colored_label(win_accent, "■");
-                                ui.strong("Windows");
-                                if !obj.windows.is_empty() {
-                                    ui.small(format!("({})", obj.windows.len()));
-                                }
-                            });
-                            if obj.windows.is_empty() {
-                                ui.small(
-                                    "Use the Window tool (W) and click a wall in 2D to add a window cutout.",
-                                );
+                            let wins_badge = if global_ov.windows {
+                                Some(("Locked Global", lock_col))
+                            } else if !obj.windows.is_empty() {
+                                Some(("Openings", win_accent))
+                            } else if obj.overrides.windows.is_some() {
+                                Some(("Custom", custom_col))
                             } else {
-                                let mut del_win_idx: Option<usize> = None;
-                                let sq_in = self.scene.grid.square_size_in;
-                                for (wi, win) in obj.windows.iter_mut().enumerate() {
-                                    egui::Frame::none()
-                                        .fill(list_pal.list_bg)
-                                        .stroke(egui::Stroke::new(1.0_f32, win_border))
-                                        .rounding(egui::Rounding::same(5.0))
-                                        .inner_margin(egui::Margin::symmetric(7.0, 5.0))
-                                        .outer_margin(egui::Margin::symmetric(0.0, 2.5))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.colored_label(
-                                                    win_accent,
-                                                    egui::RichText::new(format!("W{}", wi + 1))
-                                                        .strong(),
-                                                );
-                                                ui.small(format!(
-                                                    "{:.2}\" × {:.0} mm",
-                                                    win.width_squares * sq_in,
-                                                    win.height_mm
-                                                ));
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if ui
-                                                            .small_button("×")
-                                                            .on_hover_text("Remove window")
-                                                            .clicked()
-                                                        {
-                                                            del_win_idx = Some(wi);
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                            egui::Grid::new(("win_grid", win.id))
-                                                .num_columns(4)
-                                                .spacing([5.0, 3.0])
-                                                .show(ui, |ui| {
-                                                    ui.label("Width:");
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(
-                                                                &mut win.width_squares,
-                                                            )
-                                                            .range(0.25..=4.0)
-                                                            .speed(0.05)
-                                                            .suffix(" sq"),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        obj_changed = true;
-                                                    }
-                                                    ui.label("Pos:");
-                                                    let mut pos_pct = win.t * 100.0;
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(&mut pos_pct)
-                                                                .range(0.0..=100.0)
-                                                                .speed(0.5)
-                                                                .fixed_decimals(0)
-                                                                .suffix("%"),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        win.t = (pos_pct / 100.0).clamp(0.0, 1.0);
-                                                        obj_changed = true;
-                                                    }
-                                                    ui.end_row();
-                                                    ui.label("Height:");
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(
-                                                                &mut win.height_mm,
-                                                            )
-                                                            .range(4.0..=60.0)
-                                                            .speed(0.5)
-                                                            .suffix(" mm"),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        obj_changed = true;
-                                                    }
-                                                    ui.label("Sill:");
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(
-                                                                &mut win.sill_height_mm,
-                                                            )
-                                                            .range(2.0..=60.0)
-                                                            .speed(0.5)
-                                                            .suffix(" mm"),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        obj_changed = true;
-                                                    }
-                                                });
-                                            let scene_default_win =
-                                                self.scene.wall.window_frame_style;
-                                            let wframe_lbl = match win.custom_frame {
-                                                None => format!(
-                                                    "Default ({})",
-                                                    scene_default_win.short_label()
-                                                ),
-                                                Some(s) => s.short_label().to_string(),
-                                            };
-                                            ui.horizontal(|ui| {
-                                                ui.label("Frame:");
-                                                egui::ComboBox::from_id_salt((
-                                                    "window_frame_combo",
-                                                    win.id,
+                                None
+                            };
+                            let obj_id_wins = obj.id;
+                            submenu_card(
+                                ui,
+                                ("obj_windows_menu", obj_id_wins),
+                                &format!("Windows ({})", obj.windows.len()),
+                                wins_badge,
+                                !obj.windows.is_empty(),
+                                &list_pal,
+                                |ui| {
+                                    if global_ov.windows {
+                                        ui.small(format!(
+                                            "Window Style: {} · {} (Controlled globally)",
+                                            global_wall.window_frame_style.short_label(),
+                                            global_wall.window_shape.short_label()
+                                        ));
+                                    } else {
+                                        let mut use_global_win = obj.overrides.windows.is_none();
+                                        if ui
+                                            .checkbox(
+                                                &mut use_global_win,
+                                                "Use Global Window Settings",
+                                            )
+                                            .changed()
+                                        {
+                                            obj.overrides.windows = if use_global_win {
+                                                None
+                                            } else {
+                                                Some(WindowSettingsOverride::from_wall(
+                                                    &global_wall,
                                                 ))
-                                                .width(134.0)
-                                                .selected_text(wframe_lbl)
+                                            };
+                                            obj_changed = true;
+                                        }
+                                        if let Some(w_ov) = &mut obj.overrides.windows {
+                                            ui.horizontal(|ui| {
+                                                ui.label("Default Frame:");
+                                                egui::ComboBox::from_id_salt((
+                                                    "obj_win_frame_default",
+                                                    obj_id_wins,
+                                                ))
+                                                .width(114.0)
+                                                .selected_text(w_ov.frame_style.short_label())
                                                 .show_ui(ui, |ui| {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut win.custom_frame,
-                                                            None,
-                                                            format!(
-                                                                "Scene Default ({})",
-                                                                scene_default_win.short_label()
-                                                            ),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        obj_changed = true;
-                                                    }
                                                     for style in WindowFrameStyle::ALL {
                                                         if ui
                                                             .selectable_value(
-                                                                &mut win.custom_frame,
-                                                                Some(style),
+                                                                &mut w_ov.frame_style,
+                                                                style,
                                                                 style.label(),
                                                             )
                                                             .changed()
@@ -3028,13 +4043,256 @@ impl eframe::App for DungeonWallsApp {
                                                     }
                                                 });
                                             });
-                                        });
-                                }
-                                if let Some(wi) = del_win_idx {
-                                    obj.windows.remove(wi);
-                                    obj_changed = true;
-                                }
-                            }
+                                            ui.horizontal(|ui| {
+                                                ui.label("Default Shape:");
+                                                egui::ComboBox::from_id_salt((
+                                                    "obj_win_shape_default",
+                                                    obj_id_wins,
+                                                ))
+                                                .width(114.0)
+                                                .selected_text(w_ov.shape.short_label())
+                                                .show_ui(ui, |ui| {
+                                                    for sh in WindowShape::ALL {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut w_ov.shape,
+                                                                sh,
+                                                                sh.label(),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            obj_changed = true;
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    }
+
+                                    if obj.windows.is_empty() {
+                                        ui.small(
+                                            "Use the Window tool (W) and click a wall in 2D to add a window cutout.",
+                                        );
+                                    } else {
+                                        let obj_default_win = if global_ov.windows {
+                                            global_wall.window_frame_style
+                                        } else {
+                                            obj.overrides
+                                                .windows
+                                                .map(|o| o.frame_style)
+                                                .unwrap_or(global_wall.window_frame_style)
+                                        };
+                                        let obj_default_shape = if global_ov.windows {
+                                            global_wall.window_shape
+                                        } else {
+                                            obj.overrides
+                                                .windows
+                                                .map(|o| o.shape)
+                                                .unwrap_or(global_wall.window_shape)
+                                        };
+                                        let mut del_win_idx: Option<usize> = None;
+                                        for (wi, win) in obj.windows.iter_mut().enumerate() {
+                                            egui::Frame::none()
+                                                .fill(list_pal.list_bg)
+                                                .stroke(egui::Stroke::new(1.0_f32, win_border))
+                                                .rounding(egui::Rounding::same(5.0))
+                                                .inner_margin(egui::Margin::symmetric(7.0, 5.0))
+                                                .outer_margin(egui::Margin::symmetric(0.0, 2.5))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.colored_label(
+                                                            win_accent,
+                                                            egui::RichText::new(format!(
+                                                                "W{}",
+                                                                wi + 1
+                                                            ))
+                                                            .strong(),
+                                                        );
+                                                        ui.small(format!(
+                                                            "{:.2}\" × {:.0} mm",
+                                                            win.width_squares * sq_in,
+                                                            win.height_mm
+                                                        ));
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if ui
+                                                                    .small_button("×")
+                                                                    .on_hover_text("Remove window")
+                                                                    .clicked()
+                                                                {
+                                                                    del_win_idx = Some(wi);
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                    egui::Grid::new(("win_grid", win.id))
+                                                        .num_columns(4)
+                                                        .spacing([5.0, 3.0])
+                                                        .show(ui, |ui| {
+                                                            ui.label("Width:");
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut win.width_squares,
+                                                                    )
+                                                                    .range(0.25..=4.0)
+                                                                    .speed(0.05)
+                                                                    .suffix(" sq"),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                obj_changed = true;
+                                                            }
+                                                            ui.label("Pos:");
+                                                            let mut pos_pct = win.t * 100.0;
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut pos_pct,
+                                                                    )
+                                                                    .range(0.0..=100.0)
+                                                                    .speed(0.5)
+                                                                    .fixed_decimals(0)
+                                                                    .suffix("%"),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                win.t = (pos_pct / 100.0)
+                                                                    .clamp(0.0, 1.0);
+                                                                obj_changed = true;
+                                                            }
+                                                            ui.end_row();
+                                                            ui.label("Height:");
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut win.height_mm,
+                                                                    )
+                                                                    .range(4.0..=60.0)
+                                                                    .speed(0.5)
+                                                                    .suffix(" mm"),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                obj_changed = true;
+                                                            }
+                                                            ui.label("Sill:");
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut win.sill_height_mm,
+                                                                    )
+                                                                    .range(2.0..=60.0)
+                                                                    .speed(0.5)
+                                                                    .suffix(" mm"),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                obj_changed = true;
+                                                            }
+                                                        });
+                                                    if !global_ov.windows {
+                                                        let wframe_lbl = match win.custom_frame {
+                                                            None => format!(
+                                                                "Default ({})",
+                                                                obj_default_win.short_label()
+                                                            ),
+                                                            Some(s) => s.short_label().to_string(),
+                                                        };
+                                                        ui.horizontal(|ui| {
+                                                            ui.label("Frame:");
+                                                            egui::ComboBox::from_id_salt((
+                                                                "window_frame_combo",
+                                                                win.id,
+                                                            ))
+                                                            .width(126.0)
+                                                            .selected_text(wframe_lbl)
+                                                            .show_ui(ui, |ui| {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut win.custom_frame,
+                                                                        None,
+                                                                        format!(
+                                                                            "Default ({})",
+                                                                            obj_default_win
+                                                                                .short_label()
+                                                                        ),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    obj_changed = true;
+                                                                }
+                                                                for style in WindowFrameStyle::ALL {
+                                                                    if ui
+                                                                        .selectable_value(
+                                                                            &mut win.custom_frame,
+                                                                            Some(style),
+                                                                            style.label(),
+                                                                        )
+                                                                        .changed()
+                                                                    {
+                                                                        obj_changed = true;
+                                                                    }
+                                                                }
+                                                            });
+                                                        });
+                                                        let wshape_lbl = match win.custom_shape {
+                                                            None => format!(
+                                                                "Default ({})",
+                                                                obj_default_shape.short_label()
+                                                            ),
+                                                            Some(s) => s.short_label().to_string(),
+                                                        };
+                                                        ui.horizontal(|ui| {
+                                                            ui.label("Shape:");
+                                                            egui::ComboBox::from_id_salt((
+                                                                "window_shape_combo",
+                                                                win.id,
+                                                            ))
+                                                            .width(126.0)
+                                                            .selected_text(wshape_lbl)
+                                                            .show_ui(ui, |ui| {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut win.custom_shape,
+                                                                        None,
+                                                                        format!(
+                                                                            "Default ({})",
+                                                                            obj_default_shape
+                                                                                .short_label()
+                                                                        ),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    obj_changed = true;
+                                                                }
+                                                                for sh in WindowShape::ALL {
+                                                                    if ui
+                                                                        .selectable_value(
+                                                                            &mut win.custom_shape,
+                                                                            Some(sh),
+                                                                            sh.label(),
+                                                                        )
+                                                                        .changed()
+                                                                    {
+                                                                        obj_changed = true;
+                                                                    }
+                                                                }
+                                                            });
+                                                        });
+                                                    }
+                                                });
+                                        }
+                                        if let Some(wi) = del_win_idx {
+                                            obj.windows.remove(wi);
+                                            obj_changed = true;
+                                        }
+                                    }
+                                },
+                            );
                         } else if !obj.windows.is_empty() {
                             ui.add_space(6.0);
                             ui.small(
@@ -3158,6 +4416,43 @@ impl eframe::App for DungeonWallsApp {
 // ---------------------------------------------------------------------------
 // Cross-platform File Open & Save Helpers (Native Desktop + WebAssembly)
 // ---------------------------------------------------------------------------
+
+fn submenu_card(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    title: &str,
+    badge: Option<(&str, egui::Color32)>,
+    default_open: bool,
+    pal: &ThemePalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::none()
+        .fill(pal.list_bg)
+        .stroke(egui::Stroke::new(1.0_f32, pal.list_stroke))
+        .rounding(egui::Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+        .outer_margin(egui::Margin::symmetric(0.0, 2.5))
+        .show(ui, |ui| {
+            let id = ui.make_persistent_id(id_salt);
+            egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                default_open,
+            )
+            .show_header(ui, |ui| {
+                ui.label(egui::RichText::new(title).strong());
+                if let Some((lbl, col)) = badge {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.colored_label(col, egui::RichText::new(lbl).small().strong());
+                    });
+                }
+            })
+            .body(|ui| {
+                ui.add_space(3.0);
+                add_contents(ui);
+            });
+        });
+}
 
 fn blend_rgb(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     let [ar, ag, ab, aa] = a.to_srgba_unmultiplied();

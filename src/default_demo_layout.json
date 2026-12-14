@@ -1,0 +1,409 @@
+{
+  "grid": {
+    "width_squares": 9.75,
+    "height_squares": 8.25,
+    "square_size_in": 1.0,
+    "snap_increment": 0.25
+  },
+  "wall": {
+    "thickness_mm": 6.25,
+    "height_mm": 51.0,
+    "top_style": "Flat",
+    "jagged_amplitude_mm": 6.0,
+    "jagged_frequency": 1.0,
+    "dome_height_mm": 15.0,
+    "dome_roundness": 0.5,
+    "door_frame_style": "None",
+    "door_frame_lintel": false,
+    "window_frame_style": "WoodenFrame",
+    "window_shape": "Square"
+  },
+  "texture": {
+    "preset": "WoodPlanks",
+    "custom_name": null,
+    "relief_depth_mm": 1.2,
+    "tile_size_in": 1.0,
+    "invert": false,
+    "contrast": 1.0,
+    "blur_passes": 0,
+    "texture_top": false,
+    "mesh_step_mm": 0.6,
+    "grime_enabled": false,
+    "grime_depth_mm": 0.65,
+    "grime_scale_mm": 16.0,
+    "grime_roughness": 0.55,
+    "grime_wear": 0.35,
+    "grime_base_buildup": 0.45,
+    "grime_seed": 1337
+  },
+  "objects": [
+    {
+      "id": 1,
+      "name": "Guard Room",
+      "visible": true,
+      "kind": {
+        "Rectangle": {
+          "min": [
+            1.0,
+            0.75
+          ],
+          "max": [
+            4.5,
+            4.25
+          ]
+        }
+      },
+      "fill_mode": "Hollow",
+      "custom_height_mm": null,
+      "custom_thickness_mm": null,
+      "custom_top_style": null,
+      "doors": [
+        {
+          "id": 9,
+          "t": 0.125,
+          "width_squares": 1.0,
+          "custom_frame": "WoodenPillars",
+          "custom_lintel": true
+        }
+      ],
+      "windows": [
+        {
+          "id": 10,
+          "t": 0.35714287,
+          "width_squares": 0.75,
+          "height_mm": 18.0,
+          "sill_height_mm": 18.0,
+          "custom_frame": null,
+          "custom_shape": "PointedArch"
+        },
+        {
+          "id": 11,
+          "t": 0.89285713,
+          "width_squares": 0.75,
+          "height_mm": 18.0,
+          "sill_height_mm": 18.0,
+          "custom_frame": null,
+          "custom_shape": "RoundArch"
+        },
+        {
+          "id": 12,
+          "t": 0.6785714,
+          "width_squares": 0.75,
+          "height_mm": 18.0,
+          "sill_height_mm": 18.0,
+          "custom_frame": null,
+          "custom_shape": "Triangular"
+        },
+        {
+          "id": 13,
+          "t": 0.5714286,
+          "width_squares": 0.75,
+          "height_mm": 18.0,
+          "sill_height_mm": 18.0,
+          "custom_frame": null,
+          "custom_shape": null
+        }
+      ],
+      "floor": {
+        "texture": "WoodPlanks",
+        "thickness_mm": 3.5,
+        "relief_depth_mm": 0.85,
+        "tile_size_in": 1.0,
+        "show_grid": true,
+        "grid_depth_mm": 0.75,
+        "grid_width_mm": 1.1
+      },
+      "rocks": {
+        "density": 0.65,
+        "min_size_mm": 5.5,
+        "max_size_mm": 16.0,
+        "max_height_mm": 22.0,
+        "jaggedness": 0.55,
+        "seed": 139
+      }
+    },
+    {
+      "id": 2,
+      "name": "Stone Pillar",
+      "visible": true,
+      "kind": {
+        "Circle": {
+          "center": [
+            6.5,
+            1.5
+          ],
+          "radius": 0.75,
+          "segments": 32
+        }
+      },
+      "fill_mode": "Filled",
+      "custom_height_mm": null,
+      "custom_thickness_mm": null,
+      "custom_top_style": "Jagged",
+      "doors": [],
+      "windows": [],
+      "floor": null,
+      "rocks": {
+        "density": 0.65,
+        "min_size_mm": 5.5,
+        "max_size_mm": 16.0,
+        "max_height_mm": 22.0,
+        "jaggedness": 0.55,
+        "seed": 236
+      }
+    },
+    {
+      "id": 5,
+      "name": "Wall Line 3",
+      "visible": true,
+      "kind": {
+        "StraightPolyline": {
+          "points": [
+            [
+              1.0,
+              5.5
+            ],
+            [
+              2.0,
+              7.5
+            ],
+            [
+              3.0,
+              5.5
+            ],
+            [
+              4.0,
+              6.5
+            ],
+            [
+              5.0,
+              6.5
+            ]
+          ],
+          "closed": false
+        }
+      },
+      "fill_mode": "Hollow",
+      "custom_height_mm": null,
+      "custom_thickness_mm": null,
+      "custom_top_style": null,
+      "doors": [
+        {
+          "id": 17,
+          "t": 0.47194815,
+          "width_squares": 1.0,
+          "custom_frame": "CavePillars",
+          "custom_lintel": true
+        }
+      ],
+      "windows": [],
+      "floor": null,
+      "rocks": {
+        "density": 0.65,
+        "min_size_mm": 5.5,
+        "max_size_mm": 16.0,
+        "max_height_mm": 22.0,
+        "jaggedness": 0.55,
+        "seed": 527
+      }
+    },
+    {
+      "id": 6,
+      "name": "Freehand Wall 4",
+      "visible": true,
+      "kind": {
+        "FreehandSquiggle": {
+          "points": [
+            [
+              8.0,
+              7.25
+            ],
+            [
+              7.565485,
+              7.3733416
+            ],
+            [
+              7.131872,
+              7.387107
+            ],
+            [
+              6.966687,
+              7.3320456
+            ],
+            [
+              6.794619,
+              7.139329
+            ],
+            [
+              6.794619,
+              6.7194824
+            ],
+            [
+              7.2901754,
+              5.735252
+            ],
+            [
+              7.3658857,
+              5.1983986
+            ],
+            [
+              7.1938176,
+              5.0263305
+            ],
+            [
+              6.3265934,
+              5.0745096
+            ],
+            [
+              5.7622094,
+              4.8955584
+            ],
+            [
+              5.6107893,
+              4.702842
+            ],
+            [
+              5.5901413,
+              4.448181
+            ],
+            [
+              6.0,
+              4.0
+            ]
+          ],
+          "closed": false,
+          "smooth_passes": 2,
+          "snap_points": false
+        }
+      },
+      "fill_mode": "Hollow",
+      "custom_height_mm": null,
+      "custom_thickness_mm": null,
+      "custom_top_style": null,
+      "doors": [],
+      "windows": [
+        {
+          "id": 14,
+          "t": 0.7003564,
+          "width_squares": 0.75,
+          "height_mm": 18.0,
+          "sill_height_mm": 18.0,
+          "custom_frame": null,
+          "custom_shape": null
+        },
+        {
+          "id": 15,
+          "t": 0.37077692,
+          "width_squares": 0.75,
+          "height_mm": 18.0,
+          "sill_height_mm": 18.0,
+          "custom_frame": null,
+          "custom_shape": null
+        }
+      ],
+      "floor": null,
+      "rocks": {
+        "density": 0.65,
+        "min_size_mm": 5.5,
+        "max_size_mm": 16.0,
+        "max_height_mm": 22.0,
+        "jaggedness": 0.55,
+        "seed": 624
+      }
+    },
+    {
+      "id": 8,
+      "name": "7-Gon 6",
+      "visible": true,
+      "kind": {
+        "Polygon": {
+          "points": [
+            [
+              8.0,
+              2.25
+            ],
+            [
+              8.781832,
+              2.6265101
+            ],
+            [
+              8.974928,
+              3.4725208
+            ],
+            [
+              8.433884,
+              4.150969
+            ],
+            [
+              7.5661163,
+              4.150969
+            ],
+            [
+              7.025072,
+              3.472521
+            ],
+            [
+              7.2181687,
+              2.6265101
+            ]
+          ],
+          "regular_info": {
+            "center": [
+              8.0,
+              3.25
+            ],
+            "radius": 1.0,
+            "sides": 7,
+            "rotation_rad": -1.5707964
+          }
+        }
+      },
+      "fill_mode": "Hollow",
+      "custom_height_mm": null,
+      "custom_thickness_mm": null,
+      "custom_top_style": null,
+      "doors": [],
+      "windows": [
+        {
+          "id": 16,
+          "t": 0.08231302,
+          "width_squares": 0.75,
+          "height_mm": 18.0,
+          "sill_height_mm": 18.0,
+          "custom_frame": null,
+          "custom_shape": null
+        }
+      ],
+      "floor": null,
+      "rocks": {
+        "density": 0.65,
+        "min_size_mm": 5.5,
+        "max_size_mm": 16.0,
+        "max_height_mm": 22.0,
+        "jaggedness": 0.55,
+        "seed": 818
+      }
+    }
+  ],
+  "next_id": 18,
+  "wall_color": [
+    0.55,
+    0.53,
+    0.63
+  ],
+  "top_color": [
+    0.43999997,
+    0.39000002,
+    0.62
+  ],
+  "reference_image": {
+    "name": null,
+    "visible": true,
+    "show_in_2d": true,
+    "show_in_3d": true,
+    "opacity": 0.55,
+    "width_squares": 8.0,
+    "offset_x": 0.0,
+    "offset_y": 0.0
+  }
+}

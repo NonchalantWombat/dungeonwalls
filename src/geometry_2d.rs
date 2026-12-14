@@ -60,25 +60,32 @@ pub fn collect_wall_priority_footprints(
     scene: &SceneConfig,
     exclude_obj_id: u64,
 ) -> Vec<Footprint2D> {
+    let target_floor = scene
+        .objects
+        .iter()
+        .find(|o| o.id == exclude_obj_id)
+        .map(|o| o.floor_level)
+        .unwrap_or(0);
     let mut out = Vec::new();
     for other in &scene.objects {
-        if !other.visible || other.id == exclude_obj_id || other.is_rocks() {
+        if !scene.is_object_active_in_scene(other) || other.id == exclude_obj_id || other.is_rocks()
+        {
             continue;
         }
-        out.extend(build_shape_footprints(other, &scene.grid, &scene.wall));
-        for ws in build_window_spans_mm(other, &scene.grid, &scene.wall) {
+        if other.floor_level != target_floor && !scene.object_reaches_floor(other, target_floor) {
+            continue;
+        }
+        let wall_t = other.effective_thickness_mm(scene).max(1.0);
+        out.extend(build_shape_footprints_with_thickness(other, &scene.grid, wall_t));
+        for ws in build_window_spans_with_thickness(other, &scene.grid, wall_t) {
             out.push(ws.footprint);
         }
 
-        let wall_t = other
-            .custom_thickness_mm
-            .unwrap_or(scene.wall.thickness_mm)
-            .max(1.0);
         let half_w = (wall_t * 0.56).clamp(2.8, 7.5);
         let half_d = wall_t * 0.5 + (wall_t * 0.28).clamp(1.6, 4.5);
         for (door_idx, jamb) in compute_door_jambs_mm(other, &scene.grid) {
             let door = &other.doors[door_idx];
-            if door.effective_frame(&scene.wall) == DoorFrameStyle::None {
+            if other.effective_door_frame(door, scene) == DoorFrameStyle::None {
                 continue;
             }
             for (pos, into) in [
@@ -799,16 +806,26 @@ pub fn split_centerline_by_openings(
     result
 }
 
+#[allow(dead_code)]
 pub fn build_window_spans_mm(
     obj: &VectorObject,
     grid: &GridConfig,
     wall: &WallConfig,
 ) -> Vec<WindowSpan2D> {
+    let thickness = obj.custom_thickness_mm.unwrap_or(wall.thickness_mm);
+    build_window_spans_with_thickness(obj, grid, thickness)
+}
+
+pub fn build_window_spans_with_thickness(
+    obj: &VectorObject,
+    grid: &GridConfig,
+    thickness_mm: f32,
+) -> Vec<WindowSpan2D> {
     if !obj.supports_doors() || obj.windows.is_empty() {
         return Vec::new();
     }
     let square_mm = grid.square_size_mm();
-    let thickness = obj.custom_thickness_mm.unwrap_or(wall.thickness_mm).max(0.5);
+    let thickness = thickness_mm.max(0.5);
     let half_t_win = (thickness * 0.5 - 0.03).max(0.2);
 
     let (raw_pts, closed_flag, is_freehand) = shape_centerline_points_mm(&obj.kind, square_mm);
@@ -1015,13 +1032,23 @@ pub fn build_floor_footprint_mm(obj: &VectorObject, grid: &GridConfig) -> Option
     })
 }
 
+#[allow(dead_code)]
 pub fn build_shape_footprints(
     obj: &VectorObject,
     grid: &GridConfig,
     wall: &WallConfig,
 ) -> Vec<Footprint2D> {
+    let thickness = obj.custom_thickness_mm.unwrap_or(wall.thickness_mm);
+    build_shape_footprints_with_thickness(obj, grid, thickness)
+}
+
+pub fn build_shape_footprints_with_thickness(
+    obj: &VectorObject,
+    grid: &GridConfig,
+    thickness_mm: f32,
+) -> Vec<Footprint2D> {
     let square_mm = grid.square_size_mm();
-    let thickness = obj.custom_thickness_mm.unwrap_or(wall.thickness_mm).max(0.5);
+    let thickness = thickness_mm.max(0.5);
     let half_t = thickness * 0.5;
 
     let (raw_pts, closed_flag, is_freehand) = shape_centerline_points_mm(&obj.kind, square_mm);

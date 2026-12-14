@@ -52,10 +52,11 @@ pub enum DrawTool {
     Circle,
     Polygon,
     Door,
+    Window,
 }
 
 impl DrawTool {
-    pub const ALL: [DrawTool; 7] = [
+    pub const ALL: [DrawTool; 8] = [
         DrawTool::Select,
         DrawTool::StraightLine,
         DrawTool::Freehand,
@@ -63,6 +64,7 @@ impl DrawTool {
         DrawTool::Circle,
         DrawTool::Polygon,
         DrawTool::Door,
+        DrawTool::Window,
     ];
 
     pub fn label(self) -> &'static str {
@@ -74,6 +76,7 @@ impl DrawTool {
             DrawTool::Circle => "Circle",
             DrawTool::Polygon => "Polygon",
             DrawTool::Door => "Door",
+            DrawTool::Window => "Window",
         }
     }
 
@@ -86,6 +89,7 @@ impl DrawTool {
             DrawTool::Circle => "Press center and drag radius to draw a circle (C)",
             DrawTool::Polygon => "Click vertices (or drag regular polygon) to draw an enclosed polygon (P)",
             DrawTool::Door => "Click any non-filled wall to add a doorway break; right-click a door to remove it (D)",
+            DrawTool::Window => "Click any non-filled wall to add a window cutout; right-click a window to remove it (W)",
         }
     }
 }
@@ -106,6 +110,7 @@ impl Default for PolygonToolMode {
 pub enum FillMode {
     Hollow,
     Filled,
+    Rocks,
 }
 
 impl FillMode {
@@ -113,6 +118,7 @@ impl FillMode {
         match self {
             FillMode::Hollow => "Hollow",
             FillMode::Filled => "Filled",
+            FillMode::Rocks => "Rocks",
         }
     }
 
@@ -120,11 +126,12 @@ impl FillMode {
         match self {
             FillMode::Hollow => "H",
             FillMode::Filled => "F",
+            FillMode::Rocks => "R",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PresetTexture {
     None,
     StoneBrick,
@@ -258,6 +265,46 @@ impl DoorFrameStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WindowFrameStyle {
+    None,
+    #[default]
+    WoodenFrame,
+    WoodenMullions,
+    StoneFrame,
+    DungeonBars,
+}
+
+impl WindowFrameStyle {
+    pub const ALL: [WindowFrameStyle; 5] = [
+        WindowFrameStyle::None,
+        WindowFrameStyle::WoodenFrame,
+        WindowFrameStyle::WoodenMullions,
+        WindowFrameStyle::StoneFrame,
+        WindowFrameStyle::DungeonBars,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WindowFrameStyle::None => "None (Open Cutout)",
+            WindowFrameStyle::WoodenFrame => "Wooden Frame",
+            WindowFrameStyle::WoodenMullions => "Wooden Mullions",
+            WindowFrameStyle::StoneFrame => "Stone Frame",
+            WindowFrameStyle::DungeonBars => "Stone + Iron Bars",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            WindowFrameStyle::None => "None",
+            WindowFrameStyle::WoodenFrame => "Wooden",
+            WindowFrameStyle::WoodenMullions => "Wood + Cross",
+            WindowFrameStyle::StoneFrame => "Stone",
+            WindowFrameStyle::DungeonBars => "Iron Bars",
+        }
+    }
+}
+
 fn default_jagged_amp() -> f32 {
     6.0
 }
@@ -289,6 +336,8 @@ pub struct WallConfig {
     pub door_frame_style: DoorFrameStyle,
     #[serde(default)]
     pub door_frame_lintel: bool,
+    #[serde(default)]
+    pub window_frame_style: WindowFrameStyle,
 }
 
 impl Default for WallConfig {
@@ -303,6 +352,7 @@ impl Default for WallConfig {
             dome_roundness: default_dome_roundness(),
             door_frame_style: DoorFrameStyle::None,
             door_frame_lintel: false,
+            window_frame_style: WindowFrameStyle::default(),
         }
     }
 }
@@ -498,6 +548,192 @@ impl WallDoor {
     }
 }
 
+fn default_window_height_mm() -> f32 {
+    18.0
+}
+fn default_window_sill_mm() -> f32 {
+    18.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WallWindow {
+    pub id: u64,
+    /// Normalized position along the object's centerline perimeter in [0.0, 1.0].
+    pub t: f32,
+    /// Opening width in grid squares (e.g. 0.75 = 0.75" = 19.05 mm).
+    pub width_squares: f32,
+    /// Clear opening height in mm.
+    #[serde(default = "default_window_height_mm")]
+    pub height_mm: f32,
+    /// Bottom sill elevation above Z=0 in mm.
+    #[serde(default = "default_window_sill_mm")]
+    pub sill_height_mm: f32,
+    #[serde(default)]
+    pub custom_frame: Option<WindowFrameStyle>,
+}
+
+impl WallWindow {
+    pub fn new(
+        id: u64,
+        t: f32,
+        width_squares: f32,
+        height_mm: f32,
+        sill_height_mm: f32,
+    ) -> Self {
+        Self {
+            id,
+            t,
+            width_squares,
+            height_mm,
+            sill_height_mm,
+            custom_frame: None,
+        }
+    }
+
+    pub fn effective_frame(&self, wall: &WallConfig) -> WindowFrameStyle {
+        self.custom_frame.unwrap_or(wall.window_frame_style)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FloorTexture {
+    None,
+    #[default]
+    Cobblestone,
+    WoodPlanks,
+    Flagstone,
+    CaveRock,
+}
+
+impl FloorTexture {
+    pub const ALL: [FloorTexture; 5] = [
+        FloorTexture::None,
+        FloorTexture::Cobblestone,
+        FloorTexture::WoodPlanks,
+        FloorTexture::Flagstone,
+        FloorTexture::CaveRock,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FloorTexture::None => "None (Smooth)",
+            FloorTexture::Cobblestone => "Cobblestone",
+            FloorTexture::WoodPlanks => "Wood Planks",
+            FloorTexture::Flagstone => "Flagstone",
+            FloorTexture::CaveRock => "Cave Rock",
+        }
+    }
+
+    pub fn to_preset(self) -> PresetTexture {
+        match self {
+            FloorTexture::None => PresetTexture::None,
+            FloorTexture::Cobblestone => PresetTexture::Cobblestone,
+            FloorTexture::WoodPlanks => PresetTexture::WoodPlanks,
+            FloorTexture::Flagstone => PresetTexture::StoneBrick,
+            FloorTexture::CaveRock => PresetTexture::CaveRock,
+        }
+    }
+}
+
+fn default_floor_thickness_mm() -> f32 {
+    3.5
+}
+fn default_floor_relief_mm() -> f32 {
+    0.85
+}
+fn default_floor_tile_in() -> f32 {
+    1.0
+}
+fn default_floor_show_grid() -> bool {
+    true
+}
+fn default_floor_grid_depth_mm() -> f32 {
+    0.75
+}
+fn default_floor_grid_width_mm() -> f32 {
+    1.1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FloorConfig {
+    #[serde(default)]
+    pub texture: FloorTexture,
+    #[serde(default = "default_floor_thickness_mm")]
+    pub thickness_mm: f32,
+    #[serde(default = "default_floor_relief_mm")]
+    pub relief_depth_mm: f32,
+    #[serde(default = "default_floor_tile_in")]
+    pub tile_size_in: f32,
+    #[serde(default = "default_floor_show_grid")]
+    pub show_grid: bool,
+    #[serde(default = "default_floor_grid_depth_mm")]
+    pub grid_depth_mm: f32,
+    #[serde(default = "default_floor_grid_width_mm")]
+    pub grid_width_mm: f32,
+}
+
+impl Default for FloorConfig {
+    fn default() -> Self {
+        Self {
+            texture: FloorTexture::default(),
+            thickness_mm: default_floor_thickness_mm(),
+            relief_depth_mm: default_floor_relief_mm(),
+            tile_size_in: default_floor_tile_in(),
+            show_grid: default_floor_show_grid(),
+            grid_depth_mm: default_floor_grid_depth_mm(),
+            grid_width_mm: default_floor_grid_width_mm(),
+        }
+    }
+}
+
+fn default_rocks_density() -> f32 {
+    0.65
+}
+fn default_rocks_min_size_mm() -> f32 {
+    5.5
+}
+fn default_rocks_max_size_mm() -> f32 {
+    16.0
+}
+fn default_rocks_max_height_mm() -> f32 {
+    22.0
+}
+fn default_rocks_jaggedness() -> f32 {
+    0.55
+}
+fn default_rocks_seed() -> u32 {
+    42
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RocksConfig {
+    #[serde(default = "default_rocks_density")]
+    pub density: f32,
+    #[serde(default = "default_rocks_min_size_mm")]
+    pub min_size_mm: f32,
+    #[serde(default = "default_rocks_max_size_mm")]
+    pub max_size_mm: f32,
+    #[serde(default = "default_rocks_max_height_mm")]
+    pub max_height_mm: f32,
+    #[serde(default = "default_rocks_jaggedness")]
+    pub jaggedness: f32,
+    #[serde(default = "default_rocks_seed")]
+    pub seed: u32,
+}
+
+impl Default for RocksConfig {
+    fn default() -> Self {
+        Self {
+            density: default_rocks_density(),
+            min_size_mm: default_rocks_min_size_mm(),
+            max_size_mm: default_rocks_max_size_mm(),
+            max_height_mm: default_rocks_max_height_mm(),
+            jaggedness: default_rocks_jaggedness(),
+            seed: default_rocks_seed(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VectorObject {
     pub id: u64,
@@ -511,11 +747,25 @@ pub struct VectorObject {
     pub custom_top_style: Option<TopStyle>,
     #[serde(default)]
     pub doors: Vec<WallDoor>,
+    #[serde(default)]
+    pub windows: Vec<WallWindow>,
+    #[serde(default)]
+    pub floor: Option<FloorConfig>,
+    #[serde(default)]
+    pub rocks: RocksConfig,
 }
 
 impl VectorObject {
     pub fn supports_doors(&self) -> bool {
         !self.kind.is_enclosed() || self.fill_mode == FillMode::Hollow
+    }
+
+    pub fn supports_floor(&self) -> bool {
+        self.kind.is_enclosed() && self.fill_mode == FillMode::Hollow
+    }
+
+    pub fn is_rocks(&self) -> bool {
+        self.kind.is_enclosed() && self.fill_mode == FillMode::Rocks
     }
 
     pub fn effective_top_style(&self, wall: &WallConfig) -> TopStyle {
@@ -633,6 +883,12 @@ impl SceneConfig {
             custom_thickness_mm: None,
             custom_top_style: None,
             doors: Vec::new(),
+            windows: Vec::new(),
+            floor: None,
+            rocks: RocksConfig {
+                seed: (id as u32).wrapping_mul(97).wrapping_add(42),
+                ..RocksConfig::default()
+            },
         });
         id
     }

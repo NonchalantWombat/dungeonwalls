@@ -3,15 +3,15 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 
-use crate::canvas_2d::{Canvas2DAction, Canvas2DState};
+use crate::canvas_2d::{Canvas2DAction, Canvas2DState, WindowToolParams};
 use crate::export_zip::{build_scene_zip, sanitize_filename, StlFormat};
 use crate::geometry_2d::{merge_enclosed_objects, merge_open_lines, snap_scalar};
 use crate::heightmap::{Heightmap, ReferenceImageData};
 use crate::icon::draw_dungeonwalls_icon;
 use crate::mesh_gen::{build_scene_mesh, build_single_object_mesh, WallMesh};
 use crate::model::{
-    DoorFrameStyle, DrawTool, FillMode, PolygonToolMode, PresetTexture, SceneConfig, ShapeKind,
-    TopStyle, ViewMode, MM_PER_INCH,
+    DoorFrameStyle, DrawTool, FillMode, FloorConfig, FloorTexture, PolygonToolMode, PresetTexture,
+    RocksConfig, SceneConfig, ShapeKind, TopStyle, ViewMode, WindowFrameStyle, MM_PER_INCH,
 };
 use crate::stl::{to_ascii_stl, to_binary_stl};
 use crate::theme::{UiTheme, UI_THEME_STORAGE_KEY};
@@ -40,6 +40,9 @@ pub struct DungeonWallsApp {
     active_tool: DrawTool,
     polygon_mode: PolygonToolMode,
     door_width_squares: f32,
+    window_width_squares: f32,
+    window_height_mm: f32,
+    window_sill_mm: f32,
     selected_ids: Vec<u64>,
 
     canvas_2d: Canvas2DState,
@@ -111,6 +114,9 @@ impl DungeonWallsApp {
             active_tool: DrawTool::Select,
             polygon_mode: PolygonToolMode::default(),
             door_width_squares: 1.0,
+            window_width_squares: 0.75,
+            window_height_mm: 18.0,
+            window_sill_mm: 18.0,
             selected_ids: Vec::new(),
             canvas_2d: Canvas2DState::default(),
             camera,
@@ -233,6 +239,8 @@ impl DungeonWallsApp {
                     let custom_h = primary.custom_height_mm;
                     let custom_t = primary.custom_thickness_mm;
                     let custom_top = primary.custom_top_style;
+                    let donor_floor = primary.floor.clone();
+                    let donor_rocks = primary.rocks.clone();
 
                     self.push_undo(self.scene.clone());
                     self.scene
@@ -256,6 +264,9 @@ impl DungeonWallsApp {
                             custom_thickness_mm: custom_t,
                             custom_top_style: custom_top,
                             doors: Vec::new(),
+                            windows: Vec::new(),
+                            floor: donor_floor.clone(),
+                            rocks: donor_rocks.clone(),
                         });
                         self.export_selected_ids.insert(id);
                         new_ids.push(id);
@@ -328,6 +339,9 @@ impl DungeonWallsApp {
                             custom_thickness_mm: custom_t,
                             custom_top_style: custom_top,
                             doors: Vec::new(),
+                            windows: Vec::new(),
+                            floor: None,
+                            rocks: RocksConfig::default(),
                         });
                         self.export_selected_ids.insert(id);
                         new_ids.push(id);
@@ -669,6 +683,9 @@ impl DungeonWallsApp {
                 } else if i.key_pressed(egui::Key::D) {
                     self.active_tool = DrawTool::Door;
                     self.canvas_2d.cancel_draft();
+                } else if i.key_pressed(egui::Key::W) {
+                    self.active_tool = DrawTool::Window;
+                    self.canvas_2d.cancel_draft();
                 } else if i.key_pressed(egui::Key::M) && self.can_merge_selected() {
                     self.perform_merge_selected();
                 } else if (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
@@ -702,6 +719,11 @@ impl DungeonWallsApp {
             self.active_tool,
             self.polygon_mode,
             self.door_width_squares,
+            WindowToolParams {
+                width_squares: self.window_width_squares,
+                height_mm: self.window_height_mm,
+                sill_height_mm: self.window_sill_mm,
+            },
             self.ui_theme,
             &mut sel,
             ref_tex,
@@ -983,6 +1005,48 @@ impl eframe::App for DungeonWallsApp {
                                 self.dirty_mesh = true;
                             }
                         }
+                        if self.active_tool == DrawTool::Window {
+                            ui.separator();
+                            ui.label("Width:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.window_width_squares)
+                                    .range(0.25..=4.0)
+                                    .speed(0.05)
+                                    .suffix(" sq"),
+                            );
+                            ui.label("Height:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.window_height_mm)
+                                    .range(4.0..=60.0)
+                                    .speed(0.5)
+                                    .suffix(" mm"),
+                            );
+                            ui.label("Sill:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.window_sill_mm)
+                                    .range(2.0..=60.0)
+                                    .speed(0.5)
+                                    .suffix(" mm"),
+                            );
+                            ui.label("Frame:");
+                            egui::ComboBox::from_id_salt("toolbar_window_frame")
+                                .width(115.0)
+                                .selected_text(self.scene.wall.window_frame_style.short_label())
+                                .show_ui(ui, |ui| {
+                                    for style in WindowFrameStyle::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.scene.wall.window_frame_style,
+                                                style,
+                                                style.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            self.dirty_mesh = true;
+                                        }
+                                    }
+                                });
+                        }
 
                         ui.separator();
                         let can_merge = self.can_merge_selected();
@@ -1080,7 +1144,6 @@ impl eframe::App for DungeonWallsApp {
                                 self.scene.wall.height_mm,
                             );
                         }
-                        #[cfg(not(target_arch = "wasm32"))]
                         if self.view_mode.shows_3d() {
                             ui.checkbox(&mut self.wireframe, "Wireframe");
                         }
@@ -1549,6 +1612,26 @@ impl eframe::App for DungeonWallsApp {
                         self.dirty_mesh = true;
                     }
 
+                    ui.add_space(6.0);
+                    ui.label("Window Frame (Default)");
+                    egui::ComboBox::from_id_salt("wall_window_frame_combo")
+                        .width(195.0)
+                        .selected_text(self.scene.wall.window_frame_style.label())
+                        .show_ui(ui, |ui| {
+                            for style in WindowFrameStyle::ALL {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.scene.wall.window_frame_style,
+                                        style,
+                                        style.label(),
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+                            }
+                        });
+
                     ui.add_space(10.0);
                     ui.heading("Surface Relief Texture");
                     ui.separator();
@@ -1842,7 +1925,10 @@ impl eframe::App for DungeonWallsApp {
                             .scene
                             .objects
                             .iter()
-                            .any(|o| matches!(o.custom_top_style, Some(TopStyle::Jagged | TopStyle::Domed)))
+                            .any(|o| {
+                                matches!(o.custom_top_style, Some(TopStyle::Jagged | TopStyle::Domed))
+                                    || (o.supports_floor() && o.floor.is_some())
+                            })
                     {
                         ui.label("Mesh Detail Step (mm)");
                         if ui
@@ -1960,7 +2046,11 @@ impl eframe::App for DungeonWallsApp {
                                         toggle_vis_id = Some(obj.id);
                                     }
                                     let badge = if obj.kind.is_enclosed() {
-                                        format!("[{}|{}]", obj.kind.type_tag(), obj.fill_mode.badge())
+                                        if obj.supports_floor() && obj.floor.is_some() {
+                                            format!("[{}|{} +Floor]", obj.kind.type_tag(), obj.fill_mode.badge())
+                                        } else {
+                                            format!("[{}|{}]", obj.kind.type_tag(), obj.fill_mode.badge())
+                                        }
                                     } else {
                                         format!("[{}]", obj.kind.type_tag())
                                     };
@@ -2040,6 +2130,9 @@ impl eframe::App for DungeonWallsApp {
                         for d in &mut copy.doors {
                             d.id = self.scene.alloc_id();
                         }
+                        for w in &mut copy.windows {
+                            w.id = self.scene.alloc_id();
+                        }
                         copy.name = format!("{} Copy", copy.name);
                         let delta = glam::Vec2::splat(0.5);
                         crate::geometry_2d::translate_object(&mut copy, delta);
@@ -2098,13 +2191,16 @@ impl eframe::App for DungeonWallsApp {
                         if obj.kind.is_enclosed() {
                             ui.label("Enclosed Interior Mode:");
                             ui.horizontal(|ui| {
-                                for fm in [FillMode::Hollow, FillMode::Filled] {
+                                for fm in [FillMode::Hollow, FillMode::Filled, FillMode::Rocks] {
                                     let tip = match fm {
                                         FillMode::Hollow => {
                                             "Perimeter walls only, leaving the center open"
                                         }
                                         FillMode::Filled => {
                                             "Solid 3D volume with walls facing outward"
+                                        }
+                                        FillMode::Rocks => {
+                                            "Fill interior with clustered 3D rocks/boulders (yields to intersecting walls)"
                                         }
                                     };
                                     if ui
@@ -2116,6 +2212,328 @@ impl eframe::App for DungeonWallsApp {
                                     }
                                 }
                             });
+
+                            ui.add_space(8.0);
+                            if obj.fill_mode == FillMode::Rocks {
+                                let rocks_accent = egui::Color32::from_rgb(178, 170, 156);
+                                let rocks_border =
+                                    blend_rgb(list_pal.list_stroke, rocks_accent, 0.32);
+                                let rock_id = obj.id;
+                                egui::Frame::none()
+                                    .fill(list_pal.list_bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, rocks_border))
+                                    .rounding(egui::Rounding::same(5.0))
+                                    .inner_margin(egui::Margin::symmetric(7.0, 5.0))
+                                    .outer_margin(egui::Margin::symmetric(0.0, 2.5))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.colored_label(rocks_accent, "◆");
+                                            ui.strong("Rock Cluster");
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button("Randomize")
+                                                        .on_hover_text(
+                                                            "Generate a fresh rock pile layout",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        obj.rocks.seed = obj
+                                                            .rocks
+                                                            .seed
+                                                            .wrapping_mul(1_664_525)
+                                                            .wrapping_add(1_013_904_223)
+                                                            % 100_000;
+                                                        obj_changed = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        egui::Grid::new(("rocks_grid", rock_id))
+                                            .num_columns(4)
+                                            .spacing([5.0, 3.0])
+                                            .show(ui, |ui| {
+                                                ui.label("Density:");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(
+                                                            &mut obj.rocks.density,
+                                                        )
+                                                        .range(0.20..=1.0)
+                                                        .speed(0.02),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Max H:");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(
+                                                            &mut obj.rocks.max_height_mm,
+                                                        )
+                                                        .range(4.0..=80.0)
+                                                        .speed(0.5)
+                                                        .suffix(" mm"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.end_row();
+                                                ui.label("Min R:");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(
+                                                            &mut obj.rocks.min_size_mm,
+                                                        )
+                                                        .range(2.0..=20.0)
+                                                        .speed(0.25)
+                                                        .suffix(" mm"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    if obj.rocks.max_size_mm
+                                                        < obj.rocks.min_size_mm + 0.5
+                                                    {
+                                                        obj.rocks.max_size_mm =
+                                                            obj.rocks.min_size_mm + 0.5;
+                                                    }
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Max R:");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(
+                                                            &mut obj.rocks.max_size_mm,
+                                                        )
+                                                        .range(4.0..=45.0)
+                                                        .speed(0.25)
+                                                        .suffix(" mm"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    if obj.rocks.max_size_mm
+                                                        < obj.rocks.min_size_mm + 0.5
+                                                    {
+                                                        obj.rocks.min_size_mm =
+                                                            (obj.rocks.max_size_mm - 0.5).max(2.0);
+                                                    }
+                                                    obj_changed = true;
+                                                }
+                                                ui.end_row();
+                                                ui.label("Jagged:");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(
+                                                            &mut obj.rocks.jaggedness,
+                                                        )
+                                                        .range(0.10..=1.0)
+                                                        .speed(0.02),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Seed:");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(&mut obj.rocks.seed)
+                                                            .speed(1.0),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                            });
+                                        ui.small(
+                                            "Overlapping walls take priority and clear nearby rocks automatically.",
+                                        );
+                                    });
+                            } else if obj.fill_mode == FillMode::Hollow {
+                                if obj.floor.is_none() {
+                                    if ui
+                                        .button("+ Add Floor Component")
+                                        .on_hover_text(
+                                            "Add a printable textured floor slab with an engraved tabletop grid inside this enclosed shape",
+                                        )
+                                        .clicked()
+                                    {
+                                        obj.floor = Some(FloorConfig::default());
+                                        obj_changed = true;
+                                    }
+                                } else {
+                                    let mut remove_floor = false;
+                                    let sq_in = self.scene.grid.square_size_in;
+                                    let floor_id = obj.id;
+                                    let floor_border = blend_rgb(
+                                        list_pal.list_stroke,
+                                        egui::Color32::from_rgb(175, 190, 210),
+                                        0.25,
+                                    );
+                                    egui::Frame::none()
+                                        .fill(list_pal.list_bg)
+                                        .stroke(egui::Stroke::new(1.0_f32, floor_border))
+                                        .rounding(egui::Rounding::same(5.0))
+                                        .inner_margin(egui::Margin::symmetric(7.0, 5.0))
+                                        .outer_margin(egui::Margin::symmetric(0.0, 2.5))
+                                        .show(ui, |ui| {
+                                            if let Some(floor) = &mut obj.floor {
+                                                ui.horizontal(|ui| {
+                                                    ui.strong("Floor Component");
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui
+                                                                .small_button("Remove")
+                                                                .on_hover_text(
+                                                                    "Remove the floor from this room",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                remove_floor = true;
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Texture:");
+                                                    egui::ComboBox::from_id_salt((
+                                                        "floor_tex_combo",
+                                                        floor_id,
+                                                    ))
+                                                    .width(142.0)
+                                                    .selected_text(floor.texture.label())
+                                                    .show_ui(ui, |ui| {
+                                                        for ft in FloorTexture::ALL {
+                                                            if ui
+                                                                .selectable_value(
+                                                                    &mut floor.texture,
+                                                                    ft,
+                                                                    ft.label(),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                obj_changed = true;
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                                egui::Grid::new(("floor_grid", floor_id))
+                                                    .num_columns(4)
+                                                    .spacing([5.0, 3.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label("Thick:");
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(
+                                                                    &mut floor.thickness_mm,
+                                                                )
+                                                                .range(1.5..=12.0)
+                                                                .speed(0.15)
+                                                                .suffix(" mm"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            obj_changed = true;
+                                                        }
+                                                        if floor.texture != FloorTexture::None {
+                                                            ui.label("Relief:");
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut floor.relief_depth_mm,
+                                                                    )
+                                                                    .range(0.0..=2.5)
+                                                                    .speed(0.05)
+                                                                    .suffix(" mm"),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                obj_changed = true;
+                                                            }
+                                                        }
+                                                        ui.end_row();
+                                                        if floor.texture != FloorTexture::None {
+                                                            ui.label("Tile:");
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut floor.tile_size_in,
+                                                                    )
+                                                                    .range(0.25..=4.0)
+                                                                    .speed(0.05)
+                                                                    .suffix("\""),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                obj_changed = true;
+                                                            }
+                                                            ui.end_row();
+                                                        }
+                                                    });
+                                                if ui
+                                                    .checkbox(
+                                                        &mut floor.show_grid,
+                                                        format!("{sq_in:.2}\" Grid Lines"),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Engrave world-aligned square grid grooves into the top of the floor",
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                if floor.show_grid {
+                                                    egui::Grid::new(("floor_grid_opt", floor_id))
+                                                        .num_columns(4)
+                                                        .spacing([5.0, 3.0])
+                                                        .show(ui, |ui| {
+                                                            ui.label("Depth:");
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut floor.grid_depth_mm,
+                                                                    )
+                                                                    .range(0.2..=1.8)
+                                                                    .speed(0.05)
+                                                                    .suffix(" mm"),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                obj_changed = true;
+                                                            }
+                                                            ui.label("Width:");
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut floor.grid_width_mm,
+                                                                    )
+                                                                    .range(0.6..=2.5)
+                                                                    .speed(0.05)
+                                                                    .suffix(" mm"),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                obj_changed = true;
+                                                            }
+                                                        });
+                                                }
+                                            }
+                                        });
+                                    if remove_floor {
+                                        obj.floor = None;
+                                        obj_changed = true;
+                                    }
+                                }
+                            } else if obj.floor.is_some() {
+                                ui.small(
+                                    "Floor component is disabled on Filled shapes; switch to Hollow to re-enable.",
+                                );
+                            }
                         } else {
                             let can_close = match &obj.kind {
                                 ShapeKind::StraightPolyline { points, .. }
@@ -2136,62 +2554,64 @@ impl eframe::App for DungeonWallsApp {
                             }
                         }
 
-                        ui.add_space(8.0);
-                        ui.label("Top Surface Style:");
-                        let allow_domed =
-                            obj.kind.is_enclosed() && obj.fill_mode == FillMode::Filled;
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .selectable_value(&mut obj.custom_top_style, None, "Default")
-                                .changed()
-                            {
+                        if !obj.is_rocks() {
+                            ui.add_space(8.0);
+                            ui.label("Top Surface Style:");
+                            let allow_domed =
+                                obj.kind.is_enclosed() && obj.fill_mode == FillMode::Filled;
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .selectable_value(&mut obj.custom_top_style, None, "Default")
+                                    .changed()
+                                {
+                                    obj_changed = true;
+                                }
+                                for ts in TopStyle::ALL {
+                                    if ts == TopStyle::Domed && !allow_domed {
+                                        continue;
+                                    }
+                                    if ui
+                                        .selectable_value(
+                                            &mut obj.custom_top_style,
+                                            Some(ts),
+                                            ts.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        obj_changed = true;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            // Custom Height Override
+                            let mut has_h = obj.custom_height_mm.is_some();
+                            if ui.checkbox(&mut has_h, "Override Wall Height").changed() {
+                                obj.custom_height_mm = if has_h { Some(global_h) } else { None };
                                 obj_changed = true;
                             }
-                            for ts in TopStyle::ALL {
-                                if ts == TopStyle::Domed && !allow_domed {
-                                    continue;
-                                }
+                            if let Some(h) = &mut obj.custom_height_mm {
                                 if ui
-                                    .selectable_value(
-                                        &mut obj.custom_top_style,
-                                        Some(ts),
-                                        ts.label(),
-                                    )
+                                    .add(egui::Slider::new(h, 5.0..=150.0).step_by(0.5).suffix(" mm"))
                                     .changed()
                                 {
                                     obj_changed = true;
                                 }
                             }
-                        });
 
-                        ui.add_space(8.0);
-                        // Custom Height Override
-                        let mut has_h = obj.custom_height_mm.is_some();
-                        if ui.checkbox(&mut has_h, "Override Wall Height").changed() {
-                            obj.custom_height_mm = if has_h { Some(global_h) } else { None };
-                            obj_changed = true;
-                        }
-                        if let Some(h) = &mut obj.custom_height_mm {
-                            if ui
-                                .add(egui::Slider::new(h, 5.0..=150.0).step_by(0.5).suffix(" mm"))
-                                .changed()
-                            {
+                            // Custom Thickness Override
+                            let mut has_t = obj.custom_thickness_mm.is_some();
+                            if ui.checkbox(&mut has_t, "Override Wall Thickness").changed() {
+                                obj.custom_thickness_mm = if has_t { Some(global_t) } else { None };
                                 obj_changed = true;
                             }
-                        }
-
-                        // Custom Thickness Override
-                        let mut has_t = obj.custom_thickness_mm.is_some();
-                        if ui.checkbox(&mut has_t, "Override Wall Thickness").changed() {
-                            obj.custom_thickness_mm = if has_t { Some(global_t) } else { None };
-                            obj_changed = true;
-                        }
-                        if let Some(t) = &mut obj.custom_thickness_mm {
-                            if ui
-                                .add(egui::Slider::new(t, 1.5..=25.0).step_by(0.25).suffix(" mm"))
-                                .changed()
-                            {
-                                obj_changed = true;
+                            if let Some(t) = &mut obj.custom_thickness_mm {
+                                if ui
+                                    .add(egui::Slider::new(t, 1.5..=25.0).step_by(0.25).suffix(" mm"))
+                                    .changed()
+                                {
+                                    obj_changed = true;
+                                }
                             }
                         }
 
@@ -2288,8 +2708,16 @@ impl eframe::App for DungeonWallsApp {
                         }
 
                         if obj.supports_doors() {
+                            let door_accent = list_pal.door_marker_selected;
+                            let door_border = blend_rgb(list_pal.list_stroke, door_accent, 0.35);
                             ui.add_space(8.0);
-                            ui.label("Doors (Wall Breaks):");
+                            ui.horizontal(|ui| {
+                                ui.colored_label(door_accent, "■");
+                                ui.strong("Doors");
+                                if !obj.doors.is_empty() {
+                                    ui.small(format!("({})", obj.doors.len()));
+                                }
+                            });
                             if obj.doors.is_empty() {
                                 ui.small(
                                     "Use the Door tool (D) and click a wall in 2D to add a doorway break.",
@@ -2299,108 +2727,134 @@ impl eframe::App for DungeonWallsApp {
                                 let sq_in = self.scene.grid.square_size_in;
                                 let sq_mm = self.scene.grid.square_size_mm();
                                 for (di, door) in obj.doors.iter_mut().enumerate() {
-                                    ui.add_space(3.0);
-                                    ui.horizontal(|ui| {
-                                        ui.strong(format!("Door #{}", di + 1));
-                                        ui.small(format!(
-                                            "({:.2}\" / {:.1} mm)",
-                                            door.width_squares * sq_in,
-                                            door.width_squares * sq_mm
-                                        ));
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .small_button("×")
-                                                    .on_hover_text("Remove doorway")
-                                                    .clicked()
-                                                {
-                                                    del_door_idx = Some(di);
-                                                }
-                                            },
-                                        );
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label("Width:");
-                                        if ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut door.width_squares,
-                                                    0.25..=4.0,
-                                                )
-                                                .step_by(0.05)
-                                                .suffix(" sq"),
-                                            )
-                                            .changed()
-                                        {
-                                            obj_changed = true;
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label("Position:");
-                                        if ui
-                                            .add(
-                                                egui::Slider::new(&mut door.t, 0.0..=1.0)
-                                                    .step_by(0.01),
-                                            )
-                                            .changed()
-                                        {
-                                            obj_changed = true;
-                                        }
-                                    });
-                                    let scene_default_frame = self.scene.wall.door_frame_style;
-                                    let frame_lbl = match door.custom_frame {
-                                        None => {
-                                            format!("Default ({})", scene_default_frame.short_label())
-                                        }
-                                        Some(s) => s.short_label().to_string(),
-                                    };
-                                    ui.horizontal(|ui| {
-                                        ui.label("Frame:");
-                                        egui::ComboBox::from_id_salt(("door_frame_combo", door.id))
-                                            .width(140.0)
-                                            .selected_text(frame_lbl)
-                                            .show_ui(ui, |ui| {
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut door.custom_frame,
-                                                        None,
-                                                        format!(
-                                                            "Scene Default ({})",
-                                                            scene_default_frame.short_label()
-                                                        ),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    door.custom_lintel = None;
-                                                    obj_changed = true;
-                                                }
-                                                for style in DoorFrameStyle::ALL {
+                                    egui::Frame::none()
+                                        .fill(list_pal.list_bg)
+                                        .stroke(egui::Stroke::new(1.0_f32, door_border))
+                                        .rounding(egui::Rounding::same(5.0))
+                                        .inner_margin(egui::Margin::symmetric(7.0, 5.0))
+                                        .outer_margin(egui::Margin::symmetric(0.0, 2.5))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.colored_label(
+                                                    door_accent,
+                                                    egui::RichText::new(format!("D{}", di + 1))
+                                                        .strong(),
+                                                );
+                                                ui.small(format!(
+                                                    "{:.2}\" · {:.1} mm",
+                                                    door.width_squares * sq_in,
+                                                    door.width_squares * sq_mm
+                                                ));
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui
+                                                            .small_button("×")
+                                                            .on_hover_text("Remove doorway")
+                                                            .clicked()
+                                                        {
+                                                            del_door_idx = Some(di);
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            egui::Grid::new(("door_grid", door.id))
+                                                .num_columns(4)
+                                                .spacing([5.0, 3.0])
+                                                .show(ui, |ui| {
+                                                    ui.label("Width:");
                                                     if ui
-                                                        .selectable_value(
-                                                            &mut door.custom_frame,
-                                                            Some(style),
-                                                            style.label(),
+                                                        .add(
+                                                            egui::DragValue::new(
+                                                                &mut door.width_squares,
+                                                            )
+                                                            .range(0.25..=4.0)
+                                                            .speed(0.05)
+                                                            .suffix(" sq"),
                                                         )
                                                         .changed()
                                                     {
                                                         obj_changed = true;
                                                     }
+                                                    ui.label("Pos:");
+                                                    let mut pos_pct = door.t * 100.0;
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut pos_pct)
+                                                                .range(0.0..=100.0)
+                                                                .speed(0.5)
+                                                                .fixed_decimals(0)
+                                                                .suffix("%"),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        door.t = (pos_pct / 100.0).clamp(0.0, 1.0);
+                                                        obj_changed = true;
+                                                    }
+                                                });
+                                            let scene_default_frame =
+                                                self.scene.wall.door_frame_style;
+                                            let frame_lbl = match door.custom_frame {
+                                                None => format!(
+                                                    "Default ({})",
+                                                    scene_default_frame.short_label()
+                                                ),
+                                                Some(s) => s.short_label().to_string(),
+                                            };
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label("Frame:");
+                                                egui::ComboBox::from_id_salt((
+                                                    "door_frame_combo",
+                                                    door.id,
+                                                ))
+                                                .width(112.0)
+                                                .selected_text(frame_lbl)
+                                                .show_ui(ui, |ui| {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut door.custom_frame,
+                                                            None,
+                                                            format!(
+                                                                "Scene Default ({})",
+                                                                scene_default_frame.short_label()
+                                                            ),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        door.custom_lintel = None;
+                                                        obj_changed = true;
+                                                    }
+                                                    for style in DoorFrameStyle::ALL {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut door.custom_frame,
+                                                                Some(style),
+                                                                style.label(),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            obj_changed = true;
+                                                        }
+                                                    }
+                                                });
+                                                let eff_frame =
+                                                    door.effective_frame(&self.scene.wall);
+                                                if eff_frame != DoorFrameStyle::None {
+                                                    let mut lintel_val =
+                                                        door.effective_lintel(&self.scene.wall);
+                                                    if ui
+                                                        .checkbox(&mut lintel_val, "Beam/Arch")
+                                                        .on_hover_text(eff_frame.lintel_label())
+                                                        .changed()
+                                                    {
+                                                        door.custom_lintel = Some(lintel_val);
+                                                        obj_changed = true;
+                                                    }
                                                 }
                                             });
-                                    });
-                                    let eff_frame = door.effective_frame(&self.scene.wall);
-                                    if eff_frame != DoorFrameStyle::None {
-                                        let mut lintel_val =
-                                            door.effective_lintel(&self.scene.wall);
-                                        if ui
-                                            .checkbox(&mut lintel_val, eff_frame.lintel_label())
-                                            .changed()
-                                        {
-                                            door.custom_lintel = Some(lintel_val);
-                                            obj_changed = true;
-                                        }
-                                    }
+                                        });
                                 }
                                 if let Some(di) = del_door_idx {
                                     obj.doors.remove(di);
@@ -2411,6 +2865,180 @@ impl eframe::App for DungeonWallsApp {
                             ui.add_space(6.0);
                             ui.small(
                                 "Doors are disabled on Filled shapes; switch to Hollow to re-enable.",
+                            );
+                        }
+
+                        if obj.supports_doors() {
+                            let win_accent = egui::Color32::from_rgb(110, 212, 248);
+                            let win_border = blend_rgb(list_pal.list_stroke, win_accent, 0.35);
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.colored_label(win_accent, "■");
+                                ui.strong("Windows");
+                                if !obj.windows.is_empty() {
+                                    ui.small(format!("({})", obj.windows.len()));
+                                }
+                            });
+                            if obj.windows.is_empty() {
+                                ui.small(
+                                    "Use the Window tool (W) and click a wall in 2D to add a window cutout.",
+                                );
+                            } else {
+                                let mut del_win_idx: Option<usize> = None;
+                                let sq_in = self.scene.grid.square_size_in;
+                                for (wi, win) in obj.windows.iter_mut().enumerate() {
+                                    egui::Frame::none()
+                                        .fill(list_pal.list_bg)
+                                        .stroke(egui::Stroke::new(1.0_f32, win_border))
+                                        .rounding(egui::Rounding::same(5.0))
+                                        .inner_margin(egui::Margin::symmetric(7.0, 5.0))
+                                        .outer_margin(egui::Margin::symmetric(0.0, 2.5))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.colored_label(
+                                                    win_accent,
+                                                    egui::RichText::new(format!("W{}", wi + 1))
+                                                        .strong(),
+                                                );
+                                                ui.small(format!(
+                                                    "{:.2}\" × {:.0} mm",
+                                                    win.width_squares * sq_in,
+                                                    win.height_mm
+                                                ));
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui
+                                                            .small_button("×")
+                                                            .on_hover_text("Remove window")
+                                                            .clicked()
+                                                        {
+                                                            del_win_idx = Some(wi);
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            egui::Grid::new(("win_grid", win.id))
+                                                .num_columns(4)
+                                                .spacing([5.0, 3.0])
+                                                .show(ui, |ui| {
+                                                    ui.label("Width:");
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(
+                                                                &mut win.width_squares,
+                                                            )
+                                                            .range(0.25..=4.0)
+                                                            .speed(0.05)
+                                                            .suffix(" sq"),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        obj_changed = true;
+                                                    }
+                                                    ui.label("Pos:");
+                                                    let mut pos_pct = win.t * 100.0;
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut pos_pct)
+                                                                .range(0.0..=100.0)
+                                                                .speed(0.5)
+                                                                .fixed_decimals(0)
+                                                                .suffix("%"),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        win.t = (pos_pct / 100.0).clamp(0.0, 1.0);
+                                                        obj_changed = true;
+                                                    }
+                                                    ui.end_row();
+                                                    ui.label("Height:");
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(
+                                                                &mut win.height_mm,
+                                                            )
+                                                            .range(4.0..=60.0)
+                                                            .speed(0.5)
+                                                            .suffix(" mm"),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        obj_changed = true;
+                                                    }
+                                                    ui.label("Sill:");
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(
+                                                                &mut win.sill_height_mm,
+                                                            )
+                                                            .range(2.0..=60.0)
+                                                            .speed(0.5)
+                                                            .suffix(" mm"),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        obj_changed = true;
+                                                    }
+                                                });
+                                            let scene_default_win =
+                                                self.scene.wall.window_frame_style;
+                                            let wframe_lbl = match win.custom_frame {
+                                                None => format!(
+                                                    "Default ({})",
+                                                    scene_default_win.short_label()
+                                                ),
+                                                Some(s) => s.short_label().to_string(),
+                                            };
+                                            ui.horizontal(|ui| {
+                                                ui.label("Frame:");
+                                                egui::ComboBox::from_id_salt((
+                                                    "window_frame_combo",
+                                                    win.id,
+                                                ))
+                                                .width(134.0)
+                                                .selected_text(wframe_lbl)
+                                                .show_ui(ui, |ui| {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut win.custom_frame,
+                                                            None,
+                                                            format!(
+                                                                "Scene Default ({})",
+                                                                scene_default_win.short_label()
+                                                            ),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        obj_changed = true;
+                                                    }
+                                                    for style in WindowFrameStyle::ALL {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut win.custom_frame,
+                                                                Some(style),
+                                                                style.label(),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            obj_changed = true;
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                        });
+                                }
+                                if let Some(wi) = del_win_idx {
+                                    obj.windows.remove(wi);
+                                    obj_changed = true;
+                                }
+                            }
+                        } else if !obj.windows.is_empty() {
+                            ui.add_space(6.0);
+                            ui.small(
+                                "Windows are disabled on Filled shapes; switch to Hollow to re-enable.",
                             );
                         }
                     });
@@ -2530,6 +3158,14 @@ impl eframe::App for DungeonWallsApp {
 // ---------------------------------------------------------------------------
 // Cross-platform File Open & Save Helpers (Native Desktop + WebAssembly)
 // ---------------------------------------------------------------------------
+
+fn blend_rgb(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let [ar, ag, ab, aa] = a.to_srgba_unmultiplied();
+    let [br, bg, bb, _] = b.to_srgba_unmultiplied();
+    let u = t.clamp(0.0, 1.0);
+    let lerp = |x: u8, y: u8| ((x as f32) * (1.0 - u) + (y as f32) * u).round() as u8;
+    egui::Color32::from_rgba_unmultiplied(lerp(ar, br), lerp(ag, bg), lerp(ab, bb), aa)
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_file_pick<F>(title: &str, extensions: &[&str], on_loaded: F)

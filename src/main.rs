@@ -80,14 +80,15 @@ mod tests {
 
     use crate::export_zip::{build_scene_zip, StlFormat};
     use crate::geometry_2d::{
-        build_shape_footprints, merge_enclosed_objects, merge_open_lines, signed_area, snap_point,
-        snap_polygon_angle,
+        build_shape_footprints, merge_enclosed_objects, merge_open_lines, point_in_footprint,
+        signed_area, snap_point, snap_polygon_angle,
     };
     use crate::heightmap::{Heightmap, ReferenceImageData};
     use crate::mesh_gen::{build_scene_mesh, build_single_object_mesh, WallMesh};
     use crate::model::{
-        DoorFrameStyle, FillMode, GridConfig, PresetTexture, ReferenceImageConfig, RegularPolyInfo,
-        SceneConfig, ShapeKind, TopStyle, VectorObject, ViewMode, WallConfig, WallDoor,
+        DoorFrameStyle, FillMode, FloorConfig, FloorTexture, GridConfig, PresetTexture,
+        ReferenceImageConfig, RegularPolyInfo, RocksConfig, SceneConfig, ShapeKind, TopStyle,
+        VectorObject, ViewMode, WallConfig, WallDoor, WallWindow, WindowFrameStyle,
     };
     use crate::stl::{to_ascii_stl, to_binary_stl};
 
@@ -153,7 +154,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let freehand = VectorObject {
             id: 2,
@@ -168,7 +169,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         scene.objects.push(straight.clone());
@@ -204,7 +205,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let rect_filled = VectorObject {
             fill_mode: FillMode::Filled,
@@ -243,7 +244,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let fp_tiny = build_shape_footprints(&tiny_circle, &scene.grid, &scene.wall)
             .into_iter()
@@ -275,7 +276,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(),
+                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
             (
@@ -293,7 +294,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(),
+                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
             (
@@ -309,7 +310,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(),
+                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
             (
@@ -325,7 +326,7 @@ mod tests {
                     fill_mode: FillMode::Filled,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(),
+                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
             (
@@ -342,7 +343,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(),
+                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
             (
@@ -359,7 +360,7 @@ mod tests {
                     fill_mode: FillMode::Filled,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(),
+                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
             (
@@ -375,7 +376,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(),
+                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
             (
@@ -391,7 +392,7 @@ mod tests {
                     fill_mode: FillMode::Filled,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, doors: Vec::new(),
+                    custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
                 },
             ),
         ];
@@ -458,7 +459,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         let flat = build_single_object_mesh(&scene, &wall, None);
@@ -525,7 +526,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let rect_b = VectorObject {
             id: 2,
@@ -538,7 +539,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let rect_c = VectorObject {
             id: 3,
@@ -551,7 +552,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         // Shared/overlapping edge union: [1..4,1..4] U [3..6,1..4] = [1..6, 1..4] (area 15.0)
@@ -586,7 +587,7 @@ mod tests {
                 fill_mode: fm,
                 custom_height_mm: None,
                 custom_thickness_mm: None,
-                custom_top_style: None, doors: Vec::new(),
+                custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
             };
             let flat = build_single_object_mesh(&SceneConfig::empty(), &obj, None);
             assert_watertight_2_manifold(&flat, &format!("MergedRect_{lbl}_flat"));
@@ -608,7 +609,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let circle = VectorObject {
             id: 2,
@@ -622,7 +623,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         let merged = merge_enclosed_objects(&[&rect, &circle]).expect("rect + circle merge");
@@ -654,7 +655,7 @@ mod tests {
                 fill_mode: fm,
                 custom_height_mm: None,
                 custom_thickness_mm: None,
-                custom_top_style: None, doors: Vec::new(),
+                custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
             };
             let disp = build_single_object_mesh(&scene, &obj, Some(&hm));
             assert_watertight_2_manifold(&disp, &format!("MergedKeepTower_{lbl}_textured"));
@@ -674,7 +675,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let b = VectorObject {
             id: 2,
@@ -687,7 +688,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         assert!(merge_enclosed_objects(&[&a, &b]).is_err());
     }
@@ -754,7 +755,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let mesh = build_single_object_mesh(&scene, &wall, Some(&hm));
         assert_watertight_2_manifold(&mesh, "default_0_6_mm_wall");
@@ -783,7 +784,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         let mesh = build_single_object_mesh(&scene, &slab, Some(&hm));
@@ -840,7 +841,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Jagged), doors: Vec::new(),
+            custom_top_style: Some(TopStyle::Jagged), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let rect_h = VectorObject {
             id: 2,
@@ -853,7 +854,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Jagged), doors: Vec::new(),
+            custom_top_style: Some(TopStyle::Jagged), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let circle_f = VectorObject {
             id: 3,
@@ -867,7 +868,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Jagged), doors: Vec::new(),
+            custom_top_style: Some(TopStyle::Jagged), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         for (lbl, obj) in [("JaggedLine", &line), ("JaggedRectH", &rect_h), ("JaggedCircleF", &circle_f)] {
@@ -904,7 +905,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Domed), doors: Vec::new(),
+            custom_top_style: Some(TopStyle::Domed), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let dome_rect = VectorObject {
             id: 5,
@@ -917,7 +918,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Domed), doors: Vec::new(),
+            custom_top_style: Some(TopStyle::Domed), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         for (lbl, obj) in [("DomedCircle", &dome_circle), ("DomedRect", &dome_rect)] {
@@ -953,7 +954,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Domed), doors: Vec::new(),
+            custom_top_style: Some(TopStyle::Domed), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         assert_eq!(
             hollow_dome.effective_top_style(&scene.wall),
@@ -974,7 +975,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let l_end = VectorObject {
             id: 2,
@@ -987,7 +988,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let l_start = VectorObject {
             id: 3,
@@ -1000,7 +1001,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         let chains = merge_open_lines(&[&l_mid_rev, &l_end, &l_start])
@@ -1028,7 +1029,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let plain = build_single_object_mesh(&scene, &merged_obj, None);
         assert_watertight_2_manifold(&plain, "merged_open_chain_plain");
@@ -1052,7 +1053,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let e2 = VectorObject {
             id: 2,
@@ -1065,7 +1066,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let e3 = VectorObject {
             id: 3,
@@ -1078,7 +1079,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let e4 = VectorObject {
             id: 4,
@@ -1091,7 +1092,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         let chains =
@@ -1117,7 +1118,7 @@ mod tests {
                 fill_mode: fm,
                 custom_height_mm: None,
                 custom_thickness_mm: None,
-                custom_top_style: None, doors: Vec::new(),
+                custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
             };
             let mesh = build_single_object_mesh(&scene, &obj, None);
             assert_watertight_2_manifold(&mesh, &format!("merged_closed_loop_{lbl}"));
@@ -1140,7 +1141,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let fh2 = VectorObject {
             id: 2,
@@ -1155,7 +1156,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let fh_chains = merge_open_lines(&[&fh1, &fh2]).expect("freehand lines should merge");
         assert_eq!(fh_chains.len(), 1);
@@ -1185,7 +1186,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let mixed_chains =
             merge_open_lines(&[&st, &fh1]).expect("mixed straight+freehand lines should merge");
@@ -1199,7 +1200,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let mixed_mesh = build_single_object_mesh(&scene, &mixed_obj, None);
         assert_watertight_2_manifold(&mixed_mesh, "merged_mixed_straight_freehand");
@@ -1216,7 +1217,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let h_right = VectorObject {
             id: 5,
@@ -1229,7 +1230,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let v_up = VectorObject {
             id: 6,
@@ -1242,7 +1243,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let t_chains =
             merge_open_lines(&[&h_left, &v_up, &h_right]).expect("T-junction should pair 2");
@@ -1270,7 +1271,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, doors: Vec::new(),
+            custom_top_style: None, doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         assert!(merge_open_lines(&[&h_left, &far]).is_err());
     }
@@ -1333,6 +1334,7 @@ mod tests {
             custom_thickness_mm: None,
             custom_top_style: None,
             doors: vec![WallDoor::new(101, 0.5, 1.0)],
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         assert!(wall.supports_doors());
 
@@ -1391,6 +1393,7 @@ mod tests {
             custom_thickness_mm: None,
             custom_top_style: None,
             doors: vec![WallDoor::new(201, 0.125, 1.0)],
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         assert!(h_rect.supports_doors());
         let h_fps_1 = build_shape_footprints(&h_rect, &scene.grid, &scene.wall);
@@ -1429,6 +1432,7 @@ mod tests {
             custom_thickness_mm: None,
             custom_top_style: None,
             doors: vec![WallDoor::new(301, 0.0, 1.0)],
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let c_fps = build_shape_footprints(&h_circle, &scene.grid, &scene.wall);
         assert_eq!(
@@ -1452,6 +1456,7 @@ mod tests {
             custom_thickness_mm: None,
             custom_top_style: None,
             doors: vec![WallDoor::new(401, 0.5, 1.0)],
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         assert!(!filled_rect.supports_doors());
         let f_fps = build_shape_footprints(&filled_rect, &scene.grid, &scene.wall);
@@ -1549,7 +1554,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
-            doors: Vec::new(),
+            doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         // 2. Compare repeating pattern vs StoneBrick + grime across two tiles (x = 1..2" vs 2..3")
@@ -1645,7 +1650,7 @@ mod tests {
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
-            doors: Vec::new(),
+            doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let standalone_mesh = build_single_object_mesh(&standalone_scene, &slab, None);
         assert_watertight_2_manifold(&standalone_mesh, "standalone_grime_no_heightmap");
@@ -1676,6 +1681,7 @@ mod tests {
             custom_thickness_mm: None,
             custom_top_style: None,
             doors: vec![WallDoor::new(1, 0.125, 1.0)],
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let room_mesh = build_single_object_mesh(&room_scene, &room, Some(&hm));
         assert_watertight_2_manifold(&room_mesh, "hollow_room_door_grime_watertight");
@@ -1719,6 +1725,7 @@ mod tests {
             custom_thickness_mm: None,
             custom_top_style: None,
             doors: vec![WallDoor::new(11, 0.5, 1.0)],
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let h_rect = VectorObject {
             id: 2,
@@ -1733,6 +1740,7 @@ mod tests {
             custom_thickness_mm: None,
             custom_top_style: None,
             doors: vec![WallDoor::new(22, 0.125, 1.0)],
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let h_circle = VectorObject {
             id: 3,
@@ -1748,6 +1756,7 @@ mod tests {
             custom_thickness_mm: None,
             custom_top_style: None,
             doors: vec![WallDoor::new(33, 0.0, 1.0)],
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         let mut base_scene = SceneConfig::empty();
@@ -1837,6 +1846,7 @@ mod tests {
                 custom_frame: Some(DoorFrameStyle::StoneColumns),
                 custom_lintel: Some(true),
             }],
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
         let mut frame_scene = base_scene;
         frame_scene.wall.door_frame_style = DoorFrameStyle::StoneColumns;
@@ -1864,6 +1874,7 @@ mod tests {
             custom_thickness_mm: None,
             custom_top_style: None,
             doors: vec![WallDoor::new(71, 0.5, 1.0)],
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(),
         };
 
         let mut scene = SceneConfig::empty();
@@ -1957,5 +1968,591 @@ mod tests {
                 style
             );
         }
+    }
+
+    #[test]
+    fn windows_all_styles_cutouts_and_texture_suppression_are_watertight() {
+        // 1. Legacy WallConfig and VectorObject JSON deserialize cleanly without window fields
+        let legacy_wall_json = r#"{
+            "thickness_mm": 6.35,
+            "height_mm": 50.8,
+            "top_style": "Flat",
+            "jagged_amplitude_mm": 6.0,
+            "jagged_frequency": 1.0,
+            "dome_height_mm": 15.0,
+            "dome_roundness": 0.5
+        }"#;
+        let legacy_wall: WallConfig =
+            serde_json::from_str(legacy_wall_json).expect("legacy WallConfig deserialize");
+        assert_eq!(legacy_wall.window_frame_style, WindowFrameStyle::WoodenFrame);
+
+        let legacy_obj_json = r#"{
+            "id": 9,
+            "name": "LegacyObj",
+            "visible": true,
+            "kind": { "StraightPolyline": { "points": [[1.0, 1.0], [4.0, 1.0]], "closed": false } },
+            "fill_mode": "Hollow",
+            "custom_height_mm": null,
+            "custom_thickness_mm": null
+        }"#;
+        let legacy_obj: VectorObject =
+            serde_json::from_str(legacy_obj_json).expect("legacy VectorObject deserialize");
+        assert!(legacy_obj.windows.is_empty());
+
+        let wall = VectorObject {
+            id: 1,
+            name: "WindowWall".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 2.0], [5.0, 2.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: Vec::new(),
+            windows: vec![WallWindow::new(201, 0.5, 1.0, 18.0, 16.0)],
+            floor: None, rocks: RocksConfig::default(),
+        };
+
+        let mut base_scene = SceneConfig::empty();
+        base_scene.texture.preset = PresetTexture::None;
+
+        // 2. Verify open cutout exists vertically between sill (16mm) and head (34mm) when style=None
+        base_scene.wall.window_frame_style = WindowFrameStyle::None;
+        let open_win_mesh = build_single_object_mesh(&base_scene, &wall, None);
+        assert_watertight_2_manifold(&open_win_mesh, "window_open_cutout");
+
+        let mid_x = 3.0 * 25.4;
+        let has_wall_at_mid_window_z = open_win_mesh.vertices.iter().any(|v| {
+            v.material_id < 0.5
+                && (v.position[0] - mid_x).abs() < 6.0
+                && v.position[2] > 18.0
+                && v.position[2] < 32.0
+        });
+        assert!(
+            !has_wall_at_mid_window_z,
+            "window opening should have no wall geometry between sill and head"
+        );
+        let has_apron_top = open_win_mesh
+            .vertices
+            .iter()
+            .any(|v| (v.position[0] - mid_x).abs() < 14.0 && (v.position[2] - 16.0).abs() < 0.1);
+        let has_header_bot = open_win_mesh
+            .vertices
+            .iter()
+            .any(|v| (v.position[0] - mid_x).abs() < 14.0 && (v.position[2] - 34.0).abs() < 0.1);
+        assert!(has_apron_top && has_header_bot, "apron sill and upper header should exist");
+
+        // 3. Combined door + window room, seam-spanning circle, and jagged wall across all styles
+        let room_door_and_window = VectorObject {
+            id: 2,
+            name: "RoomDoorAndWindow".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [5.0, 5.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: vec![WallDoor::new(301, 0.125, 1.0)],
+            windows: vec![WallWindow::new(302, 0.625, 1.0, 18.0, 16.0)],
+            floor: None, rocks: RocksConfig::default(),
+        };
+        let circle_seam_win = VectorObject {
+            id: 3,
+            name: "CircleSeamWindow".into(),
+            visible: true,
+            kind: ShapeKind::Circle {
+                center: [4.0, 4.0],
+                radius: 1.5,
+                segments: 32,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: Vec::new(),
+            windows: vec![WallWindow::new(303, 0.0, 0.75, 16.0, 16.0)],
+            floor: None, rocks: RocksConfig::default(),
+        };
+
+        for style in WindowFrameStyle::ALL {
+            let mut s = base_scene.clone();
+            s.wall.window_frame_style = style;
+
+            let m_wall = build_single_object_mesh(&s, &wall, None);
+            assert_watertight_2_manifold(&m_wall, &format!("win_wall_{}", style.short_label()));
+            match style {
+                WindowFrameStyle::WoodenFrame | WindowFrameStyle::WoodenMullions => {
+                    assert!(m_wall.vertices.iter().any(|v| (v.material_id - 2.0).abs() < 0.1));
+                }
+                WindowFrameStyle::StoneFrame => {
+                    assert!(m_wall.vertices.iter().any(|v| (v.material_id - 3.0).abs() < 0.1));
+                }
+                WindowFrameStyle::DungeonBars => {
+                    assert!(m_wall.vertices.iter().any(|v| (v.material_id - 3.0).abs() < 0.1));
+                    assert!(m_wall.vertices.iter().any(|v| (v.material_id - 4.0).abs() < 0.1));
+                }
+                WindowFrameStyle::None => {}
+            }
+
+            s.wall.door_frame_style = DoorFrameStyle::StoneColumns;
+            s.wall.door_frame_lintel = true;
+            let m_room = build_single_object_mesh(&s, &room_door_and_window, None);
+            assert_watertight_2_manifold(&m_room, &format!("win_room_{}", style.short_label()));
+
+            let m_circle = build_single_object_mesh(&s, &circle_seam_win, None);
+            assert_watertight_2_manifold(&m_circle, &format!("win_circle_{}", style.short_label()));
+
+            let mut j = s.clone();
+            j.wall.top_style = TopStyle::Jagged;
+            let m_jag = build_single_object_mesh(&j, &wall, None);
+            assert_watertight_2_manifold(&m_jag, &format!("win_jagged_{}", style.short_label()));
+        }
+
+        // 4. Strong brick relief + grime is suppressed right around the window frame while intact far away
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+        let mut tex_scene = SceneConfig::empty();
+        tex_scene.texture.preset = PresetTexture::StoneBrick;
+        tex_scene.texture.relief_depth_mm = 3.0;
+        tex_scene.texture.mesh_step_mm = 1.0;
+        tex_scene.texture.grime_enabled = true;
+        tex_scene.texture.grime_depth_mm = 1.0;
+        tex_scene.wall.window_frame_style = WindowFrameStyle::WoodenMullions;
+
+        let tex_mesh = build_single_object_mesh(&tex_scene, &wall, Some(&hm));
+        assert_watertight_2_manifold(&tex_mesh, "window_textured_watertight");
+        let half_t = tex_scene.wall.thickness_mm * 0.5;
+        let y_mid = 2.0 * 25.4;
+        let mut far_max_disp = 0.0_f32;
+        for v in &tex_mesh.vertices {
+            if v.material_id >= 0.5 {
+                continue;
+            }
+            let x = v.position[0];
+            let y = v.position[1];
+            let z = v.position[2];
+            if (x - mid_x).abs() < 12.0 && z > 15.0 && z < 35.0 && (y - y_mid).abs() >= half_t - 0.1 {
+                let d = ((y - y_mid).abs() - half_t).abs();
+                assert!(
+                    d < 0.04,
+                    "wall relief beside framed window should be suppressed (x={x:.2}, z={z:.2}, d={d:.4})"
+                );
+            } else if (x - mid_x).abs() > 35.0 && z > 10.0 && z < 40.0 {
+                far_max_disp = far_max_disp.max(((y - y_mid).abs() - half_t).abs());
+            }
+        }
+        assert!(far_max_disp > 0.8, "far wall should retain texture relief ({far_max_disp:.4})");
+
+        // 5. Filled shapes ignore windows
+        let filled = VectorObject {
+            id: 4,
+            name: "FilledIgnoresWindows".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [4.0, 4.0],
+            },
+            fill_mode: FillMode::Filled,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: Vec::new(),
+            windows: vec![WallWindow::new(401, 0.5, 1.0, 18.0, 16.0)],
+            floor: None, rocks: RocksConfig::default(),
+        };
+        let m_filled = build_single_object_mesh(&tex_scene, &filled, Some(&hm));
+        assert_watertight_2_manifold(&m_filled, "filled_ignores_windows");
+        assert!(!m_filled.vertices.iter().any(|v| v.material_id >= 1.5));
+    }
+
+    #[test]
+    fn enclosed_floor_component_texture_grid_and_removal_are_watertight() {
+        // 1. Legacy VectorObject JSON without "floor" deserializes to floor: None
+        let legacy_json = r#"{
+            "id": 10,
+            "name": "LegacyRoom",
+            "visible": true,
+            "kind": { "Rectangle": { "min": [1.0, 1.0], "max": [5.0, 5.0] } },
+            "fill_mode": "Hollow",
+            "custom_height_mm": null,
+            "custom_thickness_mm": null
+        }"#;
+        let legacy_obj: VectorObject =
+            serde_json::from_str(legacy_json).expect("legacy VectorObject deserialize");
+        assert!(legacy_obj.floor.is_none());
+
+        let mut base_scene = SceneConfig::empty();
+        base_scene.texture.preset = PresetTexture::None;
+
+        let mut room = VectorObject {
+            id: 1,
+            name: "FlooredRoom".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [5.0, 5.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: vec![WallDoor::new(101, 0.125, 1.0)],
+            windows: vec![WallWindow::new(102, 0.625, 1.0, 18.0, 16.0)],
+            floor: None, rocks: RocksConfig::default(),
+        };
+        assert!(room.supports_floor());
+
+        let no_floor_mesh = build_single_object_mesh(&base_scene, &room, None);
+        assert_watertight_2_manifold(&no_floor_mesh, "room_without_floor");
+        let no_floor_tris = no_floor_mesh.triangle_count();
+        assert!(!no_floor_mesh.vertices.iter().any(|v| v.material_id >= 4.5));
+
+        // 2. Test all FloorTexture variants with 1" engraved grid enabled
+        for ft in FloorTexture::ALL {
+            let mut fc = FloorConfig::default();
+            fc.texture = ft;
+            fc.show_grid = true;
+            room.floor = Some(fc.clone());
+
+            let m = build_single_object_mesh(&base_scene, &room, None);
+            assert_watertight_2_manifold(&m, &format!("room_floor_{:?}", ft));
+            assert!(m.triangle_count() > no_floor_tris, "{:?} should add floor geometry", ft);
+
+            let expected_mat = match ft {
+                FloorTexture::WoodPlanks => 6.0_f32,
+                _ => 5.0_f32,
+            };
+            assert!(
+                m.vertices
+                    .iter()
+                    .any(|v| (v.material_id - expected_mat).abs() < 0.1),
+                "{:?} should emit floor material_id {}",
+                ft,
+                expected_mat
+            );
+            assert!(
+                m.vertices
+                    .iter()
+                    .any(|v| (v.material_id - expected_mat).abs() < 0.1 && v.position[2].abs() < 0.01),
+                "{:?} floor bottom should rest flush on Z = 0",
+                ft
+            );
+
+            // Check 1" (25.4mm) engraved grid grooves at interior line x = 2.0" = 50.8mm vs tile center (2.5" = 63.5mm)
+            let on_grid_z = m
+                .vertices
+                .iter()
+                .filter(|v| {
+                    (v.material_id - expected_mat).abs() < 0.1
+                        && v.position[2] > 1.0
+                        && (v.position[0] - 50.8).abs() < 0.35
+                        && (v.position[1] - 63.5).abs() < 6.0
+                })
+                .map(|v| v.position[2])
+                .fold(f32::MAX, f32::min);
+            let center_z = m
+                .vertices
+                .iter()
+                .filter(|v| {
+                    (v.material_id - expected_mat).abs() < 0.1
+                        && v.position[2] > 1.0
+                        && (v.position[0] - 63.5).abs() < 2.0
+                        && (v.position[1] - 63.5).abs() < 2.0
+                })
+                .map(|v| v.position[2])
+                .fold(f32::MIN, f32::max);
+            assert!(
+                center_z - on_grid_z > 0.35,
+                "{:?}: 1\" grid groove should sit measurably below tile center (center={center_z:.3}, grid={on_grid_z:.3})",
+                ft
+            );
+        }
+
+        // 3. Removing floor restores exact unfloored triangle count & clears floor material
+        room.floor = None;
+        let removed_mesh = build_single_object_mesh(&base_scene, &room, None);
+        assert_eq!(removed_mesh.triangle_count(), no_floor_tris);
+        assert!(!removed_mesh.vertices.iter().any(|v| v.material_id >= 4.5));
+
+        // 4. Hollow circle with floor is watertight
+        let floored_circle = VectorObject {
+            id: 2,
+            name: "FlooredTower".into(),
+            visible: true,
+            kind: ShapeKind::Circle {
+                center: [4.0, 4.0],
+                radius: 1.5,
+                segments: 32,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: Vec::new(),
+            windows: Vec::new(),
+            floor: Some(FloorConfig::default()),
+            rocks: RocksConfig::default(),
+        };
+        let circle_mesh = build_single_object_mesh(&base_scene, &floored_circle, None);
+        assert_watertight_2_manifold(&circle_mesh, "hollow_circle_with_floor");
+
+        // 5. Filled shape ignores floor component cleanly
+        let mut filled_rect = room;
+        filled_rect.id = 3;
+        filled_rect.fill_mode = FillMode::Filled;
+        filled_rect.floor = Some(FloorConfig::default());
+        assert!(!filled_rect.supports_floor());
+        let m_filled = build_single_object_mesh(&base_scene, &filled_rect, None);
+        assert_watertight_2_manifold(&m_filled, "filled_ignores_floor");
+        assert!(!m_filled.vertices.iter().any(|v| v.material_id >= 4.5));
+    }
+
+    #[test]
+    fn rock_clusters_are_watertight_and_yield_priority_to_walls() {
+        // 1. Legacy VectorObject JSON without "rocks" deserializes cleanly with defaults
+        let legacy_json = r#"{
+            "id": 10,
+            "name": "LegacyShape",
+            "visible": true,
+            "kind": { "Rectangle": { "min": [1.0, 1.0], "max": [4.0, 4.0] } },
+            "fill_mode": "Hollow",
+            "custom_height_mm": null,
+            "custom_thickness_mm": null
+        }"#;
+        let legacy_obj: VectorObject =
+            serde_json::from_str(legacy_json).expect("legacy VectorObject deserialize");
+        assert!(legacy_obj.rocks.density > 0.0);
+
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::None;
+
+        // 2. Standalone Rock Clusters across Rectangle, Circle, and Freehand shapes are watertight,
+        //    rest flat on Z=0, emit material_id == 7.0, and respond to seed changes
+        let rocks_rect = VectorObject {
+            id: 1,
+            name: "BoulderPile".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [5.0, 5.0],
+            },
+            fill_mode: FillMode::Rocks,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: Vec::new(),
+            windows: Vec::new(),
+            floor: None,
+            rocks: RocksConfig::default(),
+        };
+        assert!(rocks_rect.is_rocks());
+        assert!(!rocks_rect.supports_doors());
+        assert!(!rocks_rect.supports_floor());
+
+        let m_rect = build_single_object_mesh(&scene, &rocks_rect, None);
+        assert_watertight_2_manifold(&m_rect, "rocks_rect_watertight");
+        assert!(
+            m_rect.triangle_count() > 800,
+            "cleaved rock cluster should emit rich geometric detail, got {} tris",
+            m_rect.triangle_count()
+        );
+        let distinct_rock_normals: std::collections::HashSet<(i32, i32, i32)> = m_rect
+            .vertices
+            .iter()
+            .filter(|v| (v.material_id - 7.0).abs() < 0.1 && v.normal[2] > -0.95)
+            .map(|v| {
+                (
+                    (v.normal[0] * 20.0).round() as i32,
+                    (v.normal[1] * 20.0).round() as i32,
+                    (v.normal[2] * 20.0).round() as i32,
+                )
+            })
+            .collect();
+        assert!(
+            distinct_rock_normals.len() > 24,
+            "cleaved rock clusters should have varied facet orientations, got {}",
+            distinct_rock_normals.len()
+        );
+        assert!(m_rect.vertices.iter().any(|v| (v.material_id - 7.0).abs() < 0.1));
+        assert!(m_rect
+            .vertices
+            .iter()
+            .any(|v| (v.material_id - 7.0).abs() < 0.1 && v.position[2].abs() < 0.001));
+
+        let mut rocks_rect_seed2 = rocks_rect.clone();
+        rocks_rect_seed2.rocks.seed = 9876;
+        let m_rect2 = build_single_object_mesh(&scene, &rocks_rect_seed2, None);
+        assert_watertight_2_manifold(&m_rect2, "rocks_rect_seed2_watertight");
+        let diff_exists = m_rect.vertices.len() != m_rect2.vertices.len()
+            || m_rect
+                .vertices
+                .iter()
+                .zip(m_rect2.vertices.iter())
+                .any(|(a, b)| (a.position[0] - b.position[0]).abs() > 0.1);
+        assert!(diff_exists, "changing rocks.seed should change generated rock cluster");
+
+        let rocks_circle = VectorObject {
+            id: 2,
+            name: "RockCircle".into(),
+            visible: true,
+            kind: ShapeKind::Circle {
+                center: [4.0, 4.0],
+                radius: 1.5,
+                segments: 24,
+            },
+            fill_mode: FillMode::Rocks,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: Vec::new(),
+            windows: Vec::new(),
+            floor: None,
+            rocks: RocksConfig::default(),
+        };
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&scene, &rocks_circle, None),
+            "rocks_circle_watertight",
+        );
+
+        let rocks_freehand = VectorObject {
+            id: 3,
+            name: "RockFreehand".into(),
+            visible: true,
+            kind: ShapeKind::FreehandSquiggle {
+                points: vec![[1.0, 1.0], [3.5, 1.2], [4.0, 3.5], [1.2, 3.2]],
+                closed: true,
+                smooth_passes: 2,
+                snap_points: false,
+            },
+            fill_mode: FillMode::Rocks,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: Vec::new(),
+            windows: Vec::new(),
+            floor: None,
+            rocks: RocksConfig::default(),
+        };
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&scene, &rocks_freehand, None),
+            "rocks_freehand_watertight",
+        );
+
+        // 3. Wall priority: a straight wall bisecting the Rocks rectangle suppresses all overlapping rocks
+        let bisecting_wall = VectorObject {
+            id: 4,
+            name: "BisectingWall".into(),
+            visible: true,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[0.5, 3.0], [5.5, 3.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: Vec::new(),
+            windows: Vec::new(),
+            floor: None,
+            rocks: RocksConfig::default(),
+        };
+        let mut wall_scene = scene.clone();
+        wall_scene.objects = vec![rocks_rect.clone(), bisecting_wall.clone()];
+        let scene_mesh = build_scene_mesh(&wall_scene, None);
+        assert_watertight_2_manifold(&scene_mesh, "rocks_with_bisecting_wall");
+
+        let wall_fps = build_shape_footprints(&bisecting_wall, &wall_scene.grid, &wall_scene.wall);
+        let wall_y_mid = 3.0 * 25.4;
+        let mut has_rock_below = false;
+        let mut has_rock_above = false;
+        for v in &scene_mesh.vertices {
+            if (v.material_id - 7.0).abs() < 0.1 {
+                let p2 = Vec2::new(v.position[0], v.position[1]);
+                for fp in &wall_fps {
+                    assert!(
+                        !point_in_footprint(p2, fp),
+                        "rock vertex ({:.2}, {:.2}) must not penetrate bisecting wall footprint",
+                        p2.x,
+                        p2.y
+                    );
+                }
+                if p2.y < wall_y_mid - 6.0 {
+                    has_rock_below = true;
+                } else if p2.y > wall_y_mid + 6.0 {
+                    has_rock_above = true;
+                }
+            }
+        }
+        assert!(has_rock_below && has_rock_above, "rocks should populate both sides of the wall");
+
+        // 4. Hollow room overlapping Rocks circle suppresses rocks overlapping its perimeter wall
+        let hollow_room = VectorObject {
+            id: 5,
+            name: "HollowRoom".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [4.0, 4.0],
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: Vec::new(),
+            windows: Vec::new(),
+            floor: None,
+            rocks: RocksConfig::default(),
+        };
+        let mut room_scene = scene.clone();
+        room_scene.objects = vec![rocks_circle.clone(), hollow_room.clone()];
+        let room_mesh = build_scene_mesh(&room_scene, None);
+        assert_watertight_2_manifold(&room_mesh, "hollow_room_and_overlapping_rocks");
+        let room_fps = build_shape_footprints(&hollow_room, &room_scene.grid, &room_scene.wall);
+        for v in &room_mesh.vertices {
+            if (v.material_id - 7.0).abs() < 0.1 {
+                let p2 = Vec2::new(v.position[0], v.position[1]);
+                for fp in &room_fps {
+                    assert!(
+                        !point_in_footprint(p2, fp),
+                        "rock vertex ({:.2}, {:.2}) must not penetrate hollow room wall",
+                        p2.x,
+                        p2.y
+                    );
+                }
+            }
+        }
+
+        // 5. Rocks completely covered by a Filled shape emit zero rock vertices
+        let filled_cover = VectorObject {
+            id: 6,
+            name: "FilledCover".into(),
+            visible: true,
+            kind: ShapeKind::Rectangle {
+                min: [0.5, 0.5],
+                max: [6.0, 6.0],
+            },
+            fill_mode: FillMode::Filled,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            doors: Vec::new(),
+            windows: Vec::new(),
+            floor: None,
+            rocks: RocksConfig::default(),
+        };
+        let mut covered_scene = scene;
+        covered_scene.objects = vec![rocks_rect, filled_cover];
+        let covered_mesh = build_scene_mesh(&covered_scene, None);
+        assert_watertight_2_manifold(&covered_mesh, "rocks_fully_covered_by_filled");
+        assert!(
+            !covered_mesh.vertices.iter().any(|v| (v.material_id - 7.0).abs() < 0.1),
+            "rocks completely inside a Filled shape should be fully suppressed"
+        );
     }
 }

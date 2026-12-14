@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use glam::{DVec2, Vec2};
 
-use crate::model::{FillMode, GridConfig, ShapeKind, VectorObject, WallConfig, WallDoor};
+use crate::model::{
+    DoorFrameStyle, FillMode, GridConfig, SceneConfig, ShapeKind, VectorObject, WallConfig,
+};
 
 #[derive(Debug, Clone)]
 pub struct Footprint2D {
@@ -18,6 +20,289 @@ pub struct DoorJambPlacement {
     pub left_into_wall: Vec2,
     pub right_pos: Vec2,
     pub right_into_wall: Vec2,
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowSpan2D {
+    pub window_idx: usize,
+    pub window_id: u64,
+    pub footprint: Footprint2D,
+    pub left_pos: Vec2,
+    pub right_pos: Vec2,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RockPlacement {
+    pub center: Vec2,
+    pub rx: f32,
+    pub ry: f32,
+    pub height_mm: f32,
+    pub rot_rad: f32,
+    pub seed: u32,
+}
+
+pub fn point_in_footprint(p: Vec2, fp: &Footprint2D) -> bool {
+    if !point_in_polygon(p, &fp.outer_ccw) {
+        return false;
+    }
+    !fp.holes_cw.iter().any(|h| point_in_polygon(p, h))
+}
+
+pub fn min_dist_to_footprint(p: Vec2, fp: &Footprint2D) -> f32 {
+    let mut best = min_dist_to_loop(p, &fp.outer_ccw);
+    for h in &fp.holes_cw {
+        best = best.min(min_dist_to_loop(p, h));
+    }
+    best
+}
+
+pub fn collect_wall_priority_footprints(
+    scene: &SceneConfig,
+    exclude_obj_id: u64,
+) -> Vec<Footprint2D> {
+    let mut out = Vec::new();
+    for other in &scene.objects {
+        if !other.visible || other.id == exclude_obj_id || other.is_rocks() {
+            continue;
+        }
+        out.extend(build_shape_footprints(other, &scene.grid, &scene.wall));
+        for ws in build_window_spans_mm(other, &scene.grid, &scene.wall) {
+            out.push(ws.footprint);
+        }
+
+        let wall_t = other
+            .custom_thickness_mm
+            .unwrap_or(scene.wall.thickness_mm)
+            .max(1.0);
+        let half_w = (wall_t * 0.56).clamp(2.8, 7.5);
+        let half_d = wall_t * 0.5 + (wall_t * 0.28).clamp(1.6, 4.5);
+        for (door_idx, jamb) in compute_door_jambs_mm(other, &scene.grid) {
+            let door = &other.doors[door_idx];
+            if door.effective_frame(&scene.wall) == DoorFrameStyle::None {
+                continue;
+            }
+            for (pos, into) in [
+                (jamb.left_pos, jamb.left_into_wall),
+                (jamb.right_pos, jamb.right_into_wall),
+            ] {
+                let c = pos + into * (half_w * 0.72);
+                let along = into.normalize_or(Vec2::X);
+                let perp = Vec2::new(-along.y, along.x);
+                let hw = half_w * 1.2;
+                let hd = half_d * 1.2;
+                let outer_ccw = vec![
+                    c - along * hw - perp * hd,
+                    c + along * hw - perp * hd,
+                    c + along * hw + perp * hd,
+                    c - along * hw + perp * hd,
+                ];
+                out.push(Footprint2D {
+                    outer_ccw,
+                    holes_cw: Vec::new(),
+                    warning: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn compute_rock_placements(
+    obj: &VectorObject,
+    grid: &GridConfig,
+    blockers: &[Footprint2D],
+    wall_margin_mm: f32,
+) -> Vec<RockPlacement> {
+    if !obj.is_rocks() {
+        return Vec::new();
+    }
+    let square_mm = grid.square_size_mm();
+    let (raw_pts, closed_flag, _) = shape_centerline_points_mm(&obj.kind, square_mm);
+    let mut poly = clean_consecutive_dups(&raw_pts, closed_flag, 0.05);
+    let area = signed_area(&poly).abs();
+    if !closed_flag || poly.len() < 3 || area <= 1.0 {
+        return Vec::new();
+    }
+    ensure_ccw(&mut poly);
+
+    let mut bmin = Vec2::splat(f32::MAX);
+    let mut bmax = Vec2::splat(f32::MIN);
+    for &p in &poly {
+        bmin = bmin.min(p);
+        bmax = bmax.max(p);
+    }
+    let bw = (bmax.x - bmin.x).max(1.0);
+    let bh = (bmax.y - bmin.y).max(1.0);
+
+    let min_r = obj.rocks.min_size_mm.clamp(2.0, 25.0);
+    let max_r = obj.rocks.max_size_mm.max(min_r + 0.5).clamp(3.0, 50.0);
+    let max_h = obj.rocks.max_height_mm.clamp(3.0, 120.0);
+    let density = obj.rocks.density.clamp(0.15, 1.0);
+
+    let mut max_edge_d = min_r.max(4.0);
+    for iy in 1..=10 {
+        for ix in 1..=10 {
+            let p = Vec2::new(
+                bmin.x + bw * (ix as f32 / 11.0),
+                bmin.y + bh * (iy as f32 / 11.0),
+            );
+            if point_in_polygon(p, &poly) {
+                max_edge_d = max_edge_d.max(min_dist_to_loop(p, &poly));
+            }
+        }
+    }
+
+    let mut rng_state = (obj.id as u32)
+        .wrapping_mul(1_664_525)
+        .wrapping_add(1_013_904_223)
+        ^ obj.rocks.seed.wrapping_mul(2_654_435_761)
+        ^ 0x9E37_79B9;
+    let mut next_f32 = || -> f32 {
+        rng_state = rng_state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((rng_state >> 8) as f32) / 16_777_216.0
+    };
+
+    let clearance_from_blockers = |p: Vec2| -> f32 {
+        if blockers.is_empty() {
+            return f32::MAX;
+        }
+        let mut best = f32::MAX;
+        for fp in blockers {
+            if point_in_footprint(p, fp) {
+                return -1.0;
+            }
+            best = best.min(min_dist_to_footprint(p, fp));
+        }
+        best
+    };
+
+    let mut placed: Vec<RockPlacement> = Vec::with_capacity(96);
+    let cap_total = 160usize;
+
+    let hero_r_lo = min_r.max(max_r * 0.62);
+    let med_r_lo = min_r.max(max_r * 0.38);
+    let med_r_hi = (max_r * 0.74).max(med_r_lo + 0.3);
+    let small_r_hi = (min_r + (max_r - min_r) * 0.42).max(min_r + 0.3);
+
+    let tiers: [(f32, f32, f32, f32, f32, usize, f32, f32, f32); 3] = [
+        (
+            hero_r_lo,
+            max_r,
+            0.68,
+            1.0,
+            0.56,
+            ((area * density) / (std::f32::consts::PI * (0.8 * max_r).powi(2)) * 0.45)
+                .round()
+                .clamp(3.0, 36.0) as usize,
+            0.0,
+            0.45,
+            1.12,
+        ),
+        (
+            med_r_lo,
+            med_r_hi,
+            0.42,
+            0.78,
+            0.42,
+            ((area * density) / (std::f32::consts::PI * (0.55 * max_r).powi(2)) * 0.55)
+                .round()
+                .clamp(5.0, 56.0) as usize,
+            0.78,
+            0.45,
+            1.12,
+        ),
+        (
+            min_r,
+            small_r_hi,
+            0.22,
+            0.52,
+            0.34,
+            ((area * density) / (std::f32::consts::PI * min_r.powi(2)) * 0.45)
+                .round()
+                .clamp(6.0, 72.0) as usize,
+            0.85,
+            0.50,
+            1.25,
+        ),
+    ];
+
+    for (r_lo, r_hi, h_lo, h_hi, min_space, target_count, cluster_prob, sat_lo, sat_hi) in tiers {
+        let mut added = 0usize;
+        let max_attempts = target_count * 14;
+        for _ in 0..max_attempts {
+            if placed.len() >= cap_total || added >= target_count {
+                break;
+            }
+            let r_raw = r_lo + (r_hi - r_lo) * next_f32();
+            let c = if !placed.is_empty() && next_f32() < cluster_prob {
+                let anchor_idx = (next_f32() * placed.len() as f32) as usize % placed.len();
+                let anchor = placed[anchor_idx];
+                let ang = next_f32() * std::f32::consts::TAU;
+                let dist = (sat_lo + (sat_hi - sat_lo) * next_f32()) * (anchor.rx + r_raw);
+                anchor.center + Vec2::new(ang.cos() * dist, ang.sin() * dist)
+            } else {
+                Vec2::new(bmin.x + bw * next_f32(), bmin.y + bh * next_f32())
+            };
+
+            if !point_in_polygon(c, &poly) {
+                continue;
+            }
+
+            let clear = clearance_from_blockers(c) - wall_margin_mm;
+            if clear <= 1.6 {
+                continue;
+            }
+
+            let edge_d = min_dist_to_loop(c, &poly);
+            let pile_factor = 0.45 + 0.55 * (edge_d / max_edge_d).clamp(0.0, 1.0).sqrt();
+
+            let mut rx = r_raw;
+            let mut ry = r_raw * (0.48 + 0.47 * next_f32());
+            let mut height_mm = max_h * (h_lo + (h_hi - h_lo) * next_f32()) * pile_factor;
+
+            let max_bound_r = edge_d + min_r * 0.55;
+            if rx > max_bound_r {
+                let s = (max_bound_r / rx).clamp(0.2, 1.0);
+                rx *= s;
+                ry *= s;
+                height_mm *= s.clamp(0.5, 1.0);
+            }
+
+            if rx * 1.22 > clear {
+                let s = clear / (rx * 1.22);
+                rx *= s;
+                ry *= s;
+                height_mm *= s.clamp(0.45, 1.0);
+            }
+
+            if ry < 1.3 || rx < 1.5 || height_mm < 2.0 {
+                continue;
+            }
+
+            let too_close = placed
+                .iter()
+                .any(|o| c.distance_squared(o.center) < (min_space * (rx + o.rx)).powi(2));
+            if too_close {
+                continue;
+            }
+
+            let rot_rad = next_f32() * std::f32::consts::TAU;
+            let rock_seed = ((next_f32() * 16_777_216.0) as u32)
+                ^ (placed.len() as u32).wrapping_mul(7919)
+                ^ obj.rocks.seed;
+            placed.push(RockPlacement {
+                center: c,
+                rx,
+                ry,
+                height_mm,
+                rot_rad,
+                seed: rock_seed,
+            });
+            added += 1;
+        }
+    }
+
+    placed
 }
 
 pub fn snap_scalar(v: f32, increment: f32) -> f32 {
@@ -389,10 +674,10 @@ fn extract_centerline_span(
     out
 }
 
-pub fn split_centerline_by_doors(
+pub fn split_centerline_by_openings(
     pts: &[Vec2],
     closed: bool,
-    doors: &[WallDoor],
+    openings: &[(f32, f32)],
     unit_scale: f32,
 ) -> Vec<Vec<Vec2>> {
     if pts.len() < 2 {
@@ -403,7 +688,7 @@ pub fn split_centerline_by_doors(
     if total_len <= 1e-5 {
         return Vec::new();
     }
-    if doors.is_empty() {
+    if openings.is_empty() {
         if closed {
             let mut full = pts.to_vec();
             full.push(pts[0]);
@@ -417,9 +702,9 @@ pub fn split_centerline_by_doors(
     let eps_dup = 1e-4 * unit_scale.max(0.01);
     let mut cutouts: Vec<(f32, f32)> = Vec::new();
 
-    for d in doors {
-        let s_c = d.t.clamp(0.0, 1.0) * total_len;
-        let h = 0.5 * d.width_squares.max(0.05) * unit_scale;
+    for &(t_pos, width_squares) in openings {
+        let s_c = t_pos.clamp(0.0, 1.0) * total_len;
+        let h = 0.5 * width_squares.max(0.05) * unit_scale;
         if closed {
             if 2.0 * h >= total_len - eps_dup {
                 cutouts.push((0.0, total_len));
@@ -514,6 +799,139 @@ pub fn split_centerline_by_doors(
     result
 }
 
+pub fn build_window_spans_mm(
+    obj: &VectorObject,
+    grid: &GridConfig,
+    wall: &WallConfig,
+) -> Vec<WindowSpan2D> {
+    if !obj.supports_doors() || obj.windows.is_empty() {
+        return Vec::new();
+    }
+    let square_mm = grid.square_size_mm();
+    let thickness = obj.custom_thickness_mm.unwrap_or(wall.thickness_mm).max(0.5);
+    let half_t_win = (thickness * 0.5 - 0.03).max(0.2);
+
+    let (raw_pts, closed_flag, is_freehand) = shape_centerline_points_mm(&obj.kind, square_mm);
+    let pts = clean_consecutive_dups(&raw_pts, closed_flag, 0.05);
+    let n = pts.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let enclosed = closed_flag && n >= 3 && signed_area(&pts).abs() > 1.0;
+    let cum = centerline_cum_lengths(&pts, enclosed);
+    let total_len = *cum.last().unwrap_or(&0.0);
+    if total_len <= 1e-4 {
+        return Vec::new();
+    }
+
+    // Collect merged door cutouts so windows overlapping a doorway are skipped
+    let mut door_cutouts: Vec<(f32, f32)> = Vec::new();
+    for d in &obj.doors {
+        let s_c = d.t.clamp(0.0, 1.0) * total_len;
+        let h = 0.5 * d.width_squares.max(0.05) * square_mm;
+        if enclosed {
+            if 2.0 * h >= total_len - 0.1 {
+                door_cutouts.push((0.0, total_len));
+            } else if s_c - h < 0.0 {
+                door_cutouts.push((0.0, s_c + h));
+                door_cutouts.push((total_len + s_c - h, total_len));
+            } else if s_c + h > total_len {
+                door_cutouts.push((s_c - h, total_len));
+                door_cutouts.push((0.0, s_c + h - total_len));
+            } else {
+                door_cutouts.push((s_c - h, s_c + h));
+            }
+        } else {
+            let a = (s_c - h).max(0.0);
+            let b = (s_c + h).min(total_len);
+            if b > a {
+                door_cutouts.push((a, b));
+            }
+        }
+    }
+
+    let eps_dup = 1e-4 * square_mm.max(1.0);
+    let overlap = 0.45_f32;
+    let mut out = Vec::with_capacity(obj.windows.len());
+
+    for (window_idx, w) in obj.windows.iter().enumerate() {
+        let s_c = w.t.clamp(0.0, 1.0) * total_len;
+        if door_cutouts.iter().any(|&(a, b)| s_c >= a && s_c <= b) {
+            continue;
+        }
+        let h = 0.5 * w.width_squares.max(0.05) * square_mm;
+        let (s_left, s_right, s0, s1) = if enclosed {
+            if 2.0 * (h + overlap) >= total_len - 1.0 {
+                continue;
+            }
+            let sl = (s_c - h).rem_euclid(total_len);
+            let sr = (s_c + h).rem_euclid(total_len);
+            (
+                sl,
+                sr,
+                (sl - overlap).rem_euclid(total_len),
+                (sr + overlap).rem_euclid(total_len),
+            )
+        } else {
+            let sl = (s_c - h).max(0.0);
+            let sr = (s_c + h).min(total_len);
+            if sr - sl < 1.0 {
+                continue;
+            }
+            (sl, sr, (sl - overlap).max(0.0), (sr + overlap).min(total_len))
+        };
+
+        let (_seg_l, left_pos) = eval_centerline_at_s(&pts, &cum, s_left);
+        let (_seg_r, right_pos) = eval_centerline_at_s(&pts, &cum, s_right);
+        if right_pos.distance_squared(left_pos) < 1.0 {
+            continue;
+        }
+
+        let chain = if enclosed && s0 > s1 {
+            let mut joined = extract_centerline_span(&pts, &cum, s0, total_len, eps_dup);
+            let tail = extract_centerline_span(&pts, &cum, 0.0, s1, eps_dup);
+            let skip = joined
+                .last()
+                .zip(tail.first())
+                .map_or(false, |(a, b)| a.distance(*b) <= eps_dup);
+            let start_i = if skip { 1 } else { 0 };
+            joined.extend_from_slice(&tail[start_i..]);
+            joined
+        } else {
+            extract_centerline_span(&pts, &cum, s0, s1, eps_dup)
+        };
+        if chain.len() < 2 {
+            continue;
+        }
+
+        let mut outer = if is_freehand {
+            offset_open_polyline_rounded(&chain, half_t_win)
+        } else {
+            offset_open_polyline_miter(&chain, half_t_win)
+        };
+        untangle_self_intersections(&mut outer);
+        outer = clean_consecutive_dups(&outer, true, 0.05);
+        if outer.len() < 3 || signed_area(&outer).abs() < 0.5 {
+            continue;
+        }
+        ensure_ccw(&mut outer);
+
+        out.push(WindowSpan2D {
+            window_idx,
+            window_id: w.id,
+            footprint: Footprint2D {
+                outer_ccw: outer,
+                holes_cw: Vec::new(),
+                warning: None,
+            },
+            left_pos,
+            right_pos,
+        });
+    }
+
+    out
+}
+
 pub fn compute_door_jambs_mm(
     obj: &VectorObject,
     grid: &GridConfig,
@@ -579,6 +997,24 @@ pub fn compute_door_jambs_mm(
     out
 }
 
+pub fn build_floor_footprint_mm(obj: &VectorObject, grid: &GridConfig) -> Option<Footprint2D> {
+    if !obj.supports_floor() || obj.floor.is_none() {
+        return None;
+    }
+    let square_mm = grid.square_size_mm();
+    let (raw_pts, closed_flag, _) = shape_centerline_points_mm(&obj.kind, square_mm);
+    let mut pts = clean_consecutive_dups(&raw_pts, closed_flag, 0.05);
+    if !closed_flag || pts.len() < 3 || signed_area(&pts).abs() <= 1.0 {
+        return None;
+    }
+    ensure_ccw(&mut pts);
+    Some(Footprint2D {
+        outer_ccw: pts,
+        holes_cw: Vec::new(),
+        warning: None,
+    })
+}
+
 pub fn build_shape_footprints(
     obj: &VectorObject,
     grid: &GridConfig,
@@ -593,12 +1029,14 @@ pub fn build_shape_footprints(
 
     let enclosed = closed_flag && pts.len() >= 3 && signed_area(&pts).abs() > 1.0;
 
-    if obj.supports_doors() && !obj.doors.is_empty() {
+    if obj.supports_doors() && (!obj.doors.is_empty() || !obj.windows.is_empty()) {
         if pts.len() < 2 {
             return Vec::new();
         }
-        // Keep unflipped pts ordering so normalized door `t` matches 2D centerline projection
-        let split_chains = split_centerline_by_doors(&pts, enclosed, &obj.doors, square_mm);
+        // Keep unflipped pts ordering so normalized door/window `t` matches 2D centerline projection
+        let mut openings: Vec<(f32, f32)> = obj.doors.iter().map(|d| (d.t, d.width_squares)).collect();
+        openings.extend(obj.windows.iter().map(|w| (w.t, w.width_squares)));
+        let split_chains = split_centerline_by_openings(&pts, enclosed, &openings, square_mm);
         let mut out = Vec::with_capacity(split_chains.len());
         for chain in split_chains {
             if chain.len() < 2 {
@@ -649,6 +1087,7 @@ pub fn build_shape_footprints(
     ensure_ccw(&mut pts);
 
     match obj.fill_mode {
+        FillMode::Rocks => Vec::new(),
         FillMode::Filled => vec![Footprint2D {
             outer_ccw: pts,
             holes_cw: Vec::new(),

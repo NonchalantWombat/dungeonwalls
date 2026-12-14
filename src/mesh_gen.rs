@@ -8,12 +8,14 @@ use lyon_tessellation::{
 };
 
 use crate::geometry_2d::{
-    build_shape_footprints, compute_door_jambs_mm, dist_point_to_segment, point_in_polygon,
-    Footprint2D,
+    build_floor_footprint_mm, build_shape_footprints, build_window_spans_mm,
+    collect_wall_priority_footprints, compute_door_jambs_mm, compute_rock_placements,
+    dist_point_to_segment, point_in_polygon, Footprint2D, RockPlacement,
 };
 use crate::heightmap::Heightmap;
 use crate::model::{
-    DoorFrameStyle, PresetTexture, SceneConfig, TextureConfig, TopStyle, VectorObject,
+    DoorFrameStyle, FloorTexture, PresetTexture, SceneConfig, TextureConfig, TopStyle,
+    VectorObject, WindowFrameStyle,
 };
 
 #[repr(C)]
@@ -58,11 +60,26 @@ pub fn build_scene_mesh(scene: &SceneConfig, heightmap: Option<&Heightmap>) -> W
         }
     }
 
+    let mut floor_hm_cache: HashMap<PresetTexture, Heightmap> = HashMap::new();
+    let wall_margin_mm = 0.45
+        + if scene.texture.preset != PresetTexture::None {
+            scene.texture.relief_depth_mm.max(0.0) * 0.65
+        } else {
+            0.0
+        };
     for obj in &scene.objects {
         if !obj.visible {
             continue;
         }
-        append_object_mesh(&mut out, obj, scene, effective_hm, &door_zones);
+        append_object_mesh(
+            &mut out,
+            obj,
+            scene,
+            effective_hm,
+            &door_zones,
+            &mut floor_hm_cache,
+            wall_margin_mm,
+        );
     }
 
     out
@@ -83,7 +100,22 @@ pub fn build_single_object_mesh(
     };
     let mut door_zones: Vec<DoorExclusionZone> = Vec::new();
     collect_object_door_zones(&mut door_zones, obj, scene);
-    append_object_mesh(&mut out, obj, scene, effective_hm, &door_zones);
+    let mut floor_hm_cache: HashMap<PresetTexture, Heightmap> = HashMap::new();
+    let wall_margin_mm = 0.45
+        + if scene.texture.preset != PresetTexture::None {
+            scene.texture.relief_depth_mm.max(0.0) * 0.65
+        } else {
+            0.0
+        };
+    append_object_mesh(
+        &mut out,
+        obj,
+        scene,
+        effective_hm,
+        &door_zones,
+        &mut floor_hm_cache,
+        wall_margin_mm,
+    );
     out
 }
 
@@ -93,14 +125,40 @@ fn append_object_mesh(
     scene: &SceneConfig,
     heightmap: Option<&Heightmap>,
     door_zones: &[DoorExclusionZone],
+    floor_hm_cache: &mut HashMap<PresetTexture, Heightmap>,
+    wall_margin_mm: f32,
 ) {
+    if obj.is_rocks() {
+        append_rock_cluster_mesh(out, obj, scene, wall_margin_mm);
+        return;
+    }
+
+    let wall_full_h = obj.custom_height_mm.unwrap_or(scene.wall.height_mm).max(1.0);
+    let top_style = obj.effective_top_style(&scene.wall);
+
     let footprints = build_shape_footprints(obj, &scene.grid, &scene.wall);
     for fp in &footprints {
-        append_footprint_mesh(out, fp, obj, scene, heightmap, door_zones);
+        append_footprint_mesh(
+            out,
+            fp,
+            obj,
+            scene,
+            heightmap,
+            door_zones,
+            0.0,
+            wall_full_h,
+            wall_full_h,
+            top_style,
+            scene.texture.texture_top,
+        );
     }
+
     append_door_frames(out, obj, scene);
+    append_window_sections_and_frames(out, obj, scene, heightmap, door_zones);
+    append_floor_mesh(out, obj, scene, floor_hm_cache);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_footprint_mesh(
     out: &mut WallMesh,
     fp: &Footprint2D,
@@ -108,20 +166,22 @@ fn append_footprint_mesh(
     scene: &SceneConfig,
     heightmap: Option<&Heightmap>,
     door_zones: &[DoorExclusionZone],
+    z_base: f32,
+    z_top_base: f32,
+    wall_full_height_mm: f32,
+    top_style: TopStyle,
+    allow_texture_top: bool,
 ) {
     if let Some(w) = &fp.warning {
         out.warnings.push(w.clone());
     }
 
-    let z_base = 0.0_f32;
-    let height_mm = obj.custom_height_mm.unwrap_or(scene.wall.height_mm).max(1.0);
     let wall_thickness_mm = obj.custom_thickness_mm.unwrap_or(scene.wall.thickness_mm).max(1.0);
     let step_mm = scene.texture.mesh_step_mm.clamp(0.2, 4.0);
     let tile_mm = (scene.texture.tile_size_in * 25.4).max(2.0);
     let relief_mm = scene.texture.relief_depth_mm.max(0.0);
     let has_base_hm = heightmap.is_some() && relief_mm > 0.01;
     let has_surface_relief = has_base_hm || scene.texture.has_grime_effect(has_base_hm);
-    let top_style = obj.effective_top_style(&scene.wall);
     let needs_perimeter_subdiv = has_surface_relief || top_style != TopStyle::Flat;
     let obj_id_attr = obj.id as f32;
     let seed = (obj.id as u32).wrapping_mul(2_654_435_761);
@@ -138,7 +198,8 @@ fn append_footprint_mesh(
             out,
             sl,
             z_base,
-            height_mm,
+            z_top_base,
+            wall_full_height_mm,
             wall_thickness_mm,
             top_style,
             scene.wall.jagged_amplitude_mm,
@@ -160,7 +221,7 @@ fn append_footprint_mesh(
         fp,
         &sub_loops,
         z_base,
-        height_mm,
+        z_top_base,
         top_style,
         scene.wall.jagged_amplitude_mm,
         scene.wall.jagged_frequency,
@@ -172,6 +233,7 @@ fn append_footprint_mesh(
         &scene.texture,
         tile_mm,
         relief_mm,
+        allow_texture_top,
         door_zones,
         obj_id_attr,
     );
@@ -423,7 +485,8 @@ fn emit_wall_strip(
     out: &mut WallMesh,
     sl: &SubdividedLoop,
     z_base: f32,
-    height_mm: f32,
+    z_top_base: f32,
+    wall_full_height_mm: f32,
     wall_thickness_mm: f32,
     top_style: TopStyle,
     jagged_amp_mm: f32,
@@ -445,9 +508,20 @@ fn emit_wall_strip(
     let local_heights: Vec<f32> = sl
         .pts
         .iter()
-        .map(|&p| effective_rim_height(p, height_mm, top_style, jagged_amp_mm, jagged_freq, seed))
+        .map(|&p| {
+            let z_top = effective_rim_height(
+                p,
+                z_top_base,
+                top_style,
+                jagged_amp_mm,
+                jagged_freq,
+                seed,
+            )
+            .max(z_base + 0.8);
+            z_top - z_base
+        })
         .collect();
-    let max_h = local_heights.iter().copied().fold(height_mm, f32::max);
+    let max_h = local_heights.iter().copied().fold(0.8_f32, f32::max);
 
     let has_base_hm = heightmap.is_some() && relief_mm > 0.01;
     let has_surface_relief = has_base_hm || texture.has_grime_effect(has_base_hm);
@@ -517,19 +591,21 @@ fn emit_wall_strip(
         for i in 0..m {
             let h_i = local_heights[i];
             let z_rel = h_i * frac;
+            let z_world = z_base + z_rel;
             let border = 1.2_f32.min(h_i * 0.15);
             let taper = if j == 0 || j == nz {
                 0.0
             } else {
                 smoothstep(0.0, border, z_rel) * smoothstep(0.0, border, h_i - z_rel)
             };
-            let door_mask = door_suppression_mask(door_zones, sl.pts[i], z_base + z_rel);
+            let door_mask = door_suppression_mask(door_zones, sl.pts[i], z_world);
             let combined_taper = taper * door_mask;
             let u_coord = sl.arc_s[i] / tile_mm;
-            let v_coord = 1.0 - (z_rel / tile_mm);
+            let v_coord = 1.0 - (z_world / tile_mm);
             let disp = if combined_taper > 0.0 {
-                let world_pos = Vec3::new(sl.pts[i].x, sl.pts[i].y, z_base + z_rel);
-                let grime = sample_grime_layer(world_pos, frac, texture);
+                let world_pos = Vec3::new(sl.pts[i].x, sl.pts[i].y, z_world);
+                let frac_world = (z_world / wall_full_height_mm.max(1.0)).clamp(0.0, 1.0);
+                let grime = sample_grime_layer(world_pos, frac_world, texture);
                 let base_disp = match heightmap {
                     Some(hm) if has_base_hm => {
                         hm.sample_tiled(u_coord + grime.uv_warp.x, v_coord + grime.uv_warp.y)
@@ -543,7 +619,7 @@ fn emit_wall_strip(
                 0.0
             };
             let xy = sl.pts[i] + sl.disp_n[i] * disp;
-            positions[j * m + i] = Vec3::new(xy.x, xy.y, z_base + z_rel);
+            positions[j * m + i] = Vec3::new(xy.x, xy.y, z_world);
         }
     }
 
@@ -600,7 +676,7 @@ fn emit_caps(
     fp: &Footprint2D,
     sub_loops: &[SubdividedLoop],
     z_base: f32,
-    height_mm: f32,
+    z_top_base: f32,
     top_style: TopStyle,
     jagged_amp_mm: f32,
     jagged_freq: f32,
@@ -612,6 +688,7 @@ fn emit_caps(
     texture: &TextureConfig,
     tile_mm: f32,
     relief_mm: f32,
+    allow_texture_top: bool,
     door_zones: &[DoorExclusionZone],
     obj_id: f32,
 ) {
@@ -643,15 +720,17 @@ fn emit_caps(
     }
 
     // 2. Top Cap
+    let z_top_clamped = z_top_base.max(z_base + 0.8);
     let has_base_hm = heightmap.is_some() && relief_mm > 0.01;
-    let apply_tex = texture.texture_top && (has_base_hm || texture.has_grime_effect(has_base_hm));
+    let apply_tex =
+        allow_texture_top && texture.texture_top && (has_base_hm || texture.has_grime_effect(has_base_hm));
     let needs_top_grid = apply_tex || top_style != TopStyle::Flat;
 
     if !needs_top_grid {
         let top_base = out.vertices.len() as u32;
         for &p in &bot_verts {
             out.vertices.push(MeshVertex {
-                position: [p.x, p.y, z_base + height_mm],
+                position: [p.x, p.y, z_top_clamped],
                 normal: [0.0, 0.0, 1.0],
                 material_id: 1.0,
                 object_id: obj_id,
@@ -666,26 +745,26 @@ fn emit_caps(
 
     // Build uniform interior grid + CDT-flipped collar for top surface
     let (top_verts, top_tris) =
-        build_uniform_top_triangulation(fp, &cap_verts, &loop_ranges, sub_loops, step_mm);
+        build_uniform_top_triangulation(fp, &cap_verts, &loop_ranges, sub_loops, step_mm, None);
     if top_tris.is_empty() {
         return;
     }
 
     // Compute base top Z elevation per vertex according to TopStyle
-    let mut z_shape = vec![z_base + height_mm; top_verts.len()];
+    let mut z_shape = vec![z_top_clamped; top_verts.len()];
     match top_style {
         TopStyle::Flat => {}
         TopStyle::Jagged => {
             for (vi, &p) in top_verts.iter().enumerate() {
-                let h = effective_rim_height(
+                z_shape[vi] = effective_rim_height(
                     p,
-                    height_mm,
+                    z_top_base,
                     TopStyle::Jagged,
                     jagged_amp_mm,
                     jagged_freq,
                     seed,
-                );
-                z_shape[vi] = z_base + h;
+                )
+                .max(z_base + 0.8);
             }
         }
         TopStyle::Domed => {
@@ -738,7 +817,7 @@ fn emit_caps(
             let exp = dome_roundness.clamp(0.2, 2.0);
             for vi in boundary_count..top_verts.len() {
                 let u = (phi[vi] / phi_max).clamp(0.0, 1.0);
-                z_shape[vi] = z_base + height_mm + dome_height_mm.max(0.0) * u.powf(exp);
+                z_shape[vi] = z_top_clamped + dome_height_mm.max(0.0) * u.powf(exp);
             }
         }
     }
@@ -761,7 +840,7 @@ fn emit_caps(
             base_norm[b] += fn_vec;
             base_norm[c] += fn_vec;
         }
-        let max_inward = (height_mm * 0.20).min(1.25);
+        let max_inward = ((z_top_clamped - z_base).max(1.0) * 0.20).min(1.25);
         for vi in boundary_count..top_verts.len() {
             let p = top_verts[vi];
             let min_d = min_dist_to_fp(p, fp);
@@ -903,12 +982,19 @@ fn tessellate_footprint_coarse(
     (verts, tris)
 }
 
+fn floor_grid_step(bbox_w: f32, bbox_h: f32, step_mm: f32, square_mm: f32) -> f32 {
+    let raw_step = step_mm.max(((bbox_w * bbox_h) / 90_000.0).sqrt());
+    let divs = (square_mm / raw_step).round().max(6.0);
+    square_mm / divs
+}
+
 fn build_uniform_top_triangulation(
     fp: &Footprint2D,
     boundary_verts: &[Vec2],
     loop_ranges: &[(usize, usize)],
     sub_loops: &[SubdividedLoop],
     step_mm: f32,
+    align_grid_mm: Option<f32>,
 ) -> (Vec<Vec2>, Vec<[usize; 3]>) {
     let mut bmin = Vec2::splat(f32::MAX);
     let mut bmax = Vec2::splat(f32::MIN);
@@ -918,10 +1004,27 @@ fn build_uniform_top_triangulation(
     }
     let bbox_w = (bmax.x - bmin.x).max(0.1);
     let bbox_h = (bmax.y - bmin.y).max(0.1);
-    let grid_step = step_mm.max(((bbox_w * bbox_h) / 120_000.0).sqrt());
-
-    let nx = (bbox_w / grid_step).floor() as usize;
-    let ny = (bbox_h / grid_step).floor() as usize;
+    let (grid_step, ox, oy, nx, ny) = if let Some(square_mm) = align_grid_mm {
+        let gs = floor_grid_step(bbox_w, bbox_h, step_mm, square_mm.max(2.0));
+        let ix0 = (bmin.x / gs).ceil() as i32;
+        let ix1 = (bmax.x / gs).floor() as i32;
+        let iy0 = (bmin.y / gs).ceil() as i32;
+        let iy1 = (bmax.y / gs).floor() as i32;
+        (
+            gs,
+            ix0 as f32 * gs,
+            iy0 as f32 * gs,
+            (ix1 - ix0).max(0) as usize,
+            (iy1 - iy0).max(0) as usize,
+        )
+    } else {
+        let gs = step_mm.max(((bbox_w * bbox_h) / 120_000.0).sqrt());
+        let nx = (bbox_w / gs).floor() as usize;
+        let ny = (bbox_h / gs).floor() as usize;
+        let ox = bmin.x + 0.5 * (bbox_w - nx as f32 * gs);
+        let oy = bmin.y + 0.5 * (bbox_h - ny as f32 * gs);
+        (gs, ox, oy, nx, ny)
+    };
 
     let mut verts = boundary_verts.to_vec();
     let mut interior_tris: Vec<[usize; 3]> = Vec::new();
@@ -931,8 +1034,6 @@ fn build_uniform_top_triangulation(
 
     if nx >= 2 && ny >= 2 {
         let min_clear = grid_step * 0.55;
-        let ox = bmin.x + 0.5 * (bbox_w - nx as f32 * grid_step);
-        let oy = bmin.y + 0.5 * (bbox_h - ny as f32 * grid_step);
         let gpos = |vx: usize, vy: usize| Vec2::new(ox + vx as f32 * grid_step, oy + vy as f32 * grid_step);
 
         // Evaluate whether each grid vertex is safely inside the footprint
@@ -1553,6 +1654,7 @@ struct DoorExclusionZone {
     half_along: f32,
     half_perp: f32,
     z_min: f32,
+    z_max: f32,
     fade_mm: f32,
 }
 
@@ -1562,8 +1664,10 @@ impl DoorExclusionZone {
         let dx = d.dot(self.along).abs() - self.half_along;
         let dy = d.dot(self.perp).abs() - self.half_perp;
         let dist_xy = Vec2::new(dx.max(0.0), dy.max(0.0)).length();
-        let dz = if self.z_min > 0.0 {
-            (self.z_min - z_mm).max(0.0)
+        let dz = if z_mm < self.z_min {
+            self.z_min - z_mm
+        } else if z_mm > self.z_max {
+            z_mm - self.z_max
         } else {
             0.0
         };
@@ -1592,21 +1696,31 @@ fn door_frame_half_dims(wall_t: f32) -> (f32, f32) {
     (half_w, half_d)
 }
 
+fn window_vertical_bounds(sill_mm: f32, win_h_mm: f32, eff_wall_h: f32) -> (f32, f32) {
+    let wall_h = eff_wall_h.max(4.5);
+    let sill_z = sill_mm.clamp(1.5, (wall_h - 3.0).max(1.5));
+    let head_z = (sill_z + win_h_mm.max(2.0)).min((wall_h - 1.5).max(sill_z + 1.2));
+    (sill_z, head_z)
+}
+
+fn window_frame_dims(wall_t: f32) -> (f32, f32) {
+    let trim_w = (wall_t * 0.30).clamp(1.6, 3.2);
+    let frame_hd = wall_t * 0.5 + (wall_t * 0.22).clamp(1.2, 2.6);
+    (trim_w, frame_hd)
+}
+
 fn collect_object_door_zones(
     out: &mut Vec<DoorExclusionZone>,
     obj: &VectorObject,
     scene: &SceneConfig,
 ) {
-    let jambs = compute_door_jambs_mm(obj, &scene.grid);
-    if jambs.is_empty() {
-        return;
-    }
     let base_height_mm = obj.custom_height_mm.unwrap_or(scene.wall.height_mm).max(4.0);
     let wall_t = obj.custom_thickness_mm.unwrap_or(scene.wall.thickness_mm).max(1.0);
     let top_style = obj.effective_top_style(&scene.wall);
     let obj_seed = (obj.id as u32).wrapping_mul(2_654_435_761);
     let (half_w, half_d) = door_frame_half_dims(wall_t);
 
+    let jambs = compute_door_jambs_mm(obj, &scene.grid);
     for (door_idx, jamb) in jambs {
         let door = &obj.doors[door_idx];
         let style = door.effective_frame(&scene.wall);
@@ -1625,6 +1739,7 @@ fn collect_object_door_zones(
             half_along: half_w * 1.25,
             half_perp: half_d * 1.30,
             z_min: 0.0,
+            z_max: f32::MAX,
             fade_mm: 1.8,
         });
 
@@ -1636,6 +1751,7 @@ fn collect_object_door_zones(
             half_along: half_w * 1.25,
             half_perp: half_d * 1.30,
             z_min: 0.0,
+            z_max: f32::MAX,
             fade_mm: 1.8,
         });
 
@@ -1681,9 +1797,290 @@ fn collect_object_door_zones(
                 half_along: 0.5 * span_cc + ext + 0.5,
                 half_perp: half_d * 1.30,
                 z_min: (h_lvl - haunch - 1.5).max(0.0),
+                z_max: f32::MAX,
                 fade_mm: 1.8,
             });
         }
+    }
+
+    let (trim_w, frame_hd) = window_frame_dims(wall_t);
+    for ws in build_window_spans_mm(obj, &scene.grid, &scene.wall) {
+        let win = &obj.windows[ws.window_idx];
+        let style = win.effective_frame(&scene.wall);
+        if style == WindowFrameStyle::None {
+            continue;
+        }
+        let delta = ws.right_pos - ws.left_pos;
+        let span = delta.length();
+        if span < 1.0 {
+            continue;
+        }
+        let min_rim_h = ws
+            .footprint
+            .outer_ccw
+            .iter()
+            .map(|&p| {
+                effective_rim_height(
+                    p,
+                    base_height_mm,
+                    top_style,
+                    scene.wall.jagged_amplitude_mm,
+                    scene.wall.jagged_frequency,
+                    obj_seed,
+                )
+            })
+            .fold(f32::MAX, f32::min);
+        let (sill_z, head_z) = window_vertical_bounds(win.sill_height_mm, win.height_mm, min_rim_h);
+        let forward = delta / span;
+        out.push(DoorExclusionZone {
+            center: ws.left_pos.lerp(ws.right_pos, 0.5),
+            along: forward,
+            perp: Vec2::new(-forward.y, forward.x),
+            half_along: 0.5 * span + trim_w * 1.60,
+            half_perp: frame_hd * 1.35,
+            z_min: (sill_z - trim_w - 0.8).max(0.0),
+            z_max: head_z + trim_w + 1.0,
+            fade_mm: 1.6,
+        });
+    }
+}
+
+fn append_window_sections_and_frames(
+    out: &mut WallMesh,
+    obj: &VectorObject,
+    scene: &SceneConfig,
+    heightmap: Option<&Heightmap>,
+    door_zones: &[DoorExclusionZone],
+) {
+    let spans = build_window_spans_mm(obj, &scene.grid, &scene.wall);
+    if spans.is_empty() {
+        return;
+    }
+    let wall_full_h = obj.custom_height_mm.unwrap_or(scene.wall.height_mm).max(4.5);
+    let wall_t = obj.custom_thickness_mm.unwrap_or(scene.wall.thickness_mm).max(1.0);
+    let top_style = obj.effective_top_style(&scene.wall);
+    let obj_seed = (obj.id as u32).wrapping_mul(2_654_435_761);
+    let obj_id_attr = obj.id as f32;
+
+    for ws in spans {
+        let win = &obj.windows[ws.window_idx];
+        let min_rim_h = ws
+            .footprint
+            .outer_ccw
+            .iter()
+            .map(|&p| {
+                effective_rim_height(
+                    p,
+                    wall_full_h,
+                    top_style,
+                    scene.wall.jagged_amplitude_mm,
+                    scene.wall.jagged_frequency,
+                    obj_seed,
+                )
+            })
+            .fold(wall_full_h, f32::min);
+        let (sill_z, head_z) = window_vertical_bounds(win.sill_height_mm, win.height_mm, min_rim_h);
+
+        // Lower wall apron below sill (Z = 0..sill_z)
+        append_footprint_mesh(
+            out,
+            &ws.footprint,
+            obj,
+            scene,
+            heightmap,
+            door_zones,
+            0.0,
+            sill_z,
+            wall_full_h,
+            TopStyle::Flat,
+            false,
+        );
+
+        // Upper wall header above window head (Z = head_z..wall_top)
+        if min_rim_h - head_z >= 1.2 {
+            let z_top_header = (wall_full_h - 0.03).max(head_z + 0.8);
+            append_footprint_mesh(
+                out,
+                &ws.footprint,
+                obj,
+                scene,
+                heightmap,
+                door_zones,
+                head_z,
+                z_top_header,
+                wall_full_h,
+                top_style,
+                scene.texture.texture_top,
+            );
+        }
+
+        let style = win.effective_frame(&scene.wall);
+        if style != WindowFrameStyle::None {
+            emit_window_frame(
+                out,
+                ws.left_pos,
+                ws.right_pos,
+                sill_z,
+                head_z,
+                wall_t,
+                style,
+                ws.window_id,
+                obj_id_attr,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_window_frame(
+    out: &mut WallMesh,
+    left_pos: Vec2,
+    right_pos: Vec2,
+    sill_z: f32,
+    head_z: f32,
+    wall_t: f32,
+    style: WindowFrameStyle,
+    _window_id: u64,
+    obj_id: f32,
+) {
+    let delta = right_pos - left_pos;
+    let span = delta.length();
+    if span < 2.0 {
+        return;
+    }
+    let forward2 = delta / span;
+    let perp2 = Vec2::new(-forward2.y, forward2.x);
+    let forward = Vec3::new(forward2.x, forward2.y, 0.0);
+    let u_axis = Vec3::new(-forward2.y, forward2.x, 0.0);
+    let v_axis = Vec3::Z;
+    let mid = Vec3::new(
+        0.5 * (left_pos.x + right_pos.x),
+        0.5 * (left_pos.y + right_pos.y),
+        0.0,
+    );
+    let mid2 = 0.5 * (left_pos + right_pos);
+
+    let (trim_w, frame_hd) = window_frame_dims(wall_t);
+    let frame_mat = match style {
+        WindowFrameStyle::WoodenFrame | WindowFrameStyle::WoodenMullions => 2.0,
+        _ => 3.0,
+    };
+
+    let make_h_ring = |s: f32, z_bot: f32, z_top: f32, hd: f32, bev: f32| -> Vec<Vec3> {
+        let base = mid + forward * s;
+        let cz = 0.5 * (z_bot + z_top);
+        let hz = (0.5 * (z_top - z_bot)).max(0.35);
+        let cu = bev.min(hd * 0.40);
+        let cv = bev.min(hz * 0.40);
+        let profile = [
+            (hd - cu, -hz),
+            (hd, -hz + cv),
+            (hd, hz - cv),
+            (hd - cu, hz),
+            (-hd + cu, hz),
+            (-hd, hz - cv),
+            (-hd, -hz + cv),
+            (-hd + cu, -hz),
+        ];
+        profile
+            .iter()
+            .map(|&(u, v)| base + u_axis * u + v_axis * (cz + v))
+            .collect()
+    };
+
+    let emit_h_bar = |out: &mut WallMesh, s0: f32, s1: f32, z_bot: f32, z_top: f32, hd: f32, mat: f32| {
+        let rings = vec![
+            make_h_ring(s0, z_bot, z_top, hd, 0.45),
+            make_h_ring(s1, z_bot, z_top, hd, 0.45),
+        ];
+        emit_closed_tube(out, &rings, mat, obj_id, false);
+    };
+
+    let emit_v_post = |out: &mut WallMesh, s_c: f32, z0: f32, z1: f32, hw: f32, hd: f32, mat: f32| {
+        let c = mid2 + forward2 * s_c;
+        let ch = (hw.min(hd) * 0.25).clamp(0.25, 0.9);
+        let z_lo = z0;
+        let z_hi = z1.max(z0 + 0.8);
+        let r2d = [
+            (z_lo, chamfered_rect_2d(c, forward2, perp2, hw, hd, ch)),
+            (z_hi, chamfered_rect_2d(c, forward2, perp2, hw, hd, ch)),
+        ];
+        emit_closed_tube(out, &rings_2d_to_3d(&r2d), mat, obj_id, false);
+    };
+
+    // 1. Projecting bottom sill
+    let sill_zb = (sill_z - trim_w * 0.85).max(0.2);
+    let sill_zt = (sill_z + trim_w * 0.45).max(sill_zb + 1.0);
+    emit_h_bar(
+        out,
+        -0.5 * span - trim_w * 1.45,
+        0.5 * span + trim_w * 1.45,
+        sill_zb,
+        sill_zt,
+        frame_hd * 1.18,
+        frame_mat,
+    );
+
+    // 2. Top header lintel/trim
+    let head_zb = head_z - trim_w * 0.45;
+    let head_zt = (head_z + trim_w * 0.90).max(head_zb + 1.0);
+    emit_h_bar(
+        out,
+        -0.5 * span - trim_w * 1.35,
+        0.5 * span + trim_w * 1.35,
+        head_zb,
+        head_zt,
+        frame_hd * 1.10,
+        frame_mat,
+    );
+
+    // 3. Left & right vertical jamb trims
+    let jamb_hw = trim_w * 0.65;
+    let jamb_s = (0.5 * span - trim_w * 0.35).max(jamb_hw);
+    let jamb_z0 = sill_z + trim_w * 0.25;
+    let jamb_z1 = (head_z - trim_w * 0.25).max(jamb_z0 + 1.0);
+    emit_v_post(out, -jamb_s, jamb_z0, jamb_z1, jamb_hw, frame_hd, frame_mat);
+    emit_v_post(out, jamb_s, jamb_z0, jamb_z1, jamb_hw, frame_hd, frame_mat);
+
+    // 4. Optional mullions or iron bars inside the window opening
+    match style {
+        WindowFrameStyle::WoodenMullions => {
+            let m_z0 = sill_z + trim_w * 0.20;
+            let m_z1 = (head_z - trim_w * 0.20).max(m_z0 + 1.0);
+            if m_z1 - m_z0 > trim_w * 1.2 {
+                let hw_m = (wall_t * 0.14).clamp(0.75, 1.4);
+                let hd_m = (wall_t * 0.30).max(1.2);
+                emit_v_post(out, 0.0, m_z0, m_z1, hw_m, hd_m, 2.0);
+            }
+            if span > trim_w * 2.0 {
+                let z_mid = 0.5 * (sill_z + head_z);
+                let hz_t = (wall_t * 0.13).clamp(0.70, 1.3);
+                // Strictly narrower hd than vertical mullion so their cross has zero coincident edges
+                let hd_t = (wall_t * 0.20).max(0.8);
+                emit_h_bar(
+                    out,
+                    -0.5 * span + trim_w * 0.20,
+                    0.5 * span - trim_w * 0.20,
+                    z_mid - hz_t,
+                    z_mid + hz_t,
+                    hd_t,
+                    2.0,
+                );
+            }
+        }
+        WindowFrameStyle::DungeonBars => {
+            let bar_count = ((span / 7.0).round() as usize).clamp(2, 6);
+            let inner_span = (span - trim_w * 1.4).max(2.0);
+            let r_bar = (wall_t * 0.12).clamp(0.65, 1.25);
+            let b_z0 = sill_z + trim_w * 0.20;
+            let b_z1 = (head_z - trim_w * 0.20).max(b_z0 + 1.0);
+            for k in 0..bar_count {
+                let f = (k as f32 + 1.0) / (bar_count as f32 + 1.0);
+                let s_c = -0.5 * inner_span + inner_span * f;
+                emit_v_post(out, s_c, b_z0, b_z1, r_bar, r_bar, 4.0);
+            }
+        }
+        WindowFrameStyle::None | WindowFrameStyle::WoodenFrame | WindowFrameStyle::StoneFrame => {}
     }
 }
 
@@ -2329,5 +2726,624 @@ fn emit_closed_tube(
                 ]);
             }
         }
+    }
+}
+
+fn append_floor_mesh(
+    out: &mut WallMesh,
+    obj: &VectorObject,
+    scene: &SceneConfig,
+    floor_hm_cache: &mut HashMap<PresetTexture, Heightmap>,
+) {
+    if !obj.supports_floor() {
+        return;
+    }
+    let Some(floor) = &obj.floor else {
+        return;
+    };
+    let Some(fp) = build_floor_footprint_mm(obj, &scene.grid) else {
+        return;
+    };
+
+    let floor_h = floor.thickness_mm.clamp(1.2, 20.0);
+    let square_mm = scene.grid.square_size_mm().max(2.0);
+    let obj_id = obj.id as f32;
+    let mat_id = match floor.texture {
+        FloorTexture::WoodPlanks => 6.0,
+        _ => 5.0,
+    };
+
+    let has_tex = floor.texture != FloorTexture::None && floor.relief_depth_mm > 0.01;
+    let needs_grid = has_tex || floor.show_grid;
+    let step_mm = scene.texture.mesh_step_mm.clamp(0.45, 2.5);
+
+    let sl = subdivide_loop(&fp.outer_ccw, needs_grid, step_mm);
+    let m = sl.pts.len();
+    if m < 3 {
+        return;
+    }
+    let loop_ranges = [(0usize, m)];
+    let sub_loops = [sl];
+
+    // 1. Bottom Cap (flat on Z = 0.0)
+    let (bot_verts, bot_tris) =
+        tessellate_footprint_coarse(&fp, &sub_loops[0].pts, &loop_ranges, &sub_loops);
+    let bot_base = out.vertices.len() as u32;
+    for &p in &bot_verts {
+        out.vertices.push(MeshVertex {
+            position: [p.x, p.y, 0.0],
+            normal: [0.0, 0.0, -1.0],
+            material_id: mat_id,
+            object_id: obj_id,
+        });
+    }
+    for &[a, b, c] in &bot_tris {
+        out.indices
+            .extend_from_slice(&[bot_base + a as u32, bot_base + c as u32, bot_base + b as u32]);
+    }
+
+    // 2. Vertical side rim (Z = 0.0 .. floor_h)
+    for i in 0..m {
+        let p0 = sub_loops[0].pts[i];
+        let p1 = sub_loops[0].pts[(i + 1) % m];
+        let d = (p1 - p0).normalize_or_zero();
+        let n3 = [d.y, -d.x, 0.0];
+        let base_v = out.vertices.len() as u32;
+        out.vertices.push(MeshVertex {
+            position: [p0.x, p0.y, 0.0],
+            normal: n3,
+            material_id: mat_id,
+            object_id: obj_id,
+        });
+        out.vertices.push(MeshVertex {
+            position: [p1.x, p1.y, 0.0],
+            normal: n3,
+            material_id: mat_id,
+            object_id: obj_id,
+        });
+        out.vertices.push(MeshVertex {
+            position: [p1.x, p1.y, floor_h],
+            normal: n3,
+            material_id: mat_id,
+            object_id: obj_id,
+        });
+        out.vertices.push(MeshVertex {
+            position: [p0.x, p0.y, floor_h],
+            normal: n3,
+            material_id: mat_id,
+            object_id: obj_id,
+        });
+        out.indices.extend_from_slice(&[
+            base_v,
+            base_v + 1,
+            base_v + 2,
+            base_v,
+            base_v + 2,
+            base_v + 3,
+        ]);
+    }
+
+    // 3. Top Cap (either smooth coarse cap or textured + world-grid-engraved surface)
+    if !needs_grid {
+        let top_base = out.vertices.len() as u32;
+        for &p in &bot_verts {
+            out.vertices.push(MeshVertex {
+                position: [p.x, p.y, floor_h],
+                normal: [0.0, 0.0, 1.0],
+                material_id: mat_id,
+                object_id: obj_id,
+            });
+        }
+        for &[a, b, c] in &bot_tris {
+            out.indices
+                .extend_from_slice(&[top_base + a as u32, top_base + b as u32, top_base + c as u32]);
+        }
+        return;
+    }
+
+    let boundary_count = sub_loops[0].pts.len();
+    let (top_verts, top_tris) = build_uniform_top_triangulation(
+        &fp,
+        &sub_loops[0].pts,
+        &loop_ranges,
+        &sub_loops,
+        step_mm,
+        if floor.show_grid {
+            Some(square_mm)
+        } else {
+            None
+        },
+    );
+    if top_tris.is_empty() {
+        return;
+    }
+
+    let mut bmin = Vec2::splat(f32::MAX);
+    let mut bmax = Vec2::splat(f32::MIN);
+    for &p in &fp.outer_ccw {
+        bmin = bmin.min(p);
+        bmax = bmax.max(p);
+    }
+    let bbox_w = (bmax.x - bmin.x).max(0.1);
+    let bbox_h = (bmax.y - bmin.y).max(0.1);
+    let actual_step = if floor.show_grid {
+        floor_grid_step(bbox_w, bbox_h, step_mm, square_mm)
+    } else {
+        step_mm.max(((bbox_w * bbox_h) / 120_000.0).sqrt())
+    };
+    let eff_half_w = (floor.grid_width_mm * 0.5)
+        .clamp(0.3, 3.0)
+        .max(actual_step * 0.85);
+    let groove_depth = floor.grid_depth_mm.clamp(0.0, (floor_h - 0.6).max(0.0));
+    let tile_mm = (floor.tile_size_in * 25.4).max(2.0);
+    let relief_mm = floor.relief_depth_mm.max(0.0);
+
+    let floor_hm: Option<&Heightmap> = if has_tex {
+        let preset = floor.texture.to_preset();
+        if preset != PresetTexture::None {
+            Some(floor_hm_cache.entry(preset).or_insert_with(|| {
+                let mut hm = Heightmap::from_preset(preset).expect("non-None preset");
+                hm.apply_processing(1.15, false, 0);
+                hm
+            }))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut pos3: Vec<Vec3> = top_verts
+        .iter()
+        .map(|&p| Vec3::new(p.x, p.y, floor_h))
+        .collect();
+
+    for vi in boundary_count..top_verts.len() {
+        let p = top_verts[vi];
+        let edge_taper = smoothstep(0.0, 1.0, min_dist_to_fp(p, &fp));
+        if edge_taper <= 0.0 {
+            continue;
+        }
+        let groove = if floor.show_grid {
+            let rx = p.x.rem_euclid(square_mm);
+            let ry = p.y.rem_euclid(square_mm);
+            let d_grid = rx.min(square_mm - rx).min(ry.min(square_mm - ry));
+            1.0 - smoothstep(eff_half_w * 0.12, eff_half_w, d_grid)
+        } else {
+            0.0
+        };
+        let tex_disp = match floor_hm {
+            Some(hm) => hm.sample_tiled(p.x / tile_mm, p.y / tile_mm) * relief_mm,
+            None => 0.0,
+        };
+        let dz = (tex_disp * (1.0 - 0.75 * groove) - groove * groove_depth) * edge_taper;
+        pos3[vi].z = (floor_h + dz).max(0.4);
+    }
+
+    let mut final_norm = vec![Vec3::ZERO; top_verts.len()];
+    let top_base = out.vertices.len() as u32;
+    for &[a, b, c] in &top_tris {
+        let pa = pos3[a];
+        let pb = pos3[b];
+        let pc = pos3[c];
+        let fn_vec = (pb - pa).cross(pc - pa);
+        final_norm[a] += fn_vec;
+        final_norm[b] += fn_vec;
+        final_norm[c] += fn_vec;
+        out.indices
+            .extend_from_slice(&[top_base + a as u32, top_base + b as u32, top_base + c as u32]);
+    }
+
+    for vi in 0..top_verts.len() {
+        let n = final_norm[vi].normalize_or_zero();
+        out.vertices.push(MeshVertex {
+            position: pos3[vi].to_array(),
+            normal: if n.length_squared() > 0.1 {
+                n.to_array()
+            } else {
+                [0.0, 0.0, 1.0]
+            },
+            material_id: mat_id,
+            object_id: obj_id,
+        });
+    }
+}
+
+fn append_rock_cluster_mesh(
+    out: &mut WallMesh,
+    obj: &VectorObject,
+    scene: &SceneConfig,
+    wall_margin_mm: f32,
+) {
+    if !obj.is_rocks() {
+        return;
+    }
+    let blockers = collect_wall_priority_footprints(scene, obj.id);
+    let rocks = compute_rock_placements(obj, &scene.grid, &blockers, wall_margin_mm);
+    if rocks.is_empty() {
+        return;
+    }
+
+    let templates = [
+        build_unit_icosphere(1),
+        build_unit_icosphere(2),
+        build_unit_icosphere(3),
+    ];
+    let obj_id = obj.id as f32;
+    for rock in rocks {
+        let r_dom = rock.rx.max(rock.ry);
+        let template = if r_dom >= 7.5 {
+            &templates[2]
+        } else if r_dom >= 3.8 {
+            &templates[1]
+        } else {
+            &templates[0]
+        };
+        emit_cleaved_rock(out, template, rock, obj.rocks.jaggedness, 7.0, obj_id);
+    }
+}
+
+struct UnitSphereTemplate {
+    dirs: Vec<Vec3>,
+    triangles: Vec<[usize; 3]>,
+}
+
+fn build_unit_icosphere(subdivisions: u32) -> UnitSphereTemplate {
+    let phi = (1.0 + 5.0_f32.sqrt()) * 0.5;
+    let raw_verts: [(f32, f32, f32); 12] = [
+        (-1.0, phi, 0.0),
+        (1.0, phi, 0.0),
+        (-1.0, -phi, 0.0),
+        (1.0, -phi, 0.0),
+        (0.0, -1.0, phi),
+        (0.0, 1.0, phi),
+        (0.0, -1.0, -phi),
+        (0.0, 1.0, -phi),
+        (phi, 0.0, -1.0),
+        (phi, 0.0, 1.0),
+        (-phi, 0.0, -1.0),
+        (-phi, 0.0, 1.0),
+    ];
+    let mut dirs: Vec<Vec3> = raw_verts
+        .iter()
+        .map(|&(x, y, z)| Vec3::new(x, y, z).normalize())
+        .collect();
+
+    let raw_faces: [[usize; 3]; 20] = [
+        [0, 11, 5],
+        [0, 5, 1],
+        [0, 1, 7],
+        [0, 7, 10],
+        [0, 10, 11],
+        [1, 5, 9],
+        [5, 11, 4],
+        [11, 10, 2],
+        [10, 7, 6],
+        [7, 1, 8],
+        [3, 9, 4],
+        [3, 4, 2],
+        [3, 2, 6],
+        [3, 6, 8],
+        [3, 8, 9],
+        [4, 9, 5],
+        [2, 4, 11],
+        [6, 2, 10],
+        [8, 6, 7],
+        [9, 8, 1],
+    ];
+    let mut triangles: Vec<[usize; 3]> = raw_faces
+        .iter()
+        .map(|&[a, b, c]| {
+            let v0 = dirs[a];
+            let v1 = dirs[b];
+            let v2 = dirs[c];
+            if (v1 - v0).cross(v2 - v0).dot(v0) >= 0.0 {
+                [a, b, c]
+            } else {
+                [a, c, b]
+            }
+        })
+        .collect();
+
+    for _ in 0..subdivisions {
+        let mut edge_cache: std::collections::HashMap<(usize, usize), usize> =
+            std::collections::HashMap::with_capacity(triangles.len() * 2);
+        let mut midpoint = |a: usize, b: usize| -> usize {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if let Some(&idx) = edge_cache.get(&key) {
+                return idx;
+            }
+            let idx = dirs.len();
+            dirs.push((dirs[a] + dirs[b]).normalize());
+            edge_cache.insert(key, idx);
+            idx
+        };
+
+        let mut next_tris = Vec::with_capacity(triangles.len() * 4);
+        for &[a, b, c] in &triangles {
+            let ab = midpoint(a, b);
+            let bc = midpoint(b, c);
+            let ca = midpoint(c, a);
+            next_tris.push([a, ab, ca]);
+            next_tris.push([b, bc, ab]);
+            next_tris.push([c, ca, bc]);
+            next_tris.push([ab, bc, ca]);
+        }
+        triangles = next_tris;
+    }
+
+    UnitSphereTemplate { dirs, triangles }
+}
+
+#[derive(Clone, Copy)]
+enum RockArchetype {
+    BlockyGranite,
+    TiltedSlab,
+    CraggySpire,
+    AngularShard,
+}
+
+fn emit_cleaved_rock(
+    out: &mut WallMesh,
+    template: &UnitSphereTemplate,
+    rock: RockPlacement,
+    jaggedness: f32,
+    material_id: f32,
+    obj_id: f32,
+) {
+    let jag = jaggedness.clamp(0.1, 1.0);
+    let mut rng_state = rock.seed ^ 0x9E37_79B9;
+    if rng_state == 0 {
+        rng_state = 0x6C07_8965;
+    }
+    let mut next_f32 = || -> f32 {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 17;
+        rng_state ^= rng_state << 5;
+        (rng_state & 0x00FF_FFFF) as f32 / 16_777_215.0
+    };
+
+    let archetype = match (rock.seed ^ (rock.seed >> 7)) % 4 {
+        0 => RockArchetype::BlockyGranite,
+        1 => RockArchetype::TiltedSlab,
+        2 => RockArchetype::CraggySpire,
+        _ => RockArchetype::AngularShard,
+    };
+
+    // Normalized interior origin so z_norm = 0 lies strictly on the floor plane Z = 0.
+    let z_center_norm = 0.34_f32;
+    let mut planes: Vec<(Vec3, f32)> = Vec::with_capacity(20);
+    // Keep top bounded safely inside the local height envelope.
+    planes.push((Vec3::Z, 0.72 - 0.14 * next_f32()));
+
+    let az_base = next_f32() * std::f32::consts::TAU;
+    let rand_dir = |az: f32, elev: f32| -> Vec3 {
+        let ce = elev.cos();
+        Vec3::new(az.cos() * ce, az.sin() * ce, elev.sin()).normalize()
+    };
+
+    let (strata_axis, strata_freq, strata_amp, crack_amp) = match archetype {
+        RockArchetype::BlockyGranite => {
+            for k in 0..4 {
+                let az = az_base + (k as f32) * std::f32::consts::FRAC_PI_2 + (next_f32() - 0.5) * 0.28;
+                let elev = 0.06 + next_f32() * 0.26;
+                planes.push((rand_dir(az, elev), 0.64 + next_f32() * 0.28));
+            }
+            // Sloped crystalline crown + shoulder chamfers
+            let crown_az = az_base + next_f32() * std::f32::consts::TAU;
+            planes.push((rand_dir(crown_az, 1.05 + next_f32() * 0.32), 0.54 + next_f32() * 0.16));
+            for _ in 0..4 {
+                let az = next_f32() * std::f32::consts::TAU;
+                let elev = 0.42 + next_f32() * 0.58;
+                planes.push((rand_dir(az, elev), 0.62 + next_f32() * 0.28));
+            }
+            let axis = rand_dir(az_base + 0.3, 1.38);
+            (axis, 5.0 + 3.0 * next_f32(), 0.028 * jag, 0.055 * jag)
+        }
+        RockArchetype::TiltedSlab => {
+            let bed_az = az_base;
+            let bed_elev = 0.84 + next_f32() * 0.34;
+            let bed_n = rand_dir(bed_az, bed_elev);
+            planes.push((bed_n, 0.40 + next_f32() * 0.16));
+            planes.push((
+                rand_dir(bed_az + (next_f32() - 0.5) * 0.4, bed_elev - 0.25),
+                0.46 + next_f32() * 0.18,
+            ));
+            // Steep cleavage walls roughly orthogonal to bedding plane
+            let t1 = if bed_n.z.abs() < 0.9 {
+                bed_n.cross(Vec3::Z).normalize()
+            } else {
+                bed_n.cross(Vec3::X).normalize()
+            };
+            let t2 = bed_n.cross(t1).normalize();
+            let side_count = 5;
+            for k in 0..side_count {
+                let ang = (k as f32) * (std::f32::consts::TAU / side_count as f32)
+                    + (next_f32() - 0.5) * 0.42;
+                let n = (t1 * ang.cos() + t2 * ang.sin() + bed_n * ((next_f32() - 0.5) * 0.35))
+                    .normalize();
+                planes.push((n, 0.66 + next_f32() * 0.34));
+            }
+            (bed_n, 7.0 + 4.0 * next_f32(), 0.052 * jag, 0.048 * jag)
+        }
+        RockArchetype::CraggySpire => {
+            let ridge_count = 6;
+            for k in 0..ridge_count {
+                let az = az_base
+                    + (k as f32) * (std::f32::consts::TAU / ridge_count as f32)
+                    + (next_f32() - 0.5) * 0.48;
+                let elev = 0.28 + next_f32() * 0.68;
+                planes.push((rand_dir(az, elev), 0.46 + next_f32() * 0.34));
+            }
+            for _ in 0..2 {
+                let az = next_f32() * std::f32::consts::TAU;
+                let elev = 0.75 + next_f32() * 0.50;
+                planes.push((rand_dir(az, elev), 0.58 + next_f32() * 0.20));
+            }
+            let axis = rand_dir(az_base + 1.1, 1.25);
+            (axis, 5.5 + 3.5 * next_f32(), 0.036 * jag, 0.072 * jag)
+        }
+        RockArchetype::AngularShard => {
+            // Sharp diagonal cleavage + wedge side faces
+            let split_az = az_base;
+            planes.push((rand_dir(split_az, 0.68 + next_f32() * 0.42), 0.38 + next_f32() * 0.16));
+            planes.push((
+                rand_dir(split_az + std::f32::consts::PI + (next_f32() - 0.5) * 0.6, 0.32 + next_f32() * 0.35),
+                0.48 + next_f32() * 0.26,
+            ));
+            for k in 0..4 {
+                let az = split_az + 0.55 + (k as f32) * 1.45 + (next_f32() - 0.5) * 0.35;
+                let elev = 0.08 + next_f32() * 0.46;
+                planes.push((rand_dir(az, elev), 0.56 + next_f32() * 0.32));
+            }
+            let axis = rand_dir(split_az + 0.8, 1.12);
+            (axis, 6.0 + 3.0 * next_f32(), 0.032 * jag, 0.062 * jag)
+        }
+    };
+
+    // Secondary corner chipping planes for conchoidal / fractured edges
+    let chip_count = 4 + ((jag * 4.0).round() as usize).min(4);
+    for _ in 0..chip_count {
+        let az = next_f32() * std::f32::consts::TAU;
+        let elev = 0.15 + next_f32() * 0.95;
+        planes.push((rand_dir(az, elev), 0.68 + next_f32() * 0.28));
+    }
+
+    let strata_phase = next_f32() * 10.0;
+    let ux = Vec2::new(rock.rot_rad.cos(), rock.rot_rad.sin());
+    let uy = Vec2::new(-ux.y, ux.x);
+    let lean_ang = next_f32() * std::f32::consts::TAU;
+    let lean_mag = 0.06 * jag;
+    let lean_xy = Vec2::new(lean_ang.cos(), lean_ang.sin()) * lean_mag;
+
+    let mut world_verts: Vec<Vec3> = Vec::with_capacity(template.dirs.len());
+    for &dir in &template.dirs {
+        let mut t_rock = 1.42_f32;
+        let mut t_second = 1.42_f32;
+        for &(n, d) in &planes {
+            let denom = n.dot(dir);
+            if denom > 1e-4 {
+                let t = d / denom;
+                if t < t_rock {
+                    t_second = t_rock;
+                    t_rock = t;
+                } else if t < t_second {
+                    t_second = t;
+                }
+            }
+        }
+
+        let t_floor = if dir.z < -1e-4 {
+            z_center_norm / (-dir.z)
+        } else {
+            f32::INFINITY
+        };
+        let on_floor = t_floor <= t_rock + 1e-4;
+
+        let p_norm = if on_floor {
+            Vec3::new(dir.x * t_floor, dir.y * t_floor, 0.0)
+        } else {
+            let p_base = Vec3::new(dir.x * t_rock, dir.y * t_rock, z_center_norm + dir.z * t_rock);
+            let warp = value_noise_3d(
+                p_base.x * 1.45,
+                p_base.y * 1.45,
+                p_base.z * 1.45,
+                rock.seed ^ 0xA11C,
+            );
+            let s_val = p_base.dot(strata_axis) * strata_freq + strata_phase + (warp - 0.5) * 0.85;
+            let s_frac = s_val.rem_euclid(1.0);
+            let strata_step = (smoothstep(0.66, 0.92, s_frac) - 0.5) * strata_amp;
+
+            let nv_crack = value_noise_3d(
+                p_base.x * 3.1,
+                p_base.y * 3.1,
+                p_base.z * 3.1,
+                rock.seed ^ 0x51F0,
+            );
+            let ridge = 1.0 - (2.0 * (nv_crack - 0.5)).abs();
+            let crack_cut = -crack_amp * ridge.powi(3);
+
+            let edge_proximity = 1.0 - smoothstep(0.0, 0.14, t_second - t_rock);
+            let nv_chip = value_noise_3d(
+                p_base.x * 5.8,
+                p_base.y * 5.8,
+                p_base.z * 5.8,
+                rock.seed ^ 0xC419,
+            );
+            let micro = (nv_chip - 0.5) * (0.032 + 0.052 * edge_proximity) * jag;
+
+            let z_mm = (p_base.z.max(0.0)) * rock.height_mm;
+            let floor_taper = smoothstep(0.0, 0.14, p_base.z) * smoothstep(0.0, 1.2, z_mm);
+            let disp = (strata_step + crack_cut + micro) * floor_taper;
+
+            let t_disp = (t_rock + disp).clamp(0.18, 1.38);
+            let t_final = if dir.z < -1e-4 {
+                t_disp.min(t_floor)
+            } else {
+                t_disp
+            };
+            let hit_floor_after = dir.z < -1e-4 && t_final >= t_floor - 1e-5;
+            let z_norm = if hit_floor_after {
+                0.0
+            } else {
+                (z_center_norm + dir.z * t_final).max(0.0)
+            };
+            Vec3::new(dir.x * t_final, dir.y * t_final, z_norm)
+        };
+
+        let p_xy_local = Vec2::new(p_norm.x, p_norm.y) + lean_xy * p_norm.z;
+        let world_xy = rock.center + ux * (p_xy_local.x * rock.rx) + uy * (p_xy_local.y * rock.ry);
+        let world_z = p_norm.z * rock.height_mm;
+        world_verts.push(Vec3::new(world_xy.x, world_xy.y, world_z));
+    }
+
+    // Clamp radial XY footprint to <= 1.18 * rock.rx so protruding cleavage corners remain
+    // strictly inside the priority clearance envelope without distorting Z = 0.0.
+    let max_allow_xy = rock.rx.max(rock.ry) * 1.18;
+    let mut actual_max_xy = 0.0_f32;
+    for v in &world_verts {
+        let d = (Vec2::new(v.x, v.y) - rock.center).length();
+        actual_max_xy = actual_max_xy.max(d);
+    }
+    if actual_max_xy > max_allow_xy && actual_max_xy > 1e-4 {
+        let s = max_allow_xy / actual_max_xy;
+        for v in &mut world_verts {
+            let rel = Vec2::new(v.x, v.y) - rock.center;
+            let clamped = rock.center + rel * s;
+            v.x = clamped.x;
+            v.y = clamped.y;
+        }
+    }
+
+    for &[i0, i1, i2] in &template.triangles {
+        let p0 = world_verts[i0];
+        let p1 = world_verts[i1];
+        let p2 = world_verts[i2];
+        let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+        let n_arr = if n.length_squared() < 0.25 {
+            [0.0, 0.0, 1.0]
+        } else {
+            n.to_array()
+        };
+        let base = out.vertices.len() as u32;
+        out.vertices.push(MeshVertex {
+            position: p0.to_array(),
+            normal: n_arr,
+            material_id,
+            object_id: obj_id,
+        });
+        out.vertices.push(MeshVertex {
+            position: p1.to_array(),
+            normal: n_arr,
+            material_id,
+            object_id: obj_id,
+        });
+        out.vertices.push(MeshVertex {
+            position: p2.to_array(),
+            normal: n_arr,
+            material_id,
+            object_id: obj_id,
+        });
+        out.indices.extend_from_slice(&[base, base + 1, base + 2]);
     }
 }

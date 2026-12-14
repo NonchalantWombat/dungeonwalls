@@ -160,8 +160,29 @@ void main() {{
         base = u_top_color;
     }} else if (v_material_id >= 1.5 && v_material_id < 2.5) {{
         base = vec3(0.46, 0.31, 0.20);
-    }} else if (v_material_id >= 2.5) {{
+    }} else if (v_material_id >= 2.5 && v_material_id < 3.5) {{
         base = mix(u_wall_color, vec3(0.76, 0.74, 0.69), 0.45);
+    }} else if (v_material_id >= 3.5 && v_material_id < 4.5) {{
+        base = vec3(0.18, 0.20, 0.23);
+    }} else if (v_material_id >= 4.5 && v_material_id < 5.5) {{
+        base = mix(u_wall_color, vec3(0.46, 0.44, 0.41), 0.55);
+    }} else if (v_material_id >= 5.5 && v_material_id < 6.5) {{
+        base = vec3(0.54, 0.38, 0.24);
+    }} else if (v_material_id >= 6.5) {{
+        vec3 rock_base = mix(u_wall_color, vec3(0.41, 0.40, 0.38), 0.65);
+        vec3 slate_cool = vec3(0.36, 0.41, 0.45);
+        vec3 ochre_warm = vec3(0.54, 0.40, 0.30);
+        vec3 quartz_pale = vec3(0.64, 0.63, 0.60);
+        float patch_n = fract(sin(dot(floor(v_world_pos * 0.22), vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+        float wave_a = 0.5 + 0.5 * sin(v_world_pos.x * 0.19 + v_world_pos.z * 0.34 + patch_n * 3.14);
+        float wave_b = 0.5 + 0.5 * sin(v_world_pos.y * 0.27 - v_world_pos.z * 0.41 + v_world_pos.x * 0.11);
+        float grain = fract(sin(dot(v_world_pos * 0.95, vec3(19.31, 47.17, 61.89))) * 19432.17);
+        base = mix(rock_base, slate_cool, smoothstep(0.32, 0.85, wave_a) * 0.45);
+        base = mix(base, ochre_warm, smoothstep(0.58, 0.94, wave_b) * 0.42);
+        base = mix(base, quartz_pale, smoothstep(0.45, 0.95, N.z) * smoothstep(0.70, 0.98, grain) * 0.28);
+        float crevice = mix(0.64, 1.0, smoothstep(0.0, 4.0, v_world_pos.z))
+            * mix(0.80, 1.0, smoothstep(-0.35, 0.35, N.z));
+        base *= crevice * (0.92 + 0.16 * grain);
     }}
 
     bool is_sel = false;

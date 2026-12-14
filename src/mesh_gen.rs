@@ -9,13 +9,17 @@ use lyon_tessellation::{
 
 use crate::geometry_2d::{
     build_floor_footprint_mm, build_shape_footprints_with_thickness,
-    build_window_spans_with_thickness, collect_wall_priority_footprints, compute_door_jambs_mm,
-    compute_rock_placements, dist_point_to_segment, point_in_polygon, Footprint2D, RockPlacement,
+    build_window_spans_with_thickness, clean_consecutive_dups, collect_wall_priority_footprints,
+    compute_door_jambs_mm, compute_polygon_apex_2d, compute_rock_placements,
+    dist_point_to_segment, ensure_ccw, object_column_vertices_mm, point_in_polygon,
+    rect_roof_frame_mm, sample_closed_loop_evenly, shape_centerline_points_mm, signed_area,
+    untangle_self_intersections, Footprint2D, RockPlacement,
 };
 use crate::heightmap::Heightmap;
 use crate::model::{
-    DoorFrameStyle, FloorTexture, PresetTexture, SceneConfig, TextureConfig, TopStyle,
-    VectorObject, WindowFrameStyle, WindowShape,
+    ColumnMaterial, ColumnShape, DoorFrameStyle, FloorTexture, PresetTexture, RectRoofStyle,
+    RoofTexture, SceneConfig, ShapeKind, TextureConfig, TopStyle, VectorObject, WindowFrameStyle,
+    WindowShape,
 };
 
 #[repr(C)]
@@ -97,6 +101,7 @@ pub fn build_scene_mesh(scene: &SceneConfig, heightmap: Option<&Heightmap>) -> W
 
     let mut wall_hm_cache: HashMap<(PresetTexture, i32, bool, u32), Heightmap> = HashMap::new();
     let mut floor_hm_cache: HashMap<PresetTexture, Heightmap> = HashMap::new();
+    let mut roof_hm_cache: HashMap<RoofTexture, Heightmap> = HashMap::new();
     let wall_margin_mm = 0.45 + max_relief_mm * 0.65;
     for obj in &scene.objects {
         if !scene.is_object_active_in_scene(obj) {
@@ -110,6 +115,7 @@ pub fn build_scene_mesh(scene: &SceneConfig, heightmap: Option<&Heightmap>) -> W
             &mut wall_hm_cache,
             &door_zones,
             &mut floor_hm_cache,
+            &mut roof_hm_cache,
             wall_margin_mm,
         );
     }
@@ -127,6 +133,7 @@ pub fn build_single_object_mesh(
     collect_object_door_zones(&mut door_zones, obj, scene);
     let mut wall_hm_cache: HashMap<(PresetTexture, i32, bool, u32), Heightmap> = HashMap::new();
     let mut floor_hm_cache: HashMap<PresetTexture, Heightmap> = HashMap::new();
+    let mut roof_hm_cache: HashMap<RoofTexture, Heightmap> = HashMap::new();
     let eff_tex = obj.effective_texture_config(scene);
     let wall_margin_mm = 0.45
         + if eff_tex.preset != PresetTexture::None {
@@ -142,6 +149,7 @@ pub fn build_single_object_mesh(
         &mut wall_hm_cache,
         &door_zones,
         &mut floor_hm_cache,
+        &mut roof_hm_cache,
         wall_margin_mm,
     );
     out
@@ -156,6 +164,7 @@ fn append_object_mesh(
     wall_hm_cache: &mut HashMap<(PresetTexture, i32, bool, u32), Heightmap>,
     door_zones: &[DoorExclusionZone],
     floor_hm_cache: &mut HashMap<PresetTexture, Heightmap>,
+    roof_hm_cache: &mut HashMap<RoofTexture, Heightmap>,
     wall_margin_mm: f32,
 ) {
     let z_floor_offset = scene.floor_base_z_mm(obj.floor_level);
@@ -176,6 +185,26 @@ fn append_object_mesh(
     let top_cfg = obj.effective_top_config(scene);
     let eff_tex = obj.effective_texture_config(scene);
     let eff_hm = resolve_object_heightmap(&eff_tex, &scene.texture, global_hm, wall_hm_cache);
+
+    if obj.is_roof() {
+        append_roof_mesh(
+            out,
+            obj,
+            scene,
+            eff_hm,
+            &eff_tex,
+            door_zones,
+            roof_hm_cache,
+            z_floor_offset,
+        );
+        append_wall_columns(out, obj, scene);
+        if z_floor_offset > 0.0 {
+            for v in &mut out.vertices[start_vert..] {
+                v.position[2] += z_floor_offset;
+            }
+        }
+        return;
+    }
 
     let footprints = build_shape_footprints_with_thickness(obj, &scene.grid, wall_t);
     for fp in &footprints {
@@ -209,6 +238,7 @@ fn append_object_mesh(
         z_floor_offset,
     );
     append_floor_mesh(out, obj, scene, floor_hm_cache);
+    append_wall_columns(out, obj, scene);
 
     if z_floor_offset > 0.0 {
         for v in &mut out.vertices[start_vert..] {
@@ -587,6 +617,48 @@ fn emit_wall_strip(
             z_top - z_base
         })
         .collect();
+    emit_wall_strip_with_heights(
+        out,
+        sl,
+        z_base,
+        &local_heights,
+        z_top_base,
+        wall_full_height_mm,
+        wall_thickness_mm,
+        step_mm,
+        heightmap,
+        texture,
+        tile_mm,
+        relief_mm,
+        door_zones,
+        obj_id,
+        z_floor_offset,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_wall_strip_with_heights(
+    out: &mut WallMesh,
+    sl: &SubdividedLoop,
+    z_base: f32,
+    local_heights: &[f32],
+    z_top_nominal: f32,
+    wall_full_height_mm: f32,
+    wall_thickness_mm: f32,
+    step_mm: f32,
+    heightmap: Option<&Heightmap>,
+    texture: &TextureConfig,
+    tile_mm: f32,
+    relief_mm: f32,
+    door_zones: &[DoorExclusionZone],
+    obj_id: f32,
+    z_floor_offset: f32,
+) {
+    let m = sl.pts.len();
+    if m < 3 || local_heights.len() != m {
+        return;
+    }
+
     let min_h = local_heights.iter().copied().fold(f32::MAX, f32::min);
     let max_h = local_heights.iter().copied().fold(0.8_f32, f32::max);
 
@@ -642,7 +714,7 @@ fn emit_wall_strip(
         return;
     }
 
-    let base_h = (z_top_base - z_base).max(0.8);
+    let base_h = (z_top_nominal - z_base).max(0.8);
     let nz_base = ((base_h / step_mm).ceil() as usize).clamp(4, 300);
     let dz = (base_h / nz_base as f32).max(max_h / 400.0);
     let min_rim_gap = (0.25 * dz).max(0.05);
@@ -2005,6 +2077,26 @@ fn collect_object_door_zones(
             z_max: z_off + head_z + trim_w * 1.45 + 1.0,
             fade_mm: 1.6,
         });
+    }
+
+    if obj.supports_columns() && !obj.columns.is_empty() {
+        let verts_mm = object_column_vertices_mm(&obj.kind, &scene.grid);
+        for col in &obj.columns {
+            if let Some(&(pos, along)) = verts_mm.get(col.vertex_idx) {
+                let r = (col.size_mm * 0.5).clamp(1.5, 25.0);
+                let col_h = col.custom_height_mm.unwrap_or(base_height_mm).max(2.0);
+                out.push(DoorExclusionZone {
+                    center: pos,
+                    along,
+                    perp: Vec2::new(-along.y, along.x),
+                    half_along: r * 0.90,
+                    half_perp: r * 0.90,
+                    z_min: z_off,
+                    z_max: z_off + col_h + 2.0,
+                    fade_mm: 1.2,
+                });
+            }
+        }
     }
 }
 
@@ -3924,5 +4016,1502 @@ fn emit_cleaved_rock(
             object_id: obj_id,
         });
         out.indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+}
+
+fn canonical_seg_lerp3(a: Vec3, b: Vec3, idx: usize, total: usize) -> Vec3 {
+    if idx == 0 {
+        return a;
+    }
+    if idx >= total {
+        return b;
+    }
+    if (a.x, a.y, a.z) <= (b.x, b.y, b.z) {
+        a.lerp(b, idx as f32 / total as f32)
+    } else {
+        b.lerp(a, (total - idx) as f32 / total as f32)
+    }
+}
+
+fn build_explicit_subdivided_loop(
+    edges: &[(Vec2, Vec2, usize, f32, f32)],
+) -> (SubdividedLoop, Vec<f32>) {
+    let mut pts: Vec<Vec2> = Vec::new();
+    let mut arc_s: Vec<f32> = Vec::new();
+    let mut local_heights: Vec<f32> = Vec::new();
+    let mut subdiv_chains: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+
+    let mut cum = 0.0_f32;
+    let mut corner_indices: Vec<usize> = Vec::with_capacity(edges.len());
+
+    for &(p0, p1, n_seg, z0, z1) in edges {
+        let segs = n_seg.max(1);
+        let c0_idx = pts.len();
+        corner_indices.push(c0_idx);
+        pts.push(p0);
+        arc_s.push(cum);
+        local_heights.push(z0);
+
+        let a3 = Vec3::new(p0.x, p0.y, z0);
+        let b3 = Vec3::new(p1.x, p1.y, z1);
+        let edge_len = p0.distance(p1);
+        let mut mids = Vec::with_capacity(segs.saturating_sub(1));
+        for k in 1..segs {
+            let t = k as f32 / segs as f32;
+            let p3 = canonical_seg_lerp3(a3, b3, k, segs);
+            mids.push(pts.len());
+            pts.push(Vec2::new(p3.x, p3.y));
+            arc_s.push(cum + edge_len * t);
+            local_heights.push(p3.z);
+        }
+        cum += edge_len;
+        subdiv_chains.push((c0_idx, 0, mids));
+    }
+
+    let total_corners = corner_indices.len();
+    for ci in 0..total_corners {
+        subdiv_chains[ci].1 = corner_indices[(ci + 1) % total_corners];
+    }
+
+    let m = pts.len();
+    let mut disp_n = Vec::with_capacity(m);
+    for i in 0..m {
+        let prev = pts[(i + m - 1) % m];
+        let curr = pts[i];
+        let next = pts[(i + 1) % m];
+        let e0 = (curr - prev).normalize_or_zero();
+        let e1 = (next - curr).normalize_or_zero();
+        let n0 = Vec2::new(e0.y, -e0.x);
+        let n1 = Vec2::new(e1.y, -e1.x);
+        let avg = n0 + n1;
+        let len = avg.length();
+        if len > 1e-4 {
+            let miter_dir = avg / len;
+            let cos_half = miter_dir.dot(n1).max(0.45);
+            disp_n.push(miter_dir / cos_half);
+        } else {
+            disp_n.push(n1);
+        }
+    }
+
+    (
+        SubdividedLoop {
+            pts,
+            arc_s,
+            disp_n,
+            subdiv_chains,
+        },
+        local_heights,
+    )
+}
+
+fn emit_convex_bottom_cap(out: &mut WallMesh, center_2d: Vec2, pts: &[Vec2], obj_id: f32) {
+    let m = pts.len();
+    if m < 3 {
+        return;
+    }
+    let base = out.vertices.len() as u32;
+    out.vertices.push(MeshVertex {
+        position: [center_2d.x, center_2d.y, 0.0],
+        normal: [0.0, 0.0, -1.0],
+        material_id: 1.0,
+        object_id: obj_id,
+    });
+    for &p in pts {
+        out.vertices.push(MeshVertex {
+            position: [p.x, p.y, 0.0],
+            normal: [0.0, 0.0, -1.0],
+            material_id: 1.0,
+            object_id: obj_id,
+        });
+    }
+    for i in 0..m {
+        let i_next = (i + 1) % m;
+        out.indices.extend_from_slice(&[
+            base,
+            base + 1 + i_next as u32,
+            base + 1 + i as u32,
+        ]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_roof_quad_facet(
+    out: &mut WallMesh,
+    p00: Vec3,
+    p10: Vec3,
+    p11: Vec3,
+    p01: Vec3,
+    n_u: usize,
+    n_v: usize,
+    hm: &Heightmap,
+    tile_mm: f32,
+    relief_mm: f32,
+    mat_id: f32,
+    obj_id: f32,
+) {
+    let nu = n_u.max(1);
+    let nv = n_v.max(1);
+    let u_len = 0.5 * (p10.distance(p00) + p11.distance(p01));
+    let v_len = 0.5 * (p01.distance(p00) + p11.distance(p10));
+    let n_face = (p10 - p00).cross(p01 - p00).normalize_or_zero();
+    let cols = nu + 1;
+    let rows = nv + 1;
+    let mut positions = vec![Vec3::ZERO; cols * rows];
+    let mut accum_n = vec![Vec3::ZERO; cols * rows];
+
+    for j in 0..rows {
+        let tv = j as f32 / nv as f32;
+        let dv_mm = (tv * v_len).min((1.0 - tv) * v_len);
+        let taper_v = if j == 0 || j == nv {
+            0.0
+        } else {
+            smoothstep(0.0, 1.2, dv_mm)
+        };
+        for i in 0..cols {
+            let tu = i as f32 / nu as f32;
+            let du_mm = (tu * u_len).min((1.0 - tu) * u_len);
+            let taper_u = if i == 0 || i == nu {
+                0.0
+            } else {
+                smoothstep(0.0, 1.2, du_mm)
+            };
+            let taper = taper_u * taper_v;
+
+            let base_p = if j == 0 {
+                canonical_seg_lerp3(p00, p10, i, nu)
+            } else if j == nv {
+                canonical_seg_lerp3(p01, p11, i, nu)
+            } else if i == 0 {
+                canonical_seg_lerp3(p00, p01, j, nv)
+            } else if i == nu {
+                canonical_seg_lerp3(p10, p11, j, nv)
+            } else {
+                let bot = p00.lerp(p10, tu);
+                let top = p01.lerp(p11, tu);
+                bot.lerp(top, tv)
+            };
+            let disp = if taper > 0.0 && relief_mm > 0.01 {
+                let u_coord = (tu * u_len) / tile_mm;
+                let v_coord = (tv * v_len) / tile_mm;
+                hm.sample_tiled(u_coord, v_coord) * relief_mm * taper
+            } else {
+                0.0
+            };
+            positions[j * cols + i] = base_p + n_face * disp;
+        }
+    }
+
+    let base_v = out.vertices.len() as u32;
+    for j in 0..nv {
+        for i in 0..nu {
+            let idx00 = j * cols + i;
+            let idx10 = j * cols + (i + 1);
+            let idx11 = (j + 1) * cols + (i + 1);
+            let idx01 = (j + 1) * cols + i;
+
+            let a = positions[idx00];
+            let b = positions[idx10];
+            let c = positions[idx11];
+            let d = positions[idx01];
+
+            let n1 = (b - a).cross(c - a);
+            accum_n[idx00] += n1;
+            accum_n[idx10] += n1;
+            accum_n[idx11] += n1;
+
+            let n2 = (c - a).cross(d - a);
+            accum_n[idx00] += n2;
+            accum_n[idx11] += n2;
+            accum_n[idx01] += n2;
+
+            out.indices.extend_from_slice(&[
+                base_v + idx00 as u32,
+                base_v + idx10 as u32,
+                base_v + idx11 as u32,
+                base_v + idx00 as u32,
+                base_v + idx11 as u32,
+                base_v + idx01 as u32,
+            ]);
+        }
+    }
+
+    for idx in 0..positions.len() {
+        let n = accum_n[idx].normalize_or_zero();
+        let n_arr = if n.length_squared() < 1e-4 {
+            n_face.to_array()
+        } else {
+            n.to_array()
+        };
+        out.vertices.push(MeshVertex {
+            position: positions[idx].to_array(),
+            normal: n_arr,
+            material_id: mat_id,
+            object_id: obj_id,
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SmoothRadialSeam {
+    n_left: Vec3,
+    n_right: Vec3,
+    slope_left: f32,
+    slope_right: f32,
+    u_left: f32,
+    u_right_interp: f32,
+    u_right_exact: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_triangular_roof_facet(
+    out: &mut WallMesh,
+    p_a: Vec2,
+    p_b: Vec2,
+    apex_2d: Vec2,
+    z_eave: f32,
+    z_apex: f32,
+    n_base: usize,
+    n_rows: usize,
+    smooth_seam: Option<SmoothRadialSeam>,
+    hm: &Heightmap,
+    tile_mm: f32,
+    relief_mm: f32,
+    mat_id: f32,
+    obj_id: f32,
+) {
+    let nb = n_base.max(1);
+    let nr = n_rows.max(2);
+
+    let p00 = Vec3::new(p_a.x, p_a.y, z_eave);
+    let p10 = Vec3::new(p_b.x, p_b.y, z_eave);
+    let p_apex = Vec3::new(apex_2d.x, apex_2d.y, z_apex);
+    let n_face = (p10 - p00).cross(p_apex - p00).normalize_or_zero();
+
+    let eave_len = p_a.distance(p_b).max(0.5);
+    let eave_mid = p_a.lerp(p_b, 0.5);
+    let slope_vec = Vec3::new(
+        apex_2d.x - eave_mid.x,
+        apex_2d.y - eave_mid.y,
+        z_apex - z_eave,
+    );
+    let slope_len = slope_vec.length().max(0.5);
+    let eave_dir = (p_b - p_a).normalize_or_zero();
+
+    let mut rows: Vec<Vec<Vec3>> = Vec::with_capacity(nr + 1);
+    let mut row_v_offsets: Vec<usize> = Vec::with_capacity(nr + 1);
+    let mut total_verts = 0usize;
+
+    for r in 0..=nr {
+        row_v_offsets.push(total_verts);
+        if r == nr {
+            rows.push(vec![p_apex]);
+            total_verts += 1;
+            continue;
+        }
+        let frac = r as f32 / nr as f32;
+        let seg_r = if r == 0 {
+            nb
+        } else {
+            ((nb as f32 * (1.0 - frac)).round() as usize).max(1)
+        };
+        let z = z_eave + (z_apex - z_eave) * frac;
+        let left_2d = p_a.lerp(apex_2d, frac);
+        let right_2d = p_b.lerp(apex_2d, frac);
+        let row_len = left_2d.distance(right_2d);
+        let dv_mm = (frac * slope_len).min((1.0 - frac) * slope_len);
+
+        let mut row_pts = Vec::with_capacity(seg_r + 1);
+        for c in 0..=seg_r {
+            let ct = c as f32 / seg_r as f32;
+            let base_p = if r == 0 {
+                canonical_seg_lerp3(p00, p10, c, seg_r)
+            } else {
+                let p2 = if c == 0 {
+                    left_2d
+                } else if c == seg_r {
+                    right_2d
+                } else {
+                    left_2d.lerp(right_2d, ct)
+                };
+                Vec3::new(p2.x, p2.y, z)
+            };
+            let p2 = Vec2::new(base_p.x, base_p.y);
+
+            let disp_vec = if let Some(ss) = smooth_seam {
+                let (n_dir, slope, u_coord) = if c == 0 {
+                    (ss.n_left, ss.slope_left, ss.u_left)
+                } else if c == seg_r {
+                    (ss.n_right, ss.slope_right, ss.u_right_exact)
+                } else {
+                    (
+                        ss.n_left.lerp(ss.n_right, ct).normalize_or_zero(),
+                        ss.slope_left + (ss.slope_right - ss.slope_left) * ct,
+                        ss.u_left + (ss.u_right_interp - ss.u_left) * ct,
+                    )
+                };
+                let smooth_dv_mm = (frac * slope).min((1.0 - frac) * slope);
+                let taper = if r == 0 || r >= nr - 1 {
+                    0.0
+                } else {
+                    smoothstep(0.0, 1.2, smooth_dv_mm)
+                };
+                if taper > 0.0 && relief_mm > 0.01 {
+                    let v_coord = (frac * slope) / tile_mm;
+                    n_dir * (hm.sample_tiled(u_coord, v_coord) * relief_mm * taper)
+                } else {
+                    Vec3::ZERO
+                }
+            } else {
+                let du_mm = (ct * row_len).min((1.0 - ct) * row_len);
+                let taper = if r == 0 || c == 0 || c == seg_r {
+                    0.0
+                } else {
+                    smoothstep(0.0, 1.2, dv_mm) * smoothstep(0.0, 1.2, du_mm)
+                };
+                if taper > 0.0 && relief_mm > 0.01 {
+                    let along = (p2 - p_a).dot(eave_dir);
+                    let u_coord = (along + 0.5 * eave_len) / tile_mm;
+                    let v_coord = (frac * slope_len) / tile_mm;
+                    n_face * (hm.sample_tiled(u_coord, v_coord) * relief_mm * taper)
+                } else {
+                    Vec3::ZERO
+                }
+            };
+
+            row_pts.push(base_p + disp_vec);
+            total_verts += 1;
+        }
+        rows.push(row_pts);
+    }
+
+    let flat_positions: Vec<Vec3> = rows.iter().flat_map(|r| r.iter().copied()).collect();
+    let mut accum_n = vec![Vec3::ZERO; flat_positions.len()];
+    let base_v = out.vertices.len() as u32;
+
+    let mut emit_tri = |a: usize, b: usize, c: usize| {
+        let n = (flat_positions[b] - flat_positions[a]).cross(flat_positions[c] - flat_positions[a]);
+        accum_n[a] += n;
+        accum_n[b] += n;
+        accum_n[c] += n;
+        out.indices
+            .extend_from_slice(&[base_v + a as u32, base_v + b as u32, base_v + c as u32]);
+    };
+
+    for r in 0..nr {
+        let a = rows[r].len() - 1;
+        let b = rows[r + 1].len() - 1;
+        let u_off = row_v_offsets[r];
+        let v_off = row_v_offsets[r + 1];
+        let mut ui = 0usize;
+        let mut vi = 0usize;
+        while ui < a || vi < b {
+            let take_u = ui < a
+                && (vi == b
+                    || (b > 0 && (ui + 1) as f32 / a as f32 <= (vi + 1) as f32 / b as f32));
+            if take_u {
+                emit_tri(u_off + ui, u_off + ui + 1, v_off + vi);
+                ui += 1;
+            } else {
+                emit_tri(u_off + ui, v_off + vi + 1, v_off + vi);
+                vi += 1;
+            }
+        }
+    }
+
+    for (idx, p) in flat_positions.iter().enumerate() {
+        let n = accum_n[idx].normalize_or_zero();
+        let n_arr = if n.length_squared() < 1e-4 {
+            n_face.to_array()
+        } else {
+            n.to_array()
+        };
+        out.vertices.push(MeshVertex {
+            position: p.to_array(),
+            normal: n_arr,
+            material_id: mat_id,
+            object_id: obj_id,
+        });
+    }
+}
+
+fn emit_stone_strut_blocks(
+    out: &mut WallMesh,
+    struts: &[(Vec3, Vec3, Vec3)],
+    strut_width_mm: f32,
+    obj_seed: u32,
+    obj_id: f32,
+) {
+    let bw = strut_width_mm.clamp(1.6, 10.0);
+    let bh = bw * 0.72;
+    let block_target = (bw * 1.45).clamp(2.8, 12.0);
+    let mat_id = 3.0_f32;
+
+    for (si, &(p_start, p_end, hint)) in struts.iter().enumerate() {
+        let delta = p_end - p_start;
+        let len = delta.length();
+        if len < 1.5 {
+            continue;
+        }
+        let dir = delta / len;
+        let up_cand = (hint + Vec3::Z * 0.35).normalize_or(Vec3::Z);
+        let mut side = up_cand.cross(dir);
+        if side.length_squared() < 1e-4 {
+            side = Vec3::Y.cross(dir);
+            if side.length_squared() < 1e-4 {
+                side = Vec3::X.cross(dir);
+            }
+        }
+        side = side.normalize();
+        // Side × up == dir ensures emit_closed_tube end-cap & side normals point outward
+        let up = dir.cross(side).normalize();
+
+        let n_blocks = (len / block_target).round().clamp(2.0, 28.0) as usize;
+        let seg_len = len / n_blocks as f32;
+        let gap = (seg_len * 0.08).clamp(0.12, 0.38);
+        let usable = (seg_len - gap).max(0.6);
+        let bev_s = (usable * 0.16).clamp(0.12, 0.45);
+
+        for bi in 0..n_blocks {
+            let h1 = hash_2d_unbounded(si as i32, bi as i32, obj_seed);
+            let h2 = hash_2d_unbounded(si as i32, bi as i32, obj_seed.wrapping_add(53));
+            let w_scale = 0.94 + 0.12 * h1;
+            let h_scale = 0.92 + 0.16 * h2;
+            let hw = bw * 0.5 * w_scale;
+            let ch = (hw * 0.28).clamp(0.18, 0.85);
+            let y_bot = -bh * 0.35;
+            let y_top = bh * 0.65 * h_scale;
+
+            let s_start = (bi as f32) * seg_len + 0.5 * gap;
+            let s_end = s_start + usable;
+            let stations = [
+                (s_start, 0.86_f32),
+                (s_start + bev_s, 1.0),
+                (s_end - bev_s, 1.0),
+                (s_end, 0.86_f32),
+            ];
+
+            let mut rings: Vec<Vec<Vec3>> = Vec::with_capacity(stations.len());
+            for &(s, sc) in &stations {
+                let c = p_start + dir * s;
+                let hws = hw * sc;
+                let y0 = y_bot;
+                let y1 = (y_top * (0.88 + 0.12 * sc)).max(y0 + 0.4);
+                let c0 = ch * sc;
+                // 6-vertex chamfered stone ridge cap profile CCW around +dir in (side, up)
+                let pts = vec![
+                    c - side * hws + up * y0,
+                    c + side * hws + up * y0,
+                    c + side * hws + up * (y1 - c0),
+                    c + side * (hws - c0) + up * y1,
+                    c - side * (hws - c0) + up * y1,
+                    c - side * hws + up * (y1 - c0),
+                ];
+                rings.push(pts);
+            }
+            emit_closed_tube(out, &rings, mat_id, obj_id, false);
+        }
+    }
+}
+
+fn emit_apex_capstone(
+    out: &mut WallMesh,
+    apex_2d: Vec2,
+    z_apex: f32,
+    strut_width_mm: f32,
+    obj_id: f32,
+) {
+    let r = (strut_width_mm * 0.78).clamp(1.8, 7.5);
+    let bh = (strut_width_mm * 0.72).clamp(1.6, 7.0);
+    let z0 = (z_apex - bh * 0.45).max(0.2);
+    let z1 = z0 + bh * 0.65;
+    let z2 = z1 + bh * 0.55;
+    let z3 = z2 + bh * 0.35;
+
+    let mut rings: Vec<Vec<Vec3>> = Vec::with_capacity(4);
+    for &(z, rad) in &[(z0, r * 1.10), (z1, r * 1.05), (z2, r * 0.72), (z3, r * 0.35)] {
+        let mut ring = Vec::with_capacity(8);
+        for k in 0..8 {
+            let ang = (k as f32) * (std::f32::consts::TAU / 8.0);
+            ring.push(Vec3::new(
+                apex_2d.x + ang.cos() * rad,
+                apex_2d.y + ang.sin() * rad,
+                z,
+            ));
+        }
+        rings.push(ring);
+    }
+    emit_closed_tube(out, &rings, 3.0, obj_id, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_roof_mesh(
+    out: &mut WallMesh,
+    obj: &VectorObject,
+    scene: &SceneConfig,
+    wall_hm: Option<&Heightmap>,
+    eff_tex: &TextureConfig,
+    door_zones: &[DoorExclusionZone],
+    roof_hm_cache: &mut HashMap<RoofTexture, Heightmap>,
+    z_floor_offset: f32,
+) {
+    let sq_mm = scene.grid.square_size_mm().max(1.0);
+    let wall_t = obj.effective_thickness_mm(scene).max(1.0);
+    let step_mm = eff_tex.mesh_step_mm.clamp(0.3, 4.0);
+    let wall_tile_mm = (eff_tex.tile_size_in * 25.4).max(2.0);
+    let wall_relief_mm = eff_tex.relief_depth_mm.max(0.0);
+    let obj_id = obj.id as f32;
+    let obj_seed = (obj.id as u32).wrapping_mul(2_654_435_761);
+
+    let z_eave = obj.roof.eave_height_mm.max(0.8);
+    let roof_h = obj.roof.roof_height_mm.clamp(2.0, 120.0);
+    let z_apex = z_eave + roof_h;
+
+    let roof_tile_mm = (obj.roof.tile_size_in * 25.4).max(2.0);
+    let roof_relief_mm = obj.roof.relief_depth_mm.clamp(0.0, 4.0);
+    let roof_mat_id = match obj.roof.texture {
+        RoofTexture::Shingles => 8.0,
+        RoofTexture::Stone => 9.0,
+        RoofTexture::Wood => 10.0,
+    };
+    let roof_hm = roof_hm_cache
+        .entry(obj.roof.texture)
+        .or_insert_with(|| Heightmap::from_roof_texture(obj.roof.texture));
+
+    match &obj.kind {
+        ShapeKind::Circle {
+            center,
+            radius,
+            segments,
+        } => {
+            let c_mm = Vec2::from_array(*center) * sq_mm;
+            let r_mm = (radius.abs() * sq_mm).max(2.0);
+            let n_wedges = (*segments).clamp(12, 36) as usize;
+            let corners: Vec<Vec2> = (0..n_wedges)
+                .map(|k| {
+                    let ang = (k as f32) * (std::f32::consts::TAU / n_wedges as f32);
+                    c_mm + Vec2::new(ang.cos() * r_mm, ang.sin() * r_mm)
+                })
+                .collect();
+
+            let chord = corners[0].distance(corners[1]);
+            let n_base = ((chord / step_mm).ceil() as usize).clamp(1, 16);
+            let edges: Vec<(Vec2, Vec2, usize, f32, f32)> = (0..n_wedges)
+                .map(|k| (corners[k], corners[(k + 1) % n_wedges], n_base, z_eave, z_eave))
+                .collect();
+            let (sl, local_heights) = build_explicit_subdivided_loop(&edges);
+            emit_convex_bottom_cap(out, c_mm, &sl.pts, obj_id);
+            emit_wall_strip_with_heights(
+                out,
+                &sl,
+                0.0,
+                &local_heights,
+                z_eave,
+                z_eave,
+                wall_t,
+                step_mm,
+                wall_hm,
+                eff_tex,
+                wall_tile_mm,
+                wall_relief_mm,
+                door_zones,
+                obj_id,
+                z_floor_offset,
+            );
+
+            let slope_len = (r_mm * r_mm + roof_h * roof_h).sqrt();
+            let n_rows = ((slope_len / step_mm).ceil() as usize).clamp(4, 96);
+            let round_divs = ((std::f32::consts::TAU * r_mm) / roof_tile_mm).round().max(1.0);
+
+            for k in 0..n_wedges {
+                let k_next = (k + 1) % n_wedges;
+                let r_a = (corners[k] - c_mm).normalize_or(Vec2::X);
+                let r_b = (corners[k_next] - c_mm).normalize_or(Vec2::X);
+                let n_left = Vec3::new(r_a.x * roof_h, r_a.y * roof_h, r_mm).normalize();
+                let n_right = Vec3::new(r_b.x * roof_h, r_b.y * roof_h, r_mm).normalize();
+                let u_left = (k as f32 / n_wedges as f32) * round_divs;
+                let u_right_interp = ((k + 1) as f32 / n_wedges as f32) * round_divs;
+                let u_right_exact = if k_next == 0 { 0.0 } else { u_right_interp };
+                emit_triangular_roof_facet(
+                    out,
+                    corners[k],
+                    corners[k_next],
+                    c_mm,
+                    z_eave,
+                    z_apex,
+                    n_base,
+                    n_rows,
+                    Some(SmoothRadialSeam {
+                        n_left,
+                        n_right,
+                        slope_left: slope_len,
+                        slope_right: slope_len,
+                        u_left,
+                        u_right_interp,
+                        u_right_exact,
+                    }),
+                    roof_hm,
+                    roof_tile_mm,
+                    roof_relief_mm,
+                    roof_mat_id,
+                    obj_id,
+                );
+            }
+
+            if obj.roof.stone_struts {
+                let n_struts = obj.roof.circle_strut_count.clamp(4, 16) as usize;
+                let apex3 = Vec3::new(c_mm.x, c_mm.y, z_apex);
+                let mut struts = Vec::with_capacity(n_struts);
+                for k in 0..n_struts {
+                    let ang = (k as f32) * (std::f32::consts::TAU / n_struts as f32);
+                    let dir2 = Vec2::new(ang.cos(), ang.sin());
+                    let p_rim = c_mm + dir2 * r_mm;
+                    let n_out = Vec3::new(dir2.x * roof_h, dir2.y * roof_h, r_mm).normalize();
+                    struts.push((Vec3::new(p_rim.x, p_rim.y, z_eave), apex3, n_out));
+                }
+                emit_stone_strut_blocks(out, &struts, obj.roof.strut_width_mm, obj_seed, obj_id);
+                emit_apex_capstone(out, c_mm, z_apex, obj.roof.strut_width_mm, obj_id);
+            }
+        }
+        ShapeKind::Polygon {
+            points,
+            regular_info,
+        } => {
+            let mut corners: Vec<Vec2> = if let Some(info) = regular_info {
+                info.compute_points()
+                    .into_iter()
+                    .map(|p| Vec2::from_array(p) * sq_mm)
+                    .collect()
+            } else {
+                points
+                    .iter()
+                    .copied()
+                    .map(|p| Vec2::from_array(p) * sq_mm)
+                    .collect()
+            };
+            let reg_center = regular_info.as_ref().map(|i| Vec2::from_array(i.center) * sq_mm);
+            emit_polygon_roof(
+                out,
+                &mut corners,
+                reg_center,
+                false,
+                z_eave,
+                z_apex,
+                roof_h,
+                wall_t,
+                step_mm,
+                wall_hm,
+                eff_tex,
+                wall_tile_mm,
+                wall_relief_mm,
+                door_zones,
+                roof_hm,
+                roof_tile_mm,
+                roof_relief_mm,
+                roof_mat_id,
+                obj,
+                obj_seed,
+                obj_id,
+                z_floor_offset,
+            );
+        }
+        ShapeKind::StraightPolyline {
+            points,
+            closed: true,
+        } => {
+            let mut corners: Vec<Vec2> = points
+                .iter()
+                .copied()
+                .map(|p| Vec2::from_array(p) * sq_mm)
+                .collect();
+            emit_polygon_roof(
+                out,
+                &mut corners,
+                None,
+                false,
+                z_eave,
+                z_apex,
+                roof_h,
+                wall_t,
+                step_mm,
+                wall_hm,
+                eff_tex,
+                wall_tile_mm,
+                wall_relief_mm,
+                door_zones,
+                roof_hm,
+                roof_tile_mm,
+                roof_relief_mm,
+                roof_mat_id,
+                obj,
+                obj_seed,
+                obj_id,
+                z_floor_offset,
+            );
+        }
+        ShapeKind::Rectangle {
+            min,
+            max,
+            rotation_rad,
+        } => {
+            let (c0, e_u, e_v, w_mm, d_mm) =
+                rect_roof_frame_mm(*min, *max, *rotation_rad, obj.roof.orientation, sq_mm);
+            let c1 = c0 + e_u * w_mm;
+            let c2 = c1 + e_v * d_mm;
+            let c3 = c0 + e_v * d_mm;
+            let center = c0 + e_u * (0.5 * w_mm) + e_v * (0.5 * d_mm);
+
+            match obj.roof.rect_style {
+                RectRoofStyle::Pyramidal => {
+                    let n_u = ((w_mm / step_mm).ceil() as usize).clamp(2, 120);
+                    let n_v = ((d_mm / step_mm).ceil() as usize).clamp(2, 120);
+                    let max_hip = ((0.5 * w_mm).hypot(0.5 * d_mm)).hypot(roof_h);
+                    let n_rows = ((max_hip / step_mm).ceil() as usize).clamp(4, 120);
+                    let edges = [
+                        (c0, c1, n_u, z_eave, z_eave),
+                        (c1, c2, n_v, z_eave, z_eave),
+                        (c2, c3, n_u, z_eave, z_eave),
+                        (c3, c0, n_v, z_eave, z_eave),
+                    ];
+                    let (sl, local_heights) = build_explicit_subdivided_loop(&edges);
+                    emit_convex_bottom_cap(out, center, &sl.pts, obj_id);
+                    emit_wall_strip_with_heights(
+                        out,
+                        &sl,
+                        0.0,
+                        &local_heights,
+                        z_eave,
+                        z_eave,
+                        wall_t,
+                        step_mm,
+                        wall_hm,
+                        eff_tex,
+                        wall_tile_mm,
+                        wall_relief_mm,
+                        door_zones,
+                        obj_id,
+                        z_floor_offset,
+                    );
+
+                    let corners = [c0, c1, c2, c3];
+                    let n_bases = [n_u, n_v, n_u, n_v];
+                    for i in 0..4 {
+                        emit_triangular_roof_facet(
+                            out,
+                            corners[i],
+                            corners[(i + 1) % 4],
+                            center,
+                            z_eave,
+                            z_apex,
+                            n_bases[i],
+                            n_rows,
+                            None,
+                            roof_hm,
+                            roof_tile_mm,
+                            roof_relief_mm,
+                            roof_mat_id,
+                            obj_id,
+                        );
+                    }
+
+                    if obj.roof.stone_struts {
+                        let apex3 = Vec3::new(center.x, center.y, z_apex);
+                        let struts: Vec<(Vec3, Vec3, Vec3)> = corners
+                            .iter()
+                            .map(|&p| {
+                                let out2 = (p - center).normalize_or(Vec2::X);
+                                (
+                                    Vec3::new(p.x, p.y, z_eave),
+                                    apex3,
+                                    Vec3::new(out2.x, out2.y, 1.0).normalize(),
+                                )
+                            })
+                            .collect();
+                        emit_stone_strut_blocks(
+                            out,
+                            &struts,
+                            obj.roof.strut_width_mm,
+                            obj_seed,
+                            obj_id,
+                        );
+                        emit_apex_capstone(out, center, z_apex, obj.roof.strut_width_mm, obj_id);
+                    }
+                }
+                RectRoofStyle::Gable => {
+                    let m_w = c0 + e_v * (0.5 * d_mm);
+                    let m_e = c1 + e_v * (0.5 * d_mm);
+                    let slope_len = (0.5 * d_mm).hypot(roof_h);
+                    let n_u = ((w_mm / step_mm).ceil() as usize).clamp(2, 120);
+                    let n_slope = ((slope_len / step_mm).ceil() as usize).clamp(4, 120);
+
+                    let edges = [
+                        (c0, c1, n_u, z_eave, z_eave),
+                        (c1, m_e, n_slope, z_eave, z_apex),
+                        (m_e, c2, n_slope, z_apex, z_eave),
+                        (c2, c3, n_u, z_eave, z_eave),
+                        (c3, m_w, n_slope, z_eave, z_apex),
+                        (m_w, c0, n_slope, z_apex, z_eave),
+                    ];
+                    let (sl, local_heights) = build_explicit_subdivided_loop(&edges);
+                    emit_convex_bottom_cap(out, center, &sl.pts, obj_id);
+                    emit_wall_strip_with_heights(
+                        out,
+                        &sl,
+                        0.0,
+                        &local_heights,
+                        z_apex,
+                        z_apex,
+                        wall_t,
+                        step_mm,
+                        wall_hm,
+                        eff_tex,
+                        wall_tile_mm,
+                        wall_relief_mm,
+                        door_zones,
+                        obj_id,
+                        z_floor_offset,
+                    );
+
+                    let c0_3 = Vec3::new(c0.x, c0.y, z_eave);
+                    let c1_3 = Vec3::new(c1.x, c1.y, z_eave);
+                    let c2_3 = Vec3::new(c2.x, c2.y, z_eave);
+                    let c3_3 = Vec3::new(c3.x, c3.y, z_eave);
+                    let r0_3 = Vec3::new(m_w.x, m_w.y, z_apex);
+                    let r1_3 = Vec3::new(m_e.x, m_e.y, z_apex);
+
+                    emit_roof_quad_facet(
+                        out, c0_3, c1_3, r1_3, r0_3, n_u, n_slope, roof_hm, roof_tile_mm,
+                        roof_relief_mm, roof_mat_id, obj_id,
+                    );
+                    emit_roof_quad_facet(
+                        out, c2_3, c3_3, r0_3, r1_3, n_u, n_slope, roof_hm, roof_tile_mm,
+                        roof_relief_mm, roof_mat_id, obj_id,
+                    );
+
+                    if obj.roof.stone_struts {
+                        let south_n = Vec3::new(-e_v.x, -e_v.y, 1.0).normalize();
+                        let north_n = Vec3::new(e_v.x, e_v.y, 1.0).normalize();
+                        let struts = [
+                            (r0_3, r1_3, Vec3::Z),
+                            (c0_3, r0_3, south_n),
+                            (c3_3, r0_3, north_n),
+                            (c1_3, r1_3, south_n),
+                            (c2_3, r1_3, north_n),
+                        ];
+                        emit_stone_strut_blocks(
+                            out,
+                            &struts,
+                            obj.roof.strut_width_mm,
+                            obj_seed,
+                            obj_id,
+                        );
+                    }
+                }
+                RectRoofStyle::Gambrel => {
+                    let z_knee = z_eave + 0.66 * roof_h;
+                    let k0_s = c0 + e_v * (0.22 * d_mm);
+                    let k1_s = c1 + e_v * (0.22 * d_mm);
+                    let k0_n = c0 + e_v * (0.78 * d_mm);
+                    let k1_n = c1 + e_v * (0.78 * d_mm);
+                    let m_w = c0 + e_v * (0.50 * d_mm);
+                    let m_e = c1 + e_v * (0.50 * d_mm);
+
+                    let low_len = (0.22 * d_mm).hypot(0.66 * roof_h);
+                    let up_len = (0.28 * d_mm).hypot(0.34 * roof_h);
+                    let n_u = ((w_mm / step_mm).ceil() as usize).clamp(2, 120);
+                    let n_low = ((low_len / step_mm).ceil() as usize).clamp(2, 80);
+                    let n_up = ((up_len / step_mm).ceil() as usize).clamp(2, 80);
+
+                    let edges = [
+                        (c0, c1, n_u, z_eave, z_eave),
+                        (c1, k1_s, n_low, z_eave, z_knee),
+                        (k1_s, m_e, n_up, z_knee, z_apex),
+                        (m_e, k1_n, n_up, z_apex, z_knee),
+                        (k1_n, c2, n_low, z_knee, z_eave),
+                        (c2, c3, n_u, z_eave, z_eave),
+                        (c3, k0_n, n_low, z_eave, z_knee),
+                        (k0_n, m_w, n_up, z_knee, z_apex),
+                        (m_w, k0_s, n_up, z_apex, z_knee),
+                        (k0_s, c0, n_low, z_knee, z_eave),
+                    ];
+                    let (sl, local_heights) = build_explicit_subdivided_loop(&edges);
+                    emit_convex_bottom_cap(out, center, &sl.pts, obj_id);
+                    emit_wall_strip_with_heights(
+                        out,
+                        &sl,
+                        0.0,
+                        &local_heights,
+                        z_apex,
+                        z_apex,
+                        wall_t,
+                        step_mm,
+                        wall_hm,
+                        eff_tex,
+                        wall_tile_mm,
+                        wall_relief_mm,
+                        door_zones,
+                        obj_id,
+                        z_floor_offset,
+                    );
+
+                    let c0_3 = Vec3::new(c0.x, c0.y, z_eave);
+                    let c1_3 = Vec3::new(c1.x, c1.y, z_eave);
+                    let c2_3 = Vec3::new(c2.x, c2.y, z_eave);
+                    let c3_3 = Vec3::new(c3.x, c3.y, z_eave);
+                    let ks0_3 = Vec3::new(k0_s.x, k0_s.y, z_knee);
+                    let ks1_3 = Vec3::new(k1_s.x, k1_s.y, z_knee);
+                    let kn0_3 = Vec3::new(k0_n.x, k0_n.y, z_knee);
+                    let kn1_3 = Vec3::new(k1_n.x, k1_n.y, z_knee);
+                    let r0_3 = Vec3::new(m_w.x, m_w.y, z_apex);
+                    let r1_3 = Vec3::new(m_e.x, m_e.y, z_apex);
+
+                    // South lower + South upper
+                    emit_roof_quad_facet(
+                        out, c0_3, c1_3, ks1_3, ks0_3, n_u, n_low, roof_hm, roof_tile_mm,
+                        roof_relief_mm, roof_mat_id, obj_id,
+                    );
+                    emit_roof_quad_facet(
+                        out, ks0_3, ks1_3, r1_3, r0_3, n_u, n_up, roof_hm, roof_tile_mm,
+                        roof_relief_mm, roof_mat_id, obj_id,
+                    );
+                    // North lower + North upper
+                    emit_roof_quad_facet(
+                        out, c2_3, c3_3, kn0_3, kn1_3, n_u, n_low, roof_hm, roof_tile_mm,
+                        roof_relief_mm, roof_mat_id, obj_id,
+                    );
+                    emit_roof_quad_facet(
+                        out, kn1_3, kn0_3, r0_3, r1_3, n_u, n_up, roof_hm, roof_tile_mm,
+                        roof_relief_mm, roof_mat_id, obj_id,
+                    );
+
+                    if obj.roof.stone_struts {
+                        let south_n = Vec3::new(-e_v.x, -e_v.y, 1.0).normalize();
+                        let north_n = Vec3::new(e_v.x, e_v.y, 1.0).normalize();
+                        let struts = [
+                            (r0_3, r1_3, Vec3::Z),
+                            (ks0_3, ks1_3, south_n),
+                            (kn0_3, kn1_3, north_n),
+                            (c0_3, ks0_3, south_n),
+                            (ks0_3, r0_3, south_n),
+                            (c1_3, ks1_3, south_n),
+                            (ks1_3, r1_3, south_n),
+                            (c3_3, kn0_3, north_n),
+                            (kn0_3, r0_3, north_n),
+                            (c2_3, kn1_3, north_n),
+                            (kn1_3, r1_3, north_n),
+                        ];
+                        emit_stone_strut_blocks(
+                            out,
+                            &struts,
+                            obj.roof.strut_width_mm,
+                            obj_seed,
+                            obj_id,
+                        );
+                    }
+                }
+                RectRoofStyle::Shed => {
+                    let slope_len = d_mm.hypot(roof_h);
+                    let n_u = ((w_mm / step_mm).ceil() as usize).clamp(2, 120);
+                    let n_v = ((slope_len / step_mm).ceil() as usize).clamp(4, 120);
+
+                    let edges = [
+                        (c0, c1, n_u, z_eave, z_eave),
+                        (c1, c2, n_v, z_eave, z_apex),
+                        (c2, c3, n_u, z_apex, z_apex),
+                        (c3, c0, n_v, z_apex, z_eave),
+                    ];
+                    let (sl, local_heights) = build_explicit_subdivided_loop(&edges);
+                    emit_convex_bottom_cap(out, center, &sl.pts, obj_id);
+                    emit_wall_strip_with_heights(
+                        out,
+                        &sl,
+                        0.0,
+                        &local_heights,
+                        z_apex,
+                        z_apex,
+                        wall_t,
+                        step_mm,
+                        wall_hm,
+                        eff_tex,
+                        wall_tile_mm,
+                        wall_relief_mm,
+                        door_zones,
+                        obj_id,
+                        z_floor_offset,
+                    );
+
+                    let c0_3 = Vec3::new(c0.x, c0.y, z_eave);
+                    let c1_3 = Vec3::new(c1.x, c1.y, z_eave);
+                    let c2_3 = Vec3::new(c2.x, c2.y, z_apex);
+                    let c3_3 = Vec3::new(c3.x, c3.y, z_apex);
+                    emit_roof_quad_facet(
+                        out, c0_3, c1_3, c2_3, c3_3, n_u, n_v, roof_hm, roof_tile_mm,
+                        roof_relief_mm, roof_mat_id, obj_id,
+                    );
+
+                    if obj.roof.stone_struts {
+                        let up_slope = Vec3::new(-e_v.x * roof_h, -e_v.y * roof_h, d_mm).normalize();
+                        let struts = [
+                            (c3_3, c2_3, Vec3::Z),
+                            (c0_3, c3_3, up_slope),
+                            (c1_3, c2_3, up_slope),
+                        ];
+                        emit_stone_strut_blocks(
+                            out,
+                            &struts,
+                            obj.roof.strut_width_mm,
+                            obj_seed,
+                            obj_id,
+                        );
+                    }
+                }
+            }
+        }
+        ShapeKind::FreehandSquiggle { closed: true, .. } => {
+            let (mut corners, _, _) = shape_centerline_points_mm(&obj.kind, sq_mm);
+            untangle_self_intersections(&mut corners);
+            corners = clean_consecutive_dups(&corners, true, 0.35);
+            emit_polygon_roof(
+                out,
+                &mut corners,
+                None,
+                true,
+                z_eave,
+                z_apex,
+                roof_h,
+                wall_t,
+                step_mm,
+                wall_hm,
+                eff_tex,
+                wall_tile_mm,
+                wall_relief_mm,
+                door_zones,
+                roof_hm,
+                roof_tile_mm,
+                roof_relief_mm,
+                roof_mat_id,
+                obj,
+                obj_seed,
+                obj_id,
+                z_floor_offset,
+            );
+        }
+        ShapeKind::StraightPolyline { closed: false, .. }
+        | ShapeKind::FreehandSquiggle { closed: false, .. } => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_polygon_roof(
+    out: &mut WallMesh,
+    corners: &mut Vec<Vec2>,
+    explicit_apex_2d: Option<Vec2>,
+    smooth_organic: bool,
+    z_eave: f32,
+    z_apex: f32,
+    roof_h: f32,
+    wall_t: f32,
+    step_mm: f32,
+    wall_hm: Option<&Heightmap>,
+    eff_tex: &TextureConfig,
+    wall_tile_mm: f32,
+    wall_relief_mm: f32,
+    door_zones: &[DoorExclusionZone],
+    roof_hm: &Heightmap,
+    roof_tile_mm: f32,
+    roof_relief_mm: f32,
+    roof_mat_id: f32,
+    obj: &VectorObject,
+    obj_seed: u32,
+    obj_id: f32,
+    z_floor_offset: f32,
+) {
+    if corners.len() < 3 || signed_area(corners).abs() < 1.0 {
+        return;
+    }
+    ensure_ccw(corners);
+    let apex_2d = explicit_apex_2d.unwrap_or_else(|| compute_polygon_apex_2d(corners));
+
+    let nc = corners.len();
+    let mut edges = Vec::with_capacity(nc);
+    let mut n_bases = Vec::with_capacity(nc);
+    let mut perim_s = Vec::with_capacity(nc + 1);
+    perim_s.push(0.0_f32);
+    let mut cum = 0.0_f32;
+    let mut max_slope_len = 2.0_f32;
+
+    for i in 0..nc {
+        let a = corners[i];
+        let b = corners[(i + 1) % nc];
+        let edge_len = a.distance(b);
+        cum += edge_len;
+        perim_s.push(cum);
+        let min_seg = if smooth_organic { 1 } else { 2 };
+        let n_b = ((edge_len / step_mm).ceil() as usize).clamp(min_seg, 96);
+        n_bases.push(n_b);
+        edges.push((a, b, n_b, z_eave, z_eave));
+        let r_dist = a.distance(apex_2d);
+        max_slope_len = max_slope_len.max(r_dist.hypot(roof_h));
+    }
+    let n_rows = ((max_slope_len / step_mm).ceil() as usize).clamp(4, 96);
+    let (sl, local_heights) = build_explicit_subdivided_loop(&edges);
+
+    // Use Lyon CDT bottom cap so even concave polygons/freehand loops stay watertight
+    let fp = Footprint2D {
+        outer_ccw: corners.clone(),
+        holes_cw: Vec::new(),
+        warning: None,
+    };
+    let loop_range = [(0usize, sl.pts.len())];
+    let sub_arr = [SubdividedLoop {
+        pts: sl.pts.clone(),
+        arc_s: sl.arc_s.clone(),
+        disp_n: sl.disp_n.clone(),
+        subdiv_chains: sl.subdiv_chains.clone(),
+    }];
+    let (bot_verts, bot_tris) = tessellate_footprint_coarse(&fp, &sl.pts, &loop_range, &sub_arr);
+    let bot_base = out.vertices.len() as u32;
+    for &p in &bot_verts {
+        out.vertices.push(MeshVertex {
+            position: [p.x, p.y, 0.0],
+            normal: [0.0, 0.0, -1.0],
+            material_id: 1.0,
+            object_id: obj_id,
+        });
+    }
+    for &[a, b, c] in &bot_tris {
+        out.indices.extend_from_slice(&[
+            bot_base + a as u32,
+            bot_base + c as u32,
+            bot_base + b as u32,
+        ]);
+    }
+
+    emit_wall_strip_with_heights(
+        out,
+        &sl,
+        0.0,
+        &local_heights,
+        z_eave,
+        z_eave,
+        wall_t,
+        step_mm,
+        wall_hm,
+        eff_tex,
+        wall_tile_mm,
+        wall_relief_mm,
+        door_zones,
+        obj_id,
+        z_floor_offset,
+    );
+
+    if smooth_organic {
+        let total_perim = cum.max(1.0);
+        let round_divs = (total_perim / roof_tile_mm).round().max(1.0);
+        let mut n_rad = Vec::with_capacity(nc);
+        let mut slope_rad = Vec::with_capacity(nc);
+        for &p in corners.iter() {
+            let delta = p - apex_2d;
+            let dist = delta.length().max(0.5);
+            let dir2 = delta / dist;
+            n_rad.push(Vec3::new(dir2.x * roof_h, dir2.y * roof_h, dist).normalize());
+            slope_rad.push(dist.hypot(roof_h));
+        }
+
+        for i in 0..nc {
+            let i_next = (i + 1) % nc;
+            let u_left = (perim_s[i] / total_perim) * round_divs;
+            let u_right_interp = (perim_s[i + 1] / total_perim) * round_divs;
+            let u_right_exact = if i_next == 0 { 0.0 } else { u_right_interp };
+            emit_triangular_roof_facet(
+                out,
+                corners[i],
+                corners[i_next],
+                apex_2d,
+                z_eave,
+                z_apex,
+                n_bases[i],
+                n_rows,
+                Some(SmoothRadialSeam {
+                    n_left: n_rad[i],
+                    n_right: n_rad[i_next],
+                    slope_left: slope_rad[i],
+                    slope_right: slope_rad[i_next],
+                    u_left,
+                    u_right_interp,
+                    u_right_exact,
+                }),
+                roof_hm,
+                roof_tile_mm,
+                roof_relief_mm,
+                roof_mat_id,
+                obj_id,
+            );
+        }
+
+        if obj.roof.stone_struts {
+            let n_struts = obj.roof.circle_strut_count.clamp(4, 16) as usize;
+            let rim_pts = sample_closed_loop_evenly(corners, n_struts);
+            let apex3 = Vec3::new(apex_2d.x, apex_2d.y, z_apex);
+            let struts: Vec<(Vec3, Vec3, Vec3)> = rim_pts
+                .into_iter()
+                .map(|p| {
+                    let delta = p - apex_2d;
+                    let dist = delta.length().max(0.5);
+                    let dir2 = delta / dist;
+                    let n_out = Vec3::new(dir2.x * roof_h, dir2.y * roof_h, dist).normalize();
+                    (Vec3::new(p.x, p.y, z_eave), apex3, n_out)
+                })
+                .collect();
+            emit_stone_strut_blocks(out, &struts, obj.roof.strut_width_mm, obj_seed, obj_id);
+            emit_apex_capstone(out, apex_2d, z_apex, obj.roof.strut_width_mm, obj_id);
+        }
+    } else {
+        for i in 0..nc {
+            emit_triangular_roof_facet(
+                out,
+                corners[i],
+                corners[(i + 1) % nc],
+                apex_2d,
+                z_eave,
+                z_apex,
+                n_bases[i],
+                n_rows,
+                None,
+                roof_hm,
+                roof_tile_mm,
+                roof_relief_mm,
+                roof_mat_id,
+                obj_id,
+            );
+        }
+
+        if obj.roof.stone_struts {
+            let apex3 = Vec3::new(apex_2d.x, apex_2d.y, z_apex);
+            let struts: Vec<(Vec3, Vec3, Vec3)> = corners
+                .iter()
+                .map(|&p| {
+                    let out2 = (p - apex_2d).normalize_or(Vec2::X);
+                    let hint = Vec3::new(out2.x, out2.y, 1.0).normalize();
+                    (Vec3::new(p.x, p.y, z_eave), apex3, hint)
+                })
+                .collect();
+            emit_stone_strut_blocks(out, &struts, obj.roof.strut_width_mm, obj_seed, obj_id);
+            emit_apex_capstone(out, apex_2d, z_apex, obj.roof.strut_width_mm, obj_id);
+        }
+    }
+}
+
+fn circle_16_2d(center: Vec2, along: Vec2, perp: Vec2, r: f32) -> Vec<Vec2> {
+    let n = 16usize;
+    (0..n)
+        .map(|k| {
+            let ang = (k as f32) * (std::f32::consts::TAU / n as f32);
+            center + along * (ang.cos() * r) + perp * (ang.sin() * r)
+        })
+        .collect()
+}
+
+fn append_wall_columns(out: &mut WallMesh, obj: &VectorObject, scene: &SceneConfig) {
+    if !obj.supports_columns() || obj.columns.is_empty() {
+        return;
+    }
+    let verts_mm = object_column_vertices_mm(&obj.kind, &scene.grid);
+    if verts_mm.is_empty() {
+        return;
+    }
+
+    let sq_mm = scene.grid.square_size_mm().max(1.0);
+    let wall_full_h = obj.effective_height_mm(scene).max(2.0);
+    let (top_style, jagged_amp_mm, jagged_freq, _, _) = obj.effective_top_config(scene);
+    let obj_seed = (obj.id as u32).wrapping_mul(2_654_435_761);
+    let obj_id = obj.id as f32;
+
+    for col in &obj.columns {
+        let Some(&(center, along)) = verts_mm.get(col.vertex_idx) else {
+            continue;
+        };
+        let perp = Vec2::new(-along.y, along.x);
+
+        let default_h = if obj.is_roof() {
+            let z_eave = obj.roof.eave_height_mm.max(0.8);
+            let roof_h = obj.roof.roof_height_mm.clamp(2.0, 120.0);
+            if let ShapeKind::Rectangle {
+                min,
+                max,
+                rotation_rad,
+            } = obj.kind
+            {
+                if obj.roof.rect_style == RectRoofStyle::Shed {
+                    let (c0, e_u, e_v, w_mm, d_mm) =
+                        rect_roof_frame_mm(min, max, rotation_rad, obj.roof.orientation, sq_mm);
+                    let c2 = c0 + e_u * w_mm + e_v * d_mm;
+                    let c3 = c0 + e_v * d_mm;
+                    if center.distance(c2) < 1.0 || center.distance(c3) < 1.0 {
+                        z_eave + roof_h
+                    } else {
+                        z_eave
+                    }
+                } else {
+                    z_eave
+                }
+            } else {
+                z_eave
+            }
+        } else {
+            effective_rim_height(
+                center,
+                wall_full_h,
+                top_style,
+                jagged_amp_mm,
+                jagged_freq,
+                obj_seed,
+            )
+        };
+
+        let height_mm = col.custom_height_mm.unwrap_or(default_h).max(2.5);
+        let r = (col.size_mm * 0.5).clamp(2.0, 25.0);
+        let ch = (r * 0.20).clamp(0.25, 1.4);
+        let mat_id = match col.material {
+            ColumnMaterial::Stone => 3.0,
+            ColumnMaterial::Wood => 2.0,
+        };
+
+        let mut rings_2d: Vec<(f32, Vec<Vec2>)> = match (col.shape, col.material) {
+            (ColumnShape::Cylinder, ColumnMaterial::Stone) => {
+                let z0 = 0.0;
+                let z1 = (height_mm * 0.09).clamp(0.7, 4.5);
+                let z2 = z1 + 0.3;
+                let z3 = z2 + (height_mm * 0.035).clamp(0.3, 1.8);
+                let z4 = z3 + 0.3;
+                let z5 = (height_mm * 0.84).max(z4 + 0.6);
+                let z6 = z5 + (height_mm * 0.05).clamp(0.35, 2.4);
+                let z7 = z6 + 0.3;
+                let z8 = (height_mm + 0.8).max(z7 + 0.4);
+                let z9 = z8 + 0.45;
+                vec![
+                    (z0, square_16_2d(center, along, perp, r * 1.15, r * 1.15)),
+                    (z1, square_16_2d(center, along, perp, r * 1.15, r * 1.15)),
+                    (z2, fluted_circle_16_2d(center, along, perp, r * 1.06, r * 1.06)),
+                    (z3, fluted_circle_16_2d(center, along, perp, r * 0.96, r * 0.96)),
+                    (z4, fluted_circle_16_2d(center, along, perp, r * 0.92, r * 0.83)),
+                    (z5, fluted_circle_16_2d(center, along, perp, r * 0.84, r * 0.76)),
+                    (z6, fluted_circle_16_2d(center, along, perp, r * 1.04, r * 1.04)),
+                    (z7, square_16_2d(center, along, perp, r * 1.16, r * 1.16)),
+                    (z8, square_16_2d(center, along, perp, r * 1.16, r * 1.16)),
+                    (z9, square_16_2d(center, along, perp, r * 1.04, r * 1.04)),
+                ]
+            }
+            (ColumnShape::Cylinder, ColumnMaterial::Wood) => {
+                let z0 = 0.0;
+                let z1 = (height_mm * 0.08).clamp(0.6, 3.8);
+                let z2 = z1 + 0.35;
+                let z3 = (height_mm * 0.86).max(z2 + 0.6);
+                let z4 = z3 + 0.35;
+                let z5 = (height_mm + 0.7).max(z4 + 0.4);
+                let z6 = z5 + 0.4;
+                vec![
+                    (z0, circle_16_2d(center, along, perp, r * 1.12)),
+                    (z1, circle_16_2d(center, along, perp, r * 1.12)),
+                    (z2, circle_16_2d(center, along, perp, r * 0.94)),
+                    (z3, circle_16_2d(center, along, perp, r * 0.90)),
+                    (z4, circle_16_2d(center, along, perp, r * 1.10)),
+                    (z5, circle_16_2d(center, along, perp, r * 1.10)),
+                    (z6, circle_16_2d(center, along, perp, r * 0.98)),
+                ]
+            }
+            (ColumnShape::Square, ColumnMaterial::Stone) => {
+                let z0 = 0.0;
+                let z_plinth = (height_mm * 0.10).clamp(0.7, 4.6);
+                let z_shaft_top = (height_mm * 0.87).max(z_plinth + 1.0);
+                let span = z_shaft_top - z_plinth;
+                let mut v = vec![
+                    (z0, chamfered_rect_2d(center, along, perp, r * 1.16, r * 1.16, ch)),
+                    (z_plinth, chamfered_rect_2d(center, along, perp, r * 1.16, r * 1.16, ch)),
+                ];
+                if span >= 7.0 {
+                    let courses = 4usize;
+                    let step = span / courses as f32;
+                    let dz_b = (step * 0.14).clamp(0.18, 0.45);
+                    for c in 0..courses {
+                        let za = z_plinth + step * c as f32;
+                        let zb = z_plinth + step * (c + 1) as f32;
+                        let sc = if c % 2 == 0 { 1.02 } else { 0.91 };
+                        v.push((
+                            za + dz_b,
+                            chamfered_rect_2d(center, along, perp, r * sc, r * sc, ch * 0.85),
+                        ));
+                        v.push((
+                            zb - dz_b,
+                            chamfered_rect_2d(center, along, perp, r * sc, r * sc, ch * 0.85),
+                        ));
+                        if c + 1 < courses {
+                            v.push((
+                                zb,
+                                chamfered_rect_2d(
+                                    center,
+                                    along,
+                                    perp,
+                                    r * 0.86,
+                                    r * 0.86,
+                                    ch * 0.75,
+                                ),
+                            ));
+                        }
+                    }
+                } else {
+                    v.push((
+                        z_plinth + 0.35,
+                        chamfered_rect_2d(center, along, perp, r * 0.96, r * 0.96, ch),
+                    ));
+                    v.push((
+                        z_shaft_top - 0.35,
+                        chamfered_rect_2d(center, along, perp, r * 0.94, r * 0.94, ch),
+                    ));
+                }
+                let z_cap = (height_mm + 0.8).max(z_shaft_top + 0.5);
+                v.push((
+                    z_shaft_top + 0.25,
+                    chamfered_rect_2d(center, along, perp, r * 1.15, r * 1.15, ch),
+                ));
+                v.push((
+                    z_cap,
+                    chamfered_rect_2d(center, along, perp, r * 1.15, r * 1.15, ch),
+                ));
+                v.push((
+                    z_cap + 0.45,
+                    chamfered_rect_2d(center, along, perp, r * 1.03, r * 1.03, ch),
+                ));
+                v
+            }
+            (ColumnShape::Square, ColumnMaterial::Wood) => {
+                let z0 = 0.0;
+                let z1 = (height_mm * 0.09).clamp(0.6, 4.0);
+                let z2 = z1 + 0.3;
+                let z3 = (height_mm * 0.88).max(z2 + 0.6);
+                let z4 = z3 + 0.3;
+                let z5 = (height_mm + 0.75).max(z4 + 0.4);
+                let z6 = z5 + 0.4;
+                vec![
+                    (z0, chamfered_rect_2d(center, along, perp, r * 1.12, r * 1.12, ch)),
+                    (z1, chamfered_rect_2d(center, along, perp, r * 1.12, r * 1.12, ch)),
+                    (z2, chamfered_rect_2d(center, along, perp, r * 0.95, r * 0.95, ch * 0.75)),
+                    (z3, chamfered_rect_2d(center, along, perp, r * 0.93, r * 0.93, ch * 0.75)),
+                    (z4, chamfered_rect_2d(center, along, perp, r * 1.10, r * 1.10, ch)),
+                    (z5, chamfered_rect_2d(center, along, perp, r * 1.10, r * 1.10, ch)),
+                    (z6, chamfered_rect_2d(center, along, perp, r * 0.98, r * 0.98, ch)),
+                ]
+            }
+        };
+
+        // Guarantee strictly monotonic Z spacing across every ring on arbitrary short walls
+        for idx in 1..rings_2d.len() {
+            if rings_2d[idx].0 < rings_2d[idx - 1].0 + 0.05 {
+                rings_2d[idx].0 = rings_2d[idx - 1].0 + 0.05;
+            }
+        }
+        let rings_3d = rings_2d_to_3d(&rings_2d);
+        let smooth = col.shape == ColumnShape::Cylinder && col.material == ColumnMaterial::Wood;
+        emit_closed_tube(out, &rings_3d, mat_id, obj_id, smooth);
     }
 }

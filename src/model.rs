@@ -53,10 +53,11 @@ pub enum DrawTool {
     Polygon,
     Door,
     Window,
+    Column,
 }
 
 impl DrawTool {
-    pub const ALL: [DrawTool; 8] = [
+    pub const ALL: [DrawTool; 9] = [
         DrawTool::Select,
         DrawTool::StraightLine,
         DrawTool::Freehand,
@@ -65,6 +66,7 @@ impl DrawTool {
         DrawTool::Polygon,
         DrawTool::Door,
         DrawTool::Window,
+        DrawTool::Column,
     ];
 
     pub fn label(self) -> &'static str {
@@ -77,6 +79,7 @@ impl DrawTool {
             DrawTool::Polygon => "Polygon",
             DrawTool::Door => "Door",
             DrawTool::Window => "Window",
+            DrawTool::Column => "Column",
         }
     }
 
@@ -90,6 +93,7 @@ impl DrawTool {
             DrawTool::Polygon => "Click vertices (or drag regular polygon) to draw an enclosed polygon (P)",
             DrawTool::Door => "Click any non-filled wall to add a doorway break; right-click a door to remove it (D)",
             DrawTool::Window => "Click any non-filled wall to add a window cutout; right-click a window to remove it (W)",
+            DrawTool::Column => "Click any wall vertex to add a stone or wood accent column; right-click a column to remove it (K)",
         }
     }
 }
@@ -111,6 +115,7 @@ pub enum FillMode {
     Hollow,
     Filled,
     Rocks,
+    Roof,
 }
 
 impl FillMode {
@@ -119,6 +124,7 @@ impl FillMode {
             FillMode::Hollow => "Hollow",
             FillMode::Filled => "Filled",
             FillMode::Rocks => "Rocks",
+            FillMode::Roof => "Roof",
         }
     }
 
@@ -127,6 +133,7 @@ impl FillMode {
             FillMode::Hollow => "H",
             FillMode::Filled => "F",
             FillMode::Rocks => "R",
+            FillMode::Roof => "Rf",
         }
     }
 }
@@ -605,6 +612,8 @@ pub enum ShapeKind {
     Rectangle {
         min: [f32; 2],
         max: [f32; 2],
+        #[serde(default)]
+        rotation_rad: f32,
     },
     Circle {
         center: [f32; 2],
@@ -877,6 +886,186 @@ impl Default for RocksConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum RectRoofStyle {
+    #[default]
+    Pyramidal,
+    Gable,
+    Gambrel,
+    Shed,
+}
+
+impl RectRoofStyle {
+    pub const ALL: [RectRoofStyle; 4] = [
+        RectRoofStyle::Pyramidal,
+        RectRoofStyle::Gable,
+        RectRoofStyle::Gambrel,
+        RectRoofStyle::Shed,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RectRoofStyle::Pyramidal => "Pyramidal",
+            RectRoofStyle::Gable => "Gable",
+            RectRoofStyle::Gambrel => "Gambrel",
+            RectRoofStyle::Shed => "Shed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum RoofTexture {
+    #[default]
+    Shingles,
+    Stone,
+    Wood,
+}
+
+impl RoofTexture {
+    pub const ALL: [RoofTexture; 3] = [RoofTexture::Shingles, RoofTexture::Stone, RoofTexture::Wood];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RoofTexture::Shingles => "Roof Shingles",
+            RoofTexture::Stone => "Stone",
+            RoofTexture::Wood => "Wood",
+        }
+    }
+}
+
+fn default_roof_height_mm() -> f32 {
+    28.0
+}
+fn default_roof_eave_height_mm() -> f32 {
+    2.5
+}
+fn default_roof_relief_mm() -> f32 {
+    1.1
+}
+fn default_roof_tile_in() -> f32 {
+    1.0
+}
+fn default_roof_strut_width_mm() -> f32 {
+    3.6
+}
+fn default_roof_circle_struts() -> u32 {
+    8
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoofConfig {
+    #[serde(default)]
+    pub rect_style: RectRoofStyle,
+    #[serde(default)]
+    pub orientation: u8,
+    #[serde(default)]
+    pub texture: RoofTexture,
+    #[serde(default = "default_roof_height_mm")]
+    pub roof_height_mm: f32,
+    #[serde(default = "default_roof_eave_height_mm")]
+    pub eave_height_mm: f32,
+    #[serde(default = "default_roof_relief_mm")]
+    pub relief_depth_mm: f32,
+    #[serde(default = "default_roof_tile_in")]
+    pub tile_size_in: f32,
+    #[serde(default)]
+    pub stone_struts: bool,
+    #[serde(default = "default_roof_strut_width_mm")]
+    pub strut_width_mm: f32,
+    #[serde(default = "default_roof_circle_struts")]
+    pub circle_strut_count: u32,
+}
+
+impl Default for RoofConfig {
+    fn default() -> Self {
+        Self {
+            rect_style: RectRoofStyle::Pyramidal,
+            orientation: 0,
+            texture: RoofTexture::Shingles,
+            roof_height_mm: default_roof_height_mm(),
+            eave_height_mm: default_roof_eave_height_mm(),
+            relief_depth_mm: default_roof_relief_mm(),
+            tile_size_in: default_roof_tile_in(),
+            stone_struts: false,
+            strut_width_mm: default_roof_strut_width_mm(),
+            circle_strut_count: default_roof_circle_struts(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ColumnShape {
+    #[default]
+    Cylinder,
+    Square,
+}
+
+impl ColumnShape {
+    pub const ALL: [ColumnShape; 2] = [ColumnShape::Cylinder, ColumnShape::Square];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColumnShape::Cylinder => "Cylinder",
+            ColumnShape::Square => "Square",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ColumnMaterial {
+    #[default]
+    Stone,
+    Wood,
+}
+
+impl ColumnMaterial {
+    pub const ALL: [ColumnMaterial; 2] = [ColumnMaterial::Stone, ColumnMaterial::Wood];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColumnMaterial::Stone => "Stone",
+            ColumnMaterial::Wood => "Wood",
+        }
+    }
+}
+
+fn default_column_size_mm() -> f32 {
+    12.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WallColumn {
+    pub id: u64,
+    pub vertex_idx: usize,
+    #[serde(default)]
+    pub shape: ColumnShape,
+    #[serde(default)]
+    pub material: ColumnMaterial,
+    #[serde(default = "default_column_size_mm")]
+    pub size_mm: f32,
+    #[serde(default)]
+    pub custom_height_mm: Option<f32>,
+}
+
+impl WallColumn {
+    pub fn new(
+        id: u64,
+        vertex_idx: usize,
+        shape: ColumnShape,
+        material: ColumnMaterial,
+        size_mm: f32,
+    ) -> Self {
+        Self {
+            id,
+            vertex_idx,
+            shape,
+            material,
+            size_mm,
+            custom_height_mm: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopParamsOverride {
     pub jagged_amplitude_mm: f32,
@@ -1061,6 +1250,10 @@ pub struct VectorObject {
     pub floor: Option<FloorConfig>,
     #[serde(default)]
     pub rocks: RocksConfig,
+    #[serde(default)]
+    pub roof: RoofConfig,
+    #[serde(default)]
+    pub columns: Vec<WallColumn>,
 }
 
 impl VectorObject {
@@ -1074,6 +1267,18 @@ impl VectorObject {
 
     pub fn is_rocks(&self) -> bool {
         self.kind.is_enclosed() && self.fill_mode == FillMode::Rocks
+    }
+
+    pub fn supports_roof(&self) -> bool {
+        self.kind.is_enclosed()
+    }
+
+    pub fn is_roof(&self) -> bool {
+        self.supports_roof() && self.fill_mode == FillMode::Roof
+    }
+
+    pub fn supports_columns(&self) -> bool {
+        !self.is_rocks()
     }
 
     #[allow(dead_code)]
@@ -1344,8 +1549,13 @@ impl SceneConfig {
     }
 
     pub fn object_reaches_floor(&self, obj: &VectorObject, target_floor: u32) -> bool {
+        let obj_h = if obj.is_roof() {
+            obj.roof.eave_height_mm.max(0.8) + obj.roof.roof_height_mm
+        } else {
+            obj.effective_height_mm(self)
+        };
         obj.floor_level < target_floor
-            && (self.floor_base_z_mm(obj.floor_level) + obj.effective_height_mm(self))
+            && (self.floor_base_z_mm(obj.floor_level) + obj_h)
                 > (self.floor_base_z_mm(target_floor) + 0.5)
     }
 
@@ -1376,6 +1586,8 @@ impl SceneConfig {
                 seed: (id as u32).wrapping_mul(97).wrapping_add(42),
                 ..RocksConfig::default()
             },
+            roof: RoofConfig::default(),
+            columns: Vec::new(),
         });
         id
     }

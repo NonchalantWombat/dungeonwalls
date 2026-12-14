@@ -1,7 +1,7 @@
 use image::imageops::FilterType;
 use image::GenericImageView;
 
-use crate::model::PresetTexture;
+use crate::model::{PresetTexture, RoofTexture};
 
 #[derive(Debug, Clone)]
 pub struct ReferenceImageData {
@@ -100,6 +100,14 @@ impl Heightmap {
             PresetTexture::Cobblestone => Some(generate_cobblestone(256)),
             PresetTexture::WoodPlanks => Some(generate_wood_planks(256)),
             PresetTexture::CaveRock => Some(generate_cave_rock(256)),
+        }
+    }
+
+    pub fn from_roof_texture(tex: RoofTexture) -> Self {
+        match tex {
+            RoofTexture::Shingles => generate_roof_shingles(256),
+            RoofTexture::Stone => generate_roof_stone(256),
+            RoofTexture::Wood => generate_wood_planks(256),
         }
     }
 
@@ -376,6 +384,73 @@ fn generate_cave_rock(size: usize) -> Heightmap {
             let n2 = periodic_fbm(u, v, 10, 3, 67);
             let ridge = 1.0 - (2.0 * n1 - 1.0).abs();
             let h = (0.58 * ridge * ridge + 0.42 * n2).clamp(0.0, 1.0);
+            data.push(h);
+        }
+    }
+
+    Heightmap::from_raw_luma(size, size, data)
+}
+
+fn generate_roof_shingles(size: usize) -> Heightmap {
+    let rows = 8.0_f32;
+    let cols = 8.0_f32;
+    let mut data = Vec::with_capacity(size * size);
+
+    for py in 0..size {
+        let v = (py as f32 + 0.5) / size as f32;
+        let row_f = v * rows;
+        let row_idx = row_f.floor() as i32;
+        let ly = row_f - row_f.floor();
+        let stagger = if row_idx.rem_euclid(2) == 1 { 0.5 } else { 0.0 };
+
+        for px in 0..size {
+            let u = (px as f32 + 0.5) / size as f32;
+            let col_f = (u * cols + stagger).rem_euclid(cols);
+            let col_idx = col_f.floor() as i32;
+            let lx = col_f - col_f.floor();
+
+            let dx = lx.min(1.0 - lx);
+            let gap_x = smoothstep(0.025, 0.085, dx);
+            let lip_bot = smoothstep(0.0, 0.09, ly);
+            let tuck_top = 1.0 - 0.56 * smoothstep(0.09, 0.98, ly);
+            let shingle_jitter = 0.84 + 0.16 * hash_2d(col_idx, row_idx, 64, 41);
+            let grain = periodic_value_noise(u * 4.0, v, 16, 127 + col_idx as u32) * 0.12 - 0.05;
+            let base_slope = 0.14 + lip_bot * tuck_top * (0.76 * shingle_jitter + grain);
+            let h = (0.10 + gap_x * base_slope).clamp(0.0, 1.0);
+            data.push(h);
+        }
+    }
+
+    Heightmap::from_raw_luma(size, size, data)
+}
+
+fn generate_roof_stone(size: usize) -> Heightmap {
+    let rows = 6.0_f32;
+    let cols = 5.0_f32;
+    let mut data = Vec::with_capacity(size * size);
+
+    for py in 0..size {
+        let v = (py as f32 + 0.5) / size as f32;
+        let row_f = v * rows;
+        let row_idx = row_f.floor() as i32;
+        let ly = row_f - row_f.floor();
+        let stagger = if row_idx.rem_euclid(2) == 1 { 0.5 } else { 0.0 };
+
+        for px in 0..size {
+            let u = (px as f32 + 0.5) / size as f32;
+            let col_f = (u * cols + stagger).rem_euclid(cols);
+            let col_idx = col_f.floor() as i32;
+            let lx = col_f - col_f.floor();
+
+            let dx = lx.min(1.0 - lx);
+            let dy = ly.min(1.0 - ly);
+            let bevel_x = smoothstep(0.035, 0.11, dx);
+            let bevel_y = smoothstep(0.02, 0.12, dy);
+            let overlap = 1.0 - 0.30 * smoothstep(0.10, 0.96, ly);
+            let slab_tone = 0.78 + 0.22 * hash_2d(col_idx, row_idx, 48, 83);
+            let rock_grain = periodic_fbm(u, v, 14, 3, 151) * 0.24 - 0.10;
+            let h = (0.09 + bevel_x * bevel_y * overlap * (0.76 * slab_tone + rock_grain))
+                .clamp(0.0, 1.0);
             data.push(h);
         }
     }

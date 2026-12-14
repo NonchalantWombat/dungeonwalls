@@ -20,7 +20,11 @@ impl StlFormat {
     }
 }
 
-pub fn build_scene_zip(items: &[(String, WallMesh)], format: StlFormat) -> Result<Vec<u8>, String> {
+pub fn build_scene_zip(
+    items: &[(String, WallMesh)],
+    format: StlFormat,
+    layout_json: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut cursor);
@@ -44,6 +48,13 @@ pub fn build_scene_zip(items: &[(String, WallMesh)], format: StlFormat) -> Resul
                         .map_err(|e| format!("ZIP write error for {filename}: {e}"))?;
                 }
             }
+        }
+
+        if let Some(json_bytes) = layout_json {
+            zip.start_file("dungeonwalls_layout.json", options)
+                .map_err(|e| format!("ZIP entry error for dungeonwalls_layout.json: {e}"))?;
+            zip.write_all(json_bytes)
+                .map_err(|e| format!("ZIP write error for dungeonwalls_layout.json: {e}"))?;
         }
 
         zip.finish()

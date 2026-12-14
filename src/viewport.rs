@@ -238,7 +238,7 @@ void main() {{
         base = mix(u_wall_color, vec3(0.46, 0.44, 0.41), 0.55);
     }} else if (v_material_id >= 5.5 && v_material_id < 6.5) {{
         base = vec3(0.54, 0.38, 0.24);
-    }} else if (v_material_id >= 6.5) {{
+    }} else if (v_material_id >= 6.5 && v_material_id < 7.5) {{
         vec3 rock_base = mix(u_wall_color, vec3(0.41, 0.40, 0.38), 0.65);
         vec3 slate_cool = vec3(0.36, 0.41, 0.45);
         vec3 ochre_warm = vec3(0.54, 0.40, 0.30);
@@ -253,6 +253,13 @@ void main() {{
         float crevice = mix(0.64, 1.0, smoothstep(0.0, 4.0, v_world_pos.z))
             * mix(0.80, 1.0, smoothstep(-0.35, 0.35, N.z));
         base *= crevice * (0.92 + 0.16 * grain);
+    }} else if (v_material_id >= 7.5 && v_material_id < 8.5) {{
+        float tile_var = fract(sin(dot(floor(v_world_pos * 0.18), vec3(14.3, 41.7, 29.1))) * 18231.5);
+        base = mix(vec3(0.45, 0.28, 0.22), vec3(0.37, 0.25, 0.21), tile_var);
+    }} else if (v_material_id >= 8.5 && v_material_id < 9.5) {{
+        base = mix(u_wall_color, vec3(0.56, 0.55, 0.52), 0.58);
+    }} else if (v_material_id >= 9.5) {{
+        base = vec3(0.50, 0.34, 0.21);
     }}
 
     bool is_sel = false;

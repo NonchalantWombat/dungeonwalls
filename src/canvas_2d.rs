@@ -8,15 +8,17 @@ use lyon_tessellation::{
 
 use crate::geometry_2d::{
     build_floor_footprint_mm, build_shape_footprints_with_thickness,
-    collect_wall_priority_footprints, compute_rock_placements, ensure_ccw, hit_test_object,
-    object_bounds_grid, project_point_onto_centerline, rdp_simplify, sample_centerline_at_t,
+    collect_wall_priority_footprints, compute_polygon_apex_2d, compute_rock_placements, ensure_ccw,
+    hit_test_object, object_bounds_grid, object_column_vertices_grid,
+    project_point_onto_centerline, rdp_simplify, rect_corners_grid, rect_roof_frame_mm,
+    rotate_shape_from_snapshot, sample_centerline_at_t, sample_closed_loop_evenly,
     shape_centerline_points_grid, snap_point, snap_polygon_angle, snap_scalar,
     split_centerline_by_openings, translate_object,
 };
 use crate::model::{
-    DoorFrameStyle, DrawTool, FillMode, FloorTexture, PolygonToolMode, PresetTexture,
-    RegularPolyInfo, SceneConfig, ShapeKind, VectorObject, WallDoor, WallWindow,
-    WindowFrameStyle, WindowShape,
+    ColumnMaterial, ColumnShape, DoorFrameStyle, DrawTool, FillMode, FloorTexture, PolygonToolMode,
+    PresetTexture, RectRoofStyle, RegularPolyInfo, RoofTexture, SceneConfig, ShapeKind,
+    VectorObject, WallColumn, WallDoor, WallWindow, WindowFrameStyle, WindowShape,
 };
 use crate::theme::UiTheme;
 
@@ -25,6 +27,13 @@ pub struct WindowToolParams {
     pub width_squares: f32,
     pub height_mm: f32,
     pub sill_height_mm: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnToolParams {
+    pub shape: ColumnShape,
+    pub material: ColumnMaterial,
+    pub size_mm: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -60,11 +69,19 @@ enum DragOperation {
     },
     ResizeRectCorner {
         obj_id: u64,
-        corner_idx: usize, // 0:(min.x,min.y), 1:(max.x,min.y), 2:(max.x,max.y), 3:(min.x,max.y)
+        opp_corner: Vec2,
         undo_pushed: bool,
     },
     ResizeCircleRadius {
         obj_id: u64,
+        undo_pushed: bool,
+    },
+    RotateObject {
+        obj_id: u64,
+        pivot: Vec2,
+        start_pointer_angle: f32,
+        start_shape: ShapeKind,
+        current_delta_rad: f32,
         undo_pushed: bool,
     },
     MarqueeSelect {
@@ -148,6 +165,7 @@ impl Canvas2DState {
         polygon_mode: PolygonToolMode,
         door_width_squares: f32,
         window_params: WindowToolParams,
+        column_params: ColumnToolParams,
         ui_theme: UiTheme,
         selected_ids: &mut Vec<u64>,
         ref_tex: Option<(&egui::TextureHandle, u32, u32)>,
@@ -337,6 +355,20 @@ impl Canvas2DState {
                         action = a;
                     }
                 }
+                DrawTool::Column => {
+                    let a = self.handle_column_tool(
+                        &response,
+                        rect,
+                        p_screen,
+                        column_params,
+                        scene,
+                        selected_ids,
+                        undo_snapshot_cb,
+                    );
+                    if !matches!(a, Canvas2DAction::None) {
+                        action = a;
+                    }
+                }
             }
         }
 
@@ -352,6 +384,8 @@ impl Canvas2DState {
             tool,
             door_width_squares,
             window_params.width_squares,
+            column_params,
+            pointer_pos,
             world_snapped,
             world_raw,
             ui_theme,
@@ -392,7 +426,7 @@ impl Canvas2DState {
                         && scene.is_object_active_in_scene(o)
                         && o.floor_level == active_floor
                 }) {
-                    if let Some(op) = self.find_handle_hit(obj, press_pos, rect) {
+                    if let Some(op) = self.find_handle_hit(obj, press_pos, press_world, rect) {
                         self.drag_op = Some(op);
                         started_handle = true;
                     }
@@ -581,45 +615,62 @@ impl Canvas2DState {
                     }
                     DragOperation::ResizeRectCorner {
                         obj_id,
-                        corner_idx,
+                        opp_corner,
                         undo_pushed,
                     } => {
-                        if !*undo_pushed {
-                            undo_snapshot_cb(scene);
-                            *undo_pushed = true;
-                        }
-                        if let Some(obj) = scene.objects.iter_mut().find(|o| o.id == *obj_id) {
-                            if let ShapeKind::Rectangle { min, max } = &mut obj.kind {
-                                match *corner_idx {
-                                    0 => {
-                                        min[0] = snapped_w.x;
-                                        min[1] = snapped_w.y;
-                                    }
-                                    1 => {
-                                        max[0] = snapped_w.x;
-                                        min[1] = snapped_w.y;
-                                    }
-                                    2 => {
-                                        max[0] = snapped_w.x;
-                                        max[1] = snapped_w.y;
-                                    }
-                                    _ => {
-                                        min[0] = snapped_w.x;
-                                        max[1] = snapped_w.y;
+                        let new_bounds = scene
+                            .objects
+                            .iter()
+                            .find(|o| o.id == *obj_id)
+                            .and_then(|obj| {
+                                if let ShapeKind::Rectangle { rotation_rad, .. } = obj.kind {
+                                    let (s, cs) = rotation_rad.sin_cos();
+                                    let ux = Vec2::new(cs, s);
+                                    let uy = Vec2::new(-s, cs);
+                                    let drag_world = if rotation_rad.abs() < 1e-4 {
+                                        snapped_w
+                                    } else {
+                                        w_raw
+                                    };
+                                    let d = drag_world - *opp_corner;
+                                    let raw_w = d.dot(ux);
+                                    let raw_h = d.dot(uy);
+                                    let w_mag = if snap > 0.0 && rotation_rad.abs() >= 1e-4 {
+                                        snap_scalar(raw_w.abs(), snap)
+                                    } else {
+                                        raw_w.abs()
+                                    };
+                                    let h_mag = if snap > 0.0 && rotation_rad.abs() >= 1e-4 {
+                                        snap_scalar(raw_h.abs(), snap)
+                                    } else {
+                                        raw_h.abs()
+                                    };
+                                    if w_mag >= 0.2 && h_mag >= 0.2 {
+                                        let w_signed = if raw_w >= 0.0 { w_mag } else { -w_mag };
+                                        let h_signed = if raw_h >= 0.0 { h_mag } else { -h_mag };
+                                        let new_c = *opp_corner
+                                            + ux * (0.5 * w_signed)
+                                            + uy * (0.5 * h_signed);
+                                        return Some((
+                                            [new_c.x - 0.5 * w_mag, new_c.y - 0.5 * h_mag],
+                                            [new_c.x + 0.5 * w_mag, new_c.y + 0.5 * h_mag],
+                                        ));
                                     }
                                 }
-                                let x0 = min[0].min(max[0]);
-                                let x1 = min[0].max(max[0]);
-                                let y0 = min[1].min(max[1]);
-                                let y1 = min[1].max(max[1]);
-                                if (x1 - x0) >= 0.2 && (y1 - y0) >= 0.2 {
-                                    *min = [x0, y0];
-                                    *max = [x1, y1];
+                                None
+                            });
+                        if let Some((new_min, new_max)) = new_bounds {
+                            if !*undo_pushed {
+                                undo_snapshot_cb(scene);
+                                *undo_pushed = true;
+                            }
+                            if let Some(obj) = scene.objects.iter_mut().find(|o| o.id == *obj_id) {
+                                if let ShapeKind::Rectangle { min, max, .. } = &mut obj.kind {
+                                    *min = new_min;
+                                    *max = new_max;
                                 }
                             }
-                            action = Canvas2DAction::SceneModified {
-                                status: None,
-                            };
+                            action = Canvas2DAction::SceneModified { status: None };
                         }
                     }
                     DragOperation::ResizeCircleRadius {
@@ -639,6 +690,70 @@ impl Canvas2DState {
                             action = Canvas2DAction::SceneModified {
                                 status: None,
                             };
+                        }
+                    }
+                    DragOperation::RotateObject {
+                        obj_id,
+                        pivot,
+                        start_pointer_angle,
+                        start_shape,
+                        current_delta_rad,
+                        undo_pushed,
+                    } => {
+                        let d = w_raw - *pivot;
+                        if d.length_squared() > 1e-4 {
+                            let cur_angle = d.y.atan2(d.x);
+                            let mut delta = cur_angle - *start_pointer_angle;
+                            while delta > std::f32::consts::PI {
+                                delta -= std::f32::consts::TAU;
+                            }
+                            while delta < -std::f32::consts::PI {
+                                delta += std::f32::consts::TAU;
+                            }
+                            let snap_angles = (snap > 0.0 && !ui.input(|i| i.modifiers.alt))
+                                || ui.input(|i| i.modifiers.shift);
+                            let applied_delta = if snap_angles {
+                                match start_shape {
+                                    ShapeKind::Rectangle {
+                                        rotation_rad: r0, ..
+                                    } => {
+                                        let step = std::f32::consts::PI / 12.0;
+                                        let snapped = ((*r0 + delta) / step).round() * step;
+                                        snapped - *r0
+                                    }
+                                    ShapeKind::Polygon {
+                                        regular_info: Some(info),
+                                        ..
+                                    } => {
+                                        let snapped =
+                                            snap_polygon_angle(info.rotation_rad + delta, info.sides);
+                                        snapped - info.rotation_rad
+                                    }
+                                    _ => {
+                                        let step = std::f32::consts::PI / 12.0;
+                                        (delta / step).round() * step
+                                    }
+                                }
+                            } else {
+                                delta
+                            };
+                            if (applied_delta - *current_delta_rad).abs() > 1e-4 {
+                                if !*undo_pushed {
+                                    undo_snapshot_cb(scene);
+                                    *undo_pushed = true;
+                                }
+                                if let Some(obj) = scene.objects.iter_mut().find(|o| o.id == *obj_id)
+                                {
+                                    rotate_shape_from_snapshot(
+                                        start_shape,
+                                        &mut obj.kind,
+                                        *pivot,
+                                        applied_delta,
+                                    );
+                                }
+                                *current_delta_rad = applied_delta;
+                                action = Canvas2DAction::SceneModified { status: None };
+                            }
                         }
                     }
                     DragOperation::MarqueeSelect { current_world, .. } => {
@@ -684,13 +799,105 @@ impl Canvas2DState {
         action
     }
 
+    fn rotation_handle_geometry(&self, obj: &VectorObject, rect: Rect) -> Option<(Vec2, Pos2, Pos2)> {
+        let active_delta = match &self.drag_op {
+            Some(DragOperation::RotateObject {
+                obj_id,
+                current_delta_rad,
+                ..
+            }) if *obj_id == obj.id => *current_delta_rad,
+            _ => 0.0,
+        };
+        let stem_px = 24.0_f32;
+        match &obj.kind {
+            ShapeKind::Rectangle {
+                min,
+                max,
+                rotation_rad,
+            } => {
+                let x0 = min[0].min(max[0]);
+                let x1 = min[0].max(max[0]);
+                let y0 = min[1].min(max[1]);
+                let y1 = min[1].max(max[1]);
+                let pivot = Vec2::new(0.5 * (x0 + x1), 0.5 * (y0 + y1));
+                let (s, cs) = rotation_rad.sin_cos();
+                let uy = Vec2::new(-s, cs);
+                let anchor_g = pivot + uy * (0.5 * (y1 - y0));
+                let anchor_scr = self.grid_to_screen(anchor_g, rect);
+                let knob_scr = anchor_scr + EguiVec2::new(uy.x, -uy.y) * stem_px;
+                Some((pivot, anchor_scr, knob_scr))
+            }
+            ShapeKind::Polygon {
+                regular_info: Some(info),
+                ..
+            } => {
+                let pivot = Vec2::from_array(info.center);
+                let ang = info.rotation_rad + std::f32::consts::FRAC_PI_2;
+                let uy = Vec2::new(ang.cos(), ang.sin());
+                let anchor_g = pivot + uy * info.radius.abs().max(0.1);
+                let anchor_scr = self.grid_to_screen(anchor_g, rect);
+                let knob_scr = anchor_scr + EguiVec2::new(uy.x, -uy.y) * stem_px;
+                Some((pivot, anchor_scr, knob_scr))
+            }
+            ShapeKind::Polygon { points, .. } | ShapeKind::FreehandSquiggle { points, .. } => {
+                let min_pts = if matches!(obj.kind, ShapeKind::Polygon { .. }) {
+                    3
+                } else {
+                    2
+                };
+                if points.len() < min_pts {
+                    return None;
+                }
+                let mut bmin = Vec2::splat(f32::MAX);
+                let mut bmax = Vec2::splat(f32::MIN);
+                for &p in points {
+                    let v = Vec2::from_array(p);
+                    bmin = bmin.min(v);
+                    bmax = bmax.max(v);
+                }
+                let pivot = bmin.lerp(bmax, 0.5);
+                let (s, cs) = active_delta.sin_cos();
+                let uy = Vec2::new(-s, cs);
+                let max_proj = points
+                    .iter()
+                    .map(|p| (Vec2::from_array(*p) - pivot).dot(uy))
+                    .fold(0.0_f32, f32::max)
+                    .max(0.15);
+                let anchor_g = pivot + uy * max_proj;
+                let anchor_scr = self.grid_to_screen(anchor_g, rect);
+                let knob_scr = anchor_scr + EguiVec2::new(uy.x, -uy.y) * stem_px;
+                Some((pivot, anchor_scr, knob_scr))
+            }
+            _ => None,
+        }
+    }
+
     fn find_handle_hit(
         &self,
         obj: &VectorObject,
         p_screen: Pos2,
+        w_raw: Vec2,
         rect: Rect,
     ) -> Option<DragOperation> {
         let hit_r = 9.0_f32;
+        if let Some((pivot, _, knob_scr)) = self.rotation_handle_geometry(obj, rect) {
+            if knob_scr.distance(p_screen) <= 10.5 {
+                let d = w_raw - pivot;
+                let start_ang = if d.length_squared() > 1e-6 {
+                    d.y.atan2(d.x)
+                } else {
+                    std::f32::consts::FRAC_PI_2
+                };
+                return Some(DragOperation::RotateObject {
+                    obj_id: obj.id,
+                    pivot,
+                    start_pointer_angle: start_ang,
+                    start_shape: obj.kind.clone(),
+                    current_delta_rad: 0.0,
+                    undo_pushed: false,
+                });
+            }
+        }
         if obj.supports_doors() && (!obj.doors.is_empty() || !obj.windows.is_empty()) {
             let (pts, closed, _) = shape_centerline_points_grid(&obj.kind);
             for d in &obj.doors {
@@ -731,18 +938,17 @@ impl Canvas2DState {
                     }
                 }
             }
-            ShapeKind::Rectangle { min, max } => {
-                let corners = [
-                    Vec2::new(min[0], min[1]),
-                    Vec2::new(max[0], min[1]),
-                    Vec2::new(max[0], max[1]),
-                    Vec2::new(min[0], max[1]),
-                ];
+            ShapeKind::Rectangle {
+                min,
+                max,
+                rotation_rad,
+            } => {
+                let corners = rect_corners_grid(*min, *max, *rotation_rad);
                 for (i, &c) in corners.iter().enumerate() {
                     if self.grid_to_screen(c, rect).distance(p_screen) <= hit_r {
                         return Some(DragOperation::ResizeRectCorner {
                             obj_id: obj.id,
-                            corner_idx: i,
+                            opp_corner: corners[(i + 2) % 4],
                             undo_pushed: false,
                         });
                     }
@@ -980,7 +1186,11 @@ impl Canvas2DState {
                     let n = scene.objects.len() + 1;
                     let id = scene.add_object(
                         format!("Room {n}"),
-                        ShapeKind::Rectangle { min, max },
+                        ShapeKind::Rectangle {
+                            min,
+                            max,
+                            rotation_rad: 0.0,
+                        },
                         crate::model::FillMode::Hollow,
                     );
                     *selected_ids = vec![id];
@@ -1312,6 +1522,124 @@ impl Canvas2DState {
         Canvas2DAction::None
     }
 
+    fn find_nearest_column_vertex_hit(
+        &self,
+        p_screen: Pos2,
+        rect: Rect,
+        scene: &SceneConfig,
+    ) -> Option<(usize, usize, Vec2, Vec2)> {
+        let active_floor = scene.effective_active_floor();
+        let max_px = 16.0_f32;
+        let mut best: Option<(f32, usize, usize, Vec2, Vec2)> = None;
+        for (oi, obj) in scene.objects.iter().enumerate().rev() {
+            if !scene.is_object_active_in_scene(obj)
+                || obj.floor_level != active_floor
+                || !obj.supports_columns()
+            {
+                continue;
+            }
+            for (vi, (pos_g, along)) in object_column_vertices_grid(&obj.kind).into_iter().enumerate() {
+                let sp = self.grid_to_screen(pos_g, rect);
+                let d_px = sp.distance(p_screen);
+                if d_px <= max_px && best.map_or(true, |(bd, ..)| d_px < bd) {
+                    best = Some((d_px, oi, vi, pos_g, along));
+                }
+            }
+        }
+        best.map(|(_, oi, vi, pos, along)| (oi, vi, pos, along))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_column_tool(
+        &mut self,
+        response: &egui::Response,
+        rect: Rect,
+        p_screen: Pos2,
+        params: ColumnToolParams,
+        scene: &mut SceneConfig,
+        selected_ids: &mut Vec<u64>,
+        undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
+    ) -> Canvas2DAction {
+        let active_floor = scene.effective_active_floor();
+        if response.secondary_clicked() {
+            let mut hit_col: Option<(usize, usize)> = None;
+            let mut best_px = f32::MAX;
+            for (oi, obj) in scene.objects.iter().enumerate().rev() {
+                if !scene.is_object_active_in_scene(obj)
+                    || obj.floor_level != active_floor
+                    || obj.columns.is_empty()
+                {
+                    continue;
+                }
+                let verts = object_column_vertices_grid(&obj.kind);
+                for (ci, col) in obj.columns.iter().enumerate() {
+                    if let Some(&(pos_g, _)) = verts.get(col.vertex_idx) {
+                        let d_px = self.grid_to_screen(pos_g, rect).distance(p_screen);
+                        if d_px <= 16.0 && d_px < best_px {
+                            best_px = d_px;
+                            hit_col = Some((oi, ci));
+                        }
+                    }
+                }
+            }
+            if let Some((oi, ci)) = hit_col {
+                undo_snapshot_cb(scene);
+                scene.objects[oi].columns.remove(ci);
+                return Canvas2DAction::SceneModified {
+                    status: Some("Removed column.".into()),
+                };
+            }
+        }
+
+        if response.clicked_by(egui::PointerButton::Primary) {
+            if let Some((oi, vi, _, _)) = self.find_nearest_column_vertex_hit(p_screen, rect, scene) {
+                undo_snapshot_cb(scene);
+                let obj_id = scene.objects[oi].id;
+                let obj_name = scene.objects[oi].name.clone();
+                if let Some(existing) = scene.objects[oi]
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.vertex_idx == vi)
+                {
+                    existing.shape = params.shape;
+                    existing.material = params.material;
+                    existing.size_mm = params.size_mm.clamp(4.0, 40.0);
+                    *selected_ids = vec![obj_id];
+                    return Canvas2DAction::SceneModified {
+                        status: Some(format!(
+                            "Updated {} {} column on '{}' vertex #{}.",
+                            params.material.label(),
+                            params.shape.label(),
+                            obj_name,
+                            vi + 1
+                        )),
+                    };
+                } else {
+                    let col_id = scene.alloc_id();
+                    scene.objects[oi].columns.push(WallColumn::new(
+                        col_id,
+                        vi,
+                        params.shape,
+                        params.material,
+                        params.size_mm.clamp(4.0, 40.0),
+                    ));
+                    *selected_ids = vec![obj_id];
+                    return Canvas2DAction::SceneModified {
+                        status: Some(format!(
+                            "Added {} {} column to '{}' vertex #{}.",
+                            params.material.label(),
+                            params.shape.label(),
+                            obj_name,
+                            vi + 1
+                        )),
+                    };
+                }
+            }
+        }
+
+        Canvas2DAction::None
+    }
+
     fn draw_grid(
         &self,
         painter: &egui::Painter,
@@ -1487,6 +1815,11 @@ impl Canvas2DState {
                     }
                 }
 
+                // 0c. Draw 2D Roof plan when FillMode::Roof
+                if obj.is_roof() {
+                    self.draw_roof_2d_overlay(painter, rect, obj, sq_mm, false, alpha);
+                }
+
                 let eff_thick_mm = obj.effective_thickness_mm(scene);
                 let footprints =
                     build_shape_footprints_with_thickness(obj, &scene.grid, eff_thick_mm);
@@ -1566,6 +1899,10 @@ impl Canvas2DState {
                         FontId::proportional(10.5),
                         scale_alpha(pal.wall_outline_selected, (alpha + 0.40).min(0.90)),
                     );
+                }
+
+                if obj.supports_columns() && !obj.columns.is_empty() {
+                    self.draw_object_columns_2d(painter, rect, obj, sq_mm, false, alpha);
                 }
             }
         }
@@ -1659,6 +1996,11 @@ impl Canvas2DState {
                         .collect();
                     painter.add(egui::Shape::convex_polygon(pts_scr, fill_c, rock_stroke));
                 }
+            }
+
+            // 0c. Draw 2D Roof plan when FillMode::Roof
+            if obj.is_roof() {
+                self.draw_roof_2d_overlay(painter, rect, obj, sq_mm, is_sel, 1.0);
             }
 
             // 1. Draw exact wall footprint fill & outline (including any doorway breaks)
@@ -1789,12 +2131,31 @@ impl Canvas2DState {
                 }
             }
 
-            // 3. Draw Hollow / Filled badge on enclosed objects
+            // 2d. Draw placed wall vertex columns
+            if obj.supports_columns() && !obj.columns.is_empty() {
+                self.draw_object_columns_2d(painter, rect, obj, sq_mm, is_sel, 1.0);
+            }
+
+            // 2e. Highlight clickable column vertex targets when Column tool is active
+            if tool == DrawTool::Column && obj.supports_columns() {
+                for (pos_g, _) in object_column_vertices_grid(&obj.kind) {
+                    let sp = self.grid_to_screen(pos_g, rect);
+                    painter.circle_stroke(
+                        sp,
+                        5.5,
+                        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(150, 225, 255, 165)),
+                    );
+                }
+            }
+
+            // 3. Draw Hollow / Filled / Rocks / Roof badge on enclosed objects
             if obj.kind.is_enclosed() && !pts.is_empty() {
                 let centroid = pts.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / pts.len() as f32;
                 let c_pos = self.grid_to_screen(centroid, rect);
                 let badge = if obj.fill_mode == FillMode::Rocks {
                     "ROCKS"
+                } else if obj.is_roof() {
+                    "ROOF"
                 } else if obj.supports_floor() && obj.floor.is_some() {
                     "H · Floor"
                 } else {
@@ -1832,13 +2193,12 @@ impl Canvas2DState {
                             painter.circle(sp, 4.0, handle_fill, handle_stroke);
                         }
                     }
-                    ShapeKind::Rectangle { min, max } => {
-                        let corners = [
-                            Vec2::new(min[0], min[1]),
-                            Vec2::new(max[0], min[1]),
-                            Vec2::new(max[0], max[1]),
-                            Vec2::new(min[0], max[1]),
-                        ];
+                    ShapeKind::Rectangle {
+                        min,
+                        max,
+                        rotation_rad,
+                    } => {
+                        let corners = rect_corners_grid(*min, *max, *rotation_rad);
                         for c in corners {
                             let sp = self.grid_to_screen(c, rect);
                             let r = Rect::from_center_size(sp, EguiVec2::splat(8.5));
@@ -1856,6 +2216,46 @@ impl Canvas2DState {
                         for h in handles {
                             let sp = self.grid_to_screen(h, rect);
                             painter.circle(sp, 4.5, handle_fill, handle_stroke);
+                        }
+                    }
+                }
+
+                // Draw rotation handle for Polygon, Rectangle, and Freehand shapes
+                if let Some((pivot, anchor_scr, knob_scr)) =
+                    self.rotation_handle_geometry(obj, rect)
+                {
+                    let rot_col = Color32::from_rgb(110, 218, 255);
+                    painter.line_segment(
+                        [anchor_scr, knob_scr],
+                        Stroke::new(1.5_f32, rot_col),
+                    );
+                    painter.circle(knob_scr, 5.5, rot_col, handle_stroke);
+                    if let Some(DragOperation::RotateObject {
+                        obj_id,
+                        current_delta_rad,
+                        ..
+                    }) = &self.drag_op
+                    {
+                        if *obj_id == obj.id {
+                            let piv_scr = self.grid_to_screen(pivot, rect);
+                            painter.circle(piv_scr, 3.5, rot_col, handle_stroke);
+                            let label = match &obj.kind {
+                                ShapeKind::Rectangle { rotation_rad, .. } => {
+                                    format!("{:.0}°", rotation_rad.to_degrees())
+                                }
+                                ShapeKind::Polygon {
+                                    regular_info: Some(info),
+                                    ..
+                                } => format!("{:.0}°", info.rotation_rad.to_degrees()),
+                                _ => format!("{:+.0}°", current_delta_rad.to_degrees()),
+                            };
+                            painter.text(
+                                knob_scr + EguiVec2::new(9.0, -9.0),
+                                Align2::LEFT_BOTTOM,
+                                label,
+                                FontId::proportional(11.5),
+                                rot_col,
+                            );
                         }
                     }
                 }
@@ -2157,6 +2557,8 @@ impl Canvas2DState {
         tool: DrawTool,
         door_width_squares: f32,
         window_width_squares: f32,
+        column_params: ColumnToolParams,
+        pointer_pos: Option<Pos2>,
         world_snapped: Option<Vec2>,
         world_raw: Option<Vec2>,
         ui_theme: UiTheme,
@@ -2320,6 +2722,33 @@ impl Canvas2DState {
                     ));
                 }
             }
+        } else if tool == DrawTool::Column {
+            if let Some(p_screen) = pointer_pos {
+                if let Some((_, _, pos, along)) =
+                    self.find_nearest_column_vertex_hit(p_screen, rect, scene)
+                {
+                    let sq_mm = scene.grid.square_size_mm().max(1.0);
+                    self.draw_single_column_2d(
+                        painter,
+                        rect,
+                        pos,
+                        along,
+                        column_params.shape,
+                        column_params.material,
+                        column_params.size_mm,
+                        sq_mm,
+                        true,
+                        0.85,
+                    );
+                    cursor_snapped = Some(pos);
+                    measure_label = Some(format!(
+                        "Column: {} {} ({:.1} mm)",
+                        column_params.material.label(),
+                        column_params.shape.label(),
+                        column_params.size_mm
+                    ));
+                }
+            }
         }
 
         // Snap crosshair reticle
@@ -2357,6 +2786,277 @@ impl Canvas2DState {
                 FontId::proportional(11.5),
                 Color32::from_rgb(245, 214, 112),
             );
+        }
+    }
+
+    fn draw_roof_2d_overlay(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        obj: &VectorObject,
+        sq_mm: f32,
+        is_sel: bool,
+        alpha: f32,
+    ) {
+        let (pts_grid, closed_r, _) = shape_centerline_points_grid(&obj.kind);
+        if !closed_r || pts_grid.len() < 3 {
+            return;
+        }
+        let mut outer_mm: Vec<Vec2> = pts_grid.iter().map(|&p| p * sq_mm).collect();
+        ensure_ccw(&mut outer_mm);
+
+        let base_fill = match obj.roof.texture {
+            RoofTexture::Shingles => Color32::from_rgba_unmultiplied(156, 98, 76, 74),
+            RoofTexture::Stone => Color32::from_rgba_unmultiplied(152, 152, 146, 68),
+            RoofTexture::Wood => Color32::from_rgba_unmultiplied(158, 112, 70, 74),
+        };
+        self.paint_footprint_fill(
+            painter,
+            rect,
+            &outer_mm,
+            &[],
+            sq_mm,
+            scale_alpha(base_fill, alpha),
+        );
+
+        let line_col = if obj.roof.stone_struts {
+            scale_alpha(Color32::from_rgb(208, 204, 194), alpha)
+        } else if is_sel {
+            scale_alpha(Color32::from_rgb(245, 214, 112), alpha * 0.9)
+        } else {
+            scale_alpha(Color32::from_rgb(205, 175, 138), alpha * 0.78)
+        };
+        let strut_w = if obj.roof.stone_struts { 2.4_f32 } else { 1.4_f32 };
+        let line_stroke = Stroke::new(strut_w, line_col);
+
+        let draw_seg = |a_g: Vec2, b_g: Vec2| {
+            painter.line_segment(
+                [self.grid_to_screen(a_g, rect), self.grid_to_screen(b_g, rect)],
+                line_stroke,
+            );
+        };
+
+        match &obj.kind {
+            ShapeKind::Circle { center, radius, .. } => {
+                let c_g = Vec2::from_array(*center);
+                let r_g = radius.abs().max(0.05);
+                let n = if obj.roof.stone_struts {
+                    obj.roof.circle_strut_count.clamp(4, 16)
+                } else {
+                    4
+                };
+                for k in 0..n {
+                    let ang = (k as f32) * (std::f32::consts::TAU / n as f32);
+                    draw_seg(c_g, c_g + Vec2::new(ang.cos(), ang.sin()) * r_g);
+                }
+                painter.circle_filled(self.grid_to_screen(c_g, rect), 3.2, line_col);
+            }
+            ShapeKind::Polygon {
+                points,
+                regular_info,
+            } => {
+                let corners: Vec<Vec2> = if let Some(info) = regular_info {
+                    info.compute_points()
+                        .into_iter()
+                        .map(Vec2::from_array)
+                        .collect()
+                } else {
+                    points.iter().copied().map(Vec2::from_array).collect()
+                };
+                if corners.len() >= 3 {
+                    let apex_g = if let Some(info) = regular_info {
+                        Vec2::from_array(info.center)
+                    } else {
+                        compute_polygon_apex_2d(&corners)
+                    };
+                    for &p in &corners {
+                        draw_seg(p, apex_g);
+                    }
+                    painter.circle_filled(self.grid_to_screen(apex_g, rect), 3.2, line_col);
+                }
+            }
+            ShapeKind::Rectangle {
+                min,
+                max,
+                rotation_rad,
+            } => {
+                let (c0, e_u, e_v, w_mm, d_mm) =
+                    rect_roof_frame_mm(*min, *max, *rotation_rad, obj.roof.orientation, sq_mm);
+                let c0_g = c0 / sq_mm;
+                let c1_g = (c0 + e_u * w_mm) / sq_mm;
+                let c2_g = (c0 + e_u * w_mm + e_v * d_mm) / sq_mm;
+                let c3_g = (c0 + e_v * d_mm) / sq_mm;
+                let center_g = (c0 + e_u * (0.5 * w_mm) + e_v * (0.5 * d_mm)) / sq_mm;
+                let u_vec_g = (e_u * w_mm) / sq_mm;
+                let v_vec_g = (e_v * d_mm) / sq_mm;
+
+                match obj.roof.rect_style {
+                    RectRoofStyle::Pyramidal => {
+                        for p in [c0_g, c1_g, c2_g, c3_g] {
+                            draw_seg(p, center_g);
+                        }
+                        painter.circle_filled(self.grid_to_screen(center_g, rect), 3.2, line_col);
+                    }
+                    RectRoofStyle::Gable => {
+                        let rw = c0_g + v_vec_g * 0.5;
+                        let re = c1_g + v_vec_g * 0.5;
+                        draw_seg(rw, re);
+                        if obj.roof.stone_struts {
+                            for p in [c0_g, c3_g] {
+                                draw_seg(p, rw);
+                            }
+                            for p in [c1_g, c2_g] {
+                                draw_seg(p, re);
+                            }
+                        }
+                    }
+                    RectRoofStyle::Gambrel => {
+                        let rw = c0_g + v_vec_g * 0.5;
+                        let re = c1_g + v_vec_g * 0.5;
+                        let ks0 = c0_g + v_vec_g * 0.22;
+                        let ks1 = c1_g + v_vec_g * 0.22;
+                        let kn0 = c0_g + v_vec_g * 0.78;
+                        let kn1 = c1_g + v_vec_g * 0.78;
+                        draw_seg(rw, re);
+                        draw_seg(ks0, ks1);
+                        draw_seg(kn0, kn1);
+                        if obj.roof.stone_struts {
+                            for p in [c0_g, c3_g] {
+                                draw_seg(p, rw);
+                            }
+                            for p in [c1_g, c2_g] {
+                                draw_seg(p, re);
+                            }
+                        }
+                    }
+                    RectRoofStyle::Shed => {
+                        draw_seg(c3_g, c2_g);
+                        let p_low = c0_g + u_vec_g * 0.5 + v_vec_g * 0.25;
+                        let p_hi = c0_g + u_vec_g * 0.5 + v_vec_g * 0.78;
+                        draw_seg(p_low, p_hi);
+                        let tip = self.grid_to_screen(p_hi, rect);
+                        let wing_a = self.grid_to_screen(p_hi - v_vec_g * 0.14 - u_vec_g * 0.08, rect);
+                        let wing_b = self.grid_to_screen(p_hi - v_vec_g * 0.14 + u_vec_g * 0.08, rect);
+                        painter.line_segment([tip, wing_a], line_stroke);
+                        painter.line_segment([tip, wing_b], line_stroke);
+                    }
+                }
+            }
+            ShapeKind::FreehandSquiggle { closed: true, .. } => {
+                let apex_g = compute_polygon_apex_2d(&pts_grid);
+                let n = if obj.roof.stone_struts {
+                    obj.roof.circle_strut_count.clamp(4, 16) as usize
+                } else {
+                    6
+                };
+                for p in sample_closed_loop_evenly(&pts_grid, n) {
+                    draw_seg(p, apex_g);
+                }
+                painter.circle_filled(self.grid_to_screen(apex_g, rect), 3.2, line_col);
+            }
+            ShapeKind::StraightPolyline {
+                points,
+                closed: true,
+            } => {
+                let corners: Vec<Vec2> = points.iter().copied().map(Vec2::from_array).collect();
+                if corners.len() >= 3 {
+                    let apex_g = compute_polygon_apex_2d(&corners);
+                    for &p in &corners {
+                        draw_seg(p, apex_g);
+                    }
+                    painter.circle_filled(self.grid_to_screen(apex_g, rect), 3.2, line_col);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_object_columns_2d(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        obj: &VectorObject,
+        sq_mm: f32,
+        is_sel: bool,
+        alpha: f32,
+    ) {
+        let verts = object_column_vertices_grid(&obj.kind);
+        for col in &obj.columns {
+            if let Some(&(pos_g, along)) = verts.get(col.vertex_idx) {
+                self.draw_single_column_2d(
+                    painter,
+                    rect,
+                    pos_g,
+                    along,
+                    col.shape,
+                    col.material,
+                    col.size_mm,
+                    sq_mm,
+                    is_sel,
+                    alpha,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_single_column_2d(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        pos_g: Vec2,
+        along: Vec2,
+        shape: ColumnShape,
+        material: ColumnMaterial,
+        size_mm: f32,
+        sq_mm: f32,
+        highlighted: bool,
+        alpha: f32,
+    ) {
+        let center_scr = self.grid_to_screen(pos_g, rect);
+        let r_px = ((size_mm * 0.5 / sq_mm) * self.px_per_sq).clamp(4.0, 42.0);
+        let fill = match material {
+            ColumnMaterial::Stone => scale_alpha(Color32::from_rgb(196, 194, 186), alpha),
+            ColumnMaterial::Wood => scale_alpha(Color32::from_rgb(168, 118, 72), alpha),
+        };
+        let stroke_col = if highlighted {
+            scale_alpha(Color32::from_rgb(245, 214, 112), alpha)
+        } else {
+            scale_alpha(Color32::from_rgb(44, 48, 56), alpha)
+        };
+        let stroke = Stroke::new(if highlighted { 1.8_f32 } else { 1.2_f32 }, stroke_col);
+
+        match shape {
+            ColumnShape::Cylinder => {
+                painter.circle(center_scr, r_px, fill, stroke);
+                painter.circle_stroke(
+                    center_scr,
+                    r_px * 0.55,
+                    Stroke::new(0.9_f32, scale_alpha(Color32::from_rgba_unmultiplied(30, 34, 42, 135), alpha)),
+                );
+            }
+            ColumnShape::Square => {
+                let perp = Vec2::new(-along.y, along.x);
+                let r_g = (size_mm * 0.5 / sq_mm).max(4.0 / self.px_per_sq);
+                let corners = [
+                    self.grid_to_screen(pos_g - along * r_g - perp * r_g, rect),
+                    self.grid_to_screen(pos_g + along * r_g - perp * r_g, rect),
+                    self.grid_to_screen(pos_g + along * r_g + perp * r_g, rect),
+                    self.grid_to_screen(pos_g - along * r_g + perp * r_g, rect),
+                ];
+                painter.add(egui::Shape::convex_polygon(corners.to_vec(), fill, stroke));
+                let inner_g = r_g * 0.58;
+                let inner = [
+                    self.grid_to_screen(pos_g - along * inner_g - perp * inner_g, rect),
+                    self.grid_to_screen(pos_g + along * inner_g - perp * inner_g, rect),
+                    self.grid_to_screen(pos_g + along * inner_g + perp * inner_g, rect),
+                    self.grid_to_screen(pos_g - along * inner_g + perp * inner_g, rect),
+                ];
+                painter.add(egui::Shape::closed_line(
+                    inner.to_vec(),
+                    Stroke::new(0.9_f32, scale_alpha(Color32::from_rgba_unmultiplied(30, 34, 42, 135), alpha)),
+                ));
+            }
         }
     }
 }

@@ -75,6 +75,19 @@ pub fn collect_wall_priority_footprints(
         if other.floor_level != target_floor && !scene.object_reaches_floor(other, target_floor) {
             continue;
         }
+        if other.is_roof() {
+            let sq_mm = scene.grid.square_size_mm().max(1.0);
+            let (mut pts, _, _) = shape_centerline_points_mm(&other.kind, sq_mm);
+            if pts.len() >= 3 && signed_area(&pts).abs() > 0.5 {
+                ensure_ccw(&mut pts);
+                out.push(Footprint2D {
+                    outer_ccw: pts,
+                    holes_cw: Vec::new(),
+                    warning: None,
+                });
+            }
+            continue;
+        }
         let wall_t = other.effective_thickness_mm(scene).max(1.0);
         out.extend(build_shape_footprints_with_thickness(other, &scene.grid, wall_t));
         for ws in build_window_spans_with_thickness(other, &scene.grid, wall_t) {
@@ -453,19 +466,15 @@ pub fn shape_centerline_points_grid(kind: &ShapeKind) -> (Vec<Vec2>, bool, bool)
             let smoothed = chaikin_smooth(&raw, *closed, *smooth_passes);
             (smoothed, *closed, true)
         }
-        ShapeKind::Rectangle { min, max } => {
-            let x0 = min[0].min(max[0]);
-            let x1 = min[0].max(max[0]);
-            let y0 = min[1].min(max[1]);
-            let y1 = min[1].max(max[1]);
-            let pts = vec![
-                Vec2::new(x0, y0),
-                Vec2::new(x1, y0),
-                Vec2::new(x1, y1),
-                Vec2::new(x0, y1),
-            ];
-            (pts, true, false)
-        }
+        ShapeKind::Rectangle {
+            min,
+            max,
+            rotation_rad,
+        } => (
+            rect_corners_grid(*min, *max, *rotation_rad).to_vec(),
+            true,
+            false,
+        ),
         ShapeKind::Circle {
             center,
             radius,
@@ -1114,7 +1123,7 @@ pub fn build_shape_footprints_with_thickness(
     ensure_ccw(&mut pts);
 
     match obj.fill_mode {
-        FillMode::Rocks => Vec::new(),
+        FillMode::Rocks | FillMode::Roof => Vec::new(),
         FillMode::Filled => vec![Footprint2D {
             outer_ccw: pts,
             holes_cw: Vec::new(),
@@ -1435,7 +1444,7 @@ fn segment_intersection_point(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<Vec2
 }
 
 /// Removes local bowtie self-intersections produced when offsetting tight concave bends.
-fn untangle_self_intersections(pts: &mut Vec<Vec2>) {
+pub fn untangle_self_intersections(pts: &mut Vec<Vec2>) {
     for _ in 0..32 {
         let n = pts.len();
         if n < 4 {
@@ -1538,7 +1547,7 @@ pub fn translate_object(obj: &mut VectorObject, delta: Vec2) {
                 p[1] += delta.y;
             }
         }
-        ShapeKind::Rectangle { min, max } => {
+        ShapeKind::Rectangle { min, max, .. } => {
             min[0] += delta.x;
             min[1] += delta.y;
             max[0] += delta.x;
@@ -2195,4 +2204,274 @@ fn clean_collinear_vertices(pts: &[Vec2], tol: f32) -> Vec<Vec2> {
         }
     }
     cur
+}
+
+/// Returns clickable vertex `(position_grid, tangent_along_unit)` pairs for column placement.
+pub fn object_column_vertices_grid(kind: &ShapeKind) -> Vec<(Vec2, Vec2)> {
+    let tangent_at = |pts: &[Vec2], idx: usize, closed: bool| -> Vec2 {
+        let n = pts.len();
+        if n < 2 {
+            return Vec2::X;
+        }
+        let d = if idx + 1 < n {
+            pts[idx + 1] - pts[idx]
+        } else if closed {
+            pts[0] - pts[idx]
+        } else {
+            pts[idx] - pts[idx - 1]
+        };
+        let len = d.length();
+        if len > 1e-4 {
+            d / len
+        } else {
+            Vec2::X
+        }
+    };
+
+    match kind {
+        ShapeKind::Rectangle {
+            min,
+            max,
+            rotation_rad,
+        } => {
+            let corners = rect_corners_grid(*min, *max, *rotation_rad);
+            let along = Vec2::new(rotation_rad.cos(), rotation_rad.sin());
+            corners.into_iter().map(|c| (c, along)).collect()
+        }
+        ShapeKind::Circle { center, radius, .. } => {
+            let c = Vec2::from_array(*center);
+            let r = radius.abs().max(0.05);
+            (0..8)
+                .map(|k| {
+                    let ang = (k as f32) * (std::f32::consts::TAU / 8.0);
+                    let pos = c + Vec2::new(ang.cos() * r, ang.sin() * r);
+                    let along = Vec2::new(-ang.sin(), ang.cos()).normalize_or(Vec2::X);
+                    (pos, along)
+                })
+                .collect()
+        }
+        ShapeKind::Polygon {
+            points,
+            regular_info,
+        } => {
+            let raw: Vec<Vec2> = if let Some(info) = regular_info {
+                info.compute_points()
+                    .into_iter()
+                    .map(Vec2::from_array)
+                    .collect()
+            } else {
+                points.iter().copied().map(Vec2::from_array).collect()
+            };
+            (0..raw.len())
+                .map(|i| (raw[i], tangent_at(&raw, i, true)))
+                .collect()
+        }
+        ShapeKind::StraightPolyline { points, closed }
+        | ShapeKind::FreehandSquiggle { points, closed, .. } => {
+            let raw: Vec<Vec2> = points.iter().copied().map(Vec2::from_array).collect();
+            (0..raw.len())
+                .map(|i| (raw[i], tangent_at(&raw, i, *closed)))
+                .collect()
+        }
+    }
+}
+
+pub fn object_column_vertices_mm(kind: &ShapeKind, grid: &GridConfig) -> Vec<(Vec2, Vec2)> {
+    let sq = grid.square_size_mm().max(1.0);
+    object_column_vertices_grid(kind)
+        .into_iter()
+        .map(|(p, along)| (p * sq, along))
+        .collect()
+}
+
+/// Computes an interior roof apex in 2D for an arbitrary polygon: area centroid if strictly inside,
+/// otherwise the deepest interior grid sample.
+pub fn compute_polygon_apex_2d(pts: &[Vec2]) -> Vec2 {
+    if pts.len() < 3 {
+        return pts.first().copied().unwrap_or(Vec2::ZERO);
+    }
+    let mut area2 = 0.0_f64;
+    let mut cx = 0.0_f64;
+    let mut cy = 0.0_f64;
+    let mut bmin = pts[0];
+    let mut bmax = pts[0];
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        bmin = bmin.min(a);
+        bmax = bmax.max(a);
+        let cr = a.x as f64 * b.y as f64 - b.x as f64 * a.y as f64;
+        area2 += cr;
+        cx += (a.x as f64 + b.x as f64) * cr;
+        cy += (a.y as f64 + b.y as f64) * cr;
+    }
+    let centroid = if area2.abs() > 1e-4 {
+        Vec2::new((cx / (3.0 * area2)) as f32, (cy / (3.0 * area2)) as f32)
+    } else {
+        bmin.lerp(bmax, 0.5)
+    };
+    if point_in_polygon(centroid, pts) && min_dist_to_loop(centroid, pts) > 0.25 {
+        return centroid;
+    }
+
+    let mut best_p = centroid;
+    let mut best_d = -1.0_f32;
+    for gy in 1..16 {
+        let ty = gy as f32 / 16.0;
+        let y = bmin.y + (bmax.y - bmin.y) * ty;
+        for gx in 1..16 {
+            let tx = gx as f32 / 16.0;
+            let x = bmin.x + (bmax.x - bmin.x) * tx;
+            let p = Vec2::new(x, y);
+            if point_in_polygon(p, pts) {
+                let d = min_dist_to_loop(p, pts);
+                if d > best_d {
+                    best_d = d;
+                    best_p = p;
+                }
+            }
+        }
+    }
+    best_p
+}
+
+/// Returns the 4 strictly CCW corners in grid coordinates for a possibly rotated rectangle.
+pub fn rect_corners_grid(min: [f32; 2], max: [f32; 2], rotation_rad: f32) -> [Vec2; 4] {
+    let x0 = min[0].min(max[0]);
+    let x1 = min[0].max(max[0]);
+    let y0 = min[1].min(max[1]);
+    let y1 = min[1].max(max[1]);
+    let c = Vec2::new(0.5 * (x0 + x1), 0.5 * (y0 + y1));
+    let hx = 0.5 * (x1 - x0);
+    let hy = 0.5 * (y1 - y0);
+    let (s, cs) = rotation_rad.sin_cos();
+    let ux = Vec2::new(cs, s);
+    let uy = Vec2::new(-s, cs);
+    [
+        c - ux * hx - uy * hy,
+        c + ux * hx - uy * hy,
+        c + ux * hx + uy * hy,
+        c - ux * hx + uy * hy,
+    ]
+}
+
+fn wrap_angle_pi(mut a: f32) -> f32 {
+    while a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
+}
+
+/// Rotates a `Rectangle`, `Polygon`, or `FreehandSquiggle` around `pivot` relative to a starting snapshot.
+pub fn rotate_shape_from_snapshot(
+    start_shape: &ShapeKind,
+    target: &mut ShapeKind,
+    pivot: Vec2,
+    delta_rad: f32,
+) {
+    let (s, c) = delta_rad.sin_cos();
+    let rot_pt = |p: [f32; 2]| -> [f32; 2] {
+        let d = Vec2::from_array(p) - pivot;
+        [pivot.x + d.x * c - d.y * s, pivot.y + d.x * s + d.y * c]
+    };
+
+    match (start_shape, target) {
+        (
+            ShapeKind::Rectangle {
+                rotation_rad: r0, ..
+            },
+            ShapeKind::Rectangle { rotation_rad, .. },
+        ) => {
+            *rotation_rad = wrap_angle_pi(r0 + delta_rad);
+        }
+        (
+            ShapeKind::Polygon {
+                regular_info: Some(i0),
+                ..
+            },
+            ShapeKind::Polygon {
+                points,
+                regular_info: Some(info),
+            },
+        ) => {
+            *info = i0.clone();
+            info.rotation_rad = wrap_angle_pi(i0.rotation_rad + delta_rad);
+            *points = info.compute_points();
+        }
+        (
+            ShapeKind::Polygon { points: p0, .. },
+            ShapeKind::Polygon { points, .. },
+        )
+        | (
+            ShapeKind::FreehandSquiggle { points: p0, .. },
+            ShapeKind::FreehandSquiggle { points, .. },
+        ) => {
+            *points = p0.iter().copied().map(rot_pt).collect();
+        }
+        _ => {}
+    }
+}
+
+/// Returns `(origin_c0, e_u, e_v, width_u, depth_v)` in mm so corners `c0, c0+e_u*w, c0+e_u*w+e_v*d, c0+e_v*d`
+/// are always strictly CCW around the rectangle, respecting `rotation_rad` and `orientation % 4` × 90°.
+pub fn rect_roof_frame_mm(
+    min: [f32; 2],
+    max: [f32; 2],
+    rotation_rad: f32,
+    orientation: u8,
+    sq_mm: f32,
+) -> (Vec2, Vec2, Vec2, f32, f32) {
+    let x0 = min[0].min(max[0]) * sq_mm;
+    let x1 = min[0].max(max[0]) * sq_mm;
+    let y0 = min[1].min(max[1]) * sq_mm;
+    let y1 = min[1].max(max[1]) * sq_mm;
+    let c = Vec2::new(0.5 * (x0 + x1), 0.5 * (y0 + y1));
+    let w = (x1 - x0).max(1.0);
+    let h = (y1 - y0).max(1.0);
+    let (s, cs) = rotation_rad.sin_cos();
+    let ux = Vec2::new(cs, s);
+    let uy = Vec2::new(-s, cs);
+    let (e_u, e_v, width_u, depth_v) = match orientation % 4 {
+        0 => (ux, uy, w, h),
+        1 => (uy, -ux, h, w),
+        2 => (-ux, -uy, w, h),
+        _ => (-uy, ux, h, w),
+    };
+    let origin = c - e_u * (0.5 * width_u) - e_v * (0.5 * depth_v);
+    (origin, e_u, e_v, width_u, depth_v)
+}
+
+/// Samples `count` evenly spaced points by cumulative arc length along a closed polygon loop.
+pub fn sample_closed_loop_evenly(pts: &[Vec2], count: usize) -> Vec<Vec2> {
+    let n = pts.len();
+    if n < 2 || count == 0 {
+        return Vec::new();
+    }
+    let mut cum = Vec::with_capacity(n + 1);
+    cum.push(0.0_f32);
+    let mut total = 0.0_f32;
+    for i in 0..n {
+        total += pts[i].distance(pts[(i + 1) % n]);
+        cum.push(total);
+    }
+    if total <= 1e-4 {
+        return vec![pts[0]; count];
+    }
+    let mut out = Vec::with_capacity(count);
+    for k in 0..count {
+        let target = (k as f32 / count as f32) * total;
+        let mut seg = 0usize;
+        while seg + 1 < n && cum[seg + 1] < target {
+            seg += 1;
+        }
+        let s0 = cum[seg];
+        let s1 = cum[seg + 1];
+        let seg_len = (s1 - s0).max(1e-6);
+        let t = ((target - s0) / seg_len).clamp(0.0, 1.0);
+        out.push(pts[seg].lerp(pts[(seg + 1) % n], t));
+    }
+    out
 }

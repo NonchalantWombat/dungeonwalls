@@ -73,7 +73,7 @@ pub fn draw_dungeonwalls_icon(ui: &mut egui::Ui, size: f32, ui_theme: UiTheme) -
     ];
     painter.add(egui::Shape::closed_line(outline, edge));
 
-    response.on_hover_text("DungeonWalls v1.0 — 3D Tabletop Dungeon Wall Generator")
+    response.on_hover_text("DungeonWalls v1.1 — 3D Tabletop Dungeon Wall Generator")
 }
 
 /// Generate a 64x64 RGBA window icon of the battlement emblem for native OS taskbars.

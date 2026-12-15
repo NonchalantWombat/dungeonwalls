@@ -1,4 +1,4 @@
-# DungeonWalls v1.0 — 3D Tabletop Dungeon Wall Generator
+# DungeonWalls v1.1 — 3D Tabletop Dungeon Wall Generator
 
 Cross-platform 2D-to-3D vector wall and dungeon terrain generator for tabletop RPGs (D&D, Pathfinder, etc.), built in Rust with `eframe` / `egui` / `glow` / `lyon` for both **Native Desktop** (Windows & Linux) and **WebAssembly** (browser).
 

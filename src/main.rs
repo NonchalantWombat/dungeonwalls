@@ -19,7 +19,7 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1340.0, 840.0])
             .with_min_inner_size([880.0, 580.0])
-            .with_title("DungeonWalls v1.0 — 3D Tabletop Dungeon Wall Generator")
+            .with_title("DungeonWalls v1.1 — 3D Tabletop Dungeon Wall Generator")
             .with_icon(std::sync::Arc::new(icon::create_window_icon())),
         depth_buffer: 24,
         ..Default::default()
@@ -86,7 +86,7 @@ mod tests {
         snap_polygon_angle, BooleanOp,
     };
     use crate::heightmap::{Heightmap, ReferenceImageData};
-    use crate::mesh_gen::{build_scene_mesh, build_single_object_mesh, WallMesh};
+    use crate::mesh_gen::{build_floor_mesh, build_scene_mesh, build_single_object_mesh, WallMesh};
     use crate::model::{
         BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DoorFrameStyle,
         DoorSettingsOverride, FillMode, FloorConfig, FloorTexture, GlobalOverrides, GridConfig,
@@ -4779,5 +4779,188 @@ mod tests {
         assert_eq!(legacy_obj.stairs.step_count, 8);
         assert!(legacy_obj.stairs.cut_upper_floor);
         assert_eq!(legacy_obj.ladder.rung_count, 7);
+    }
+
+    #[test]
+    fn per_floor_combined_mesh_and_zip_export_work() {
+        let mut scene = SceneConfig::empty();
+        scene.floors.enabled = true;
+        scene.floors.count = 2;
+
+        let make_obj = |id: u64,
+                        name: &str,
+                        floor_level: u32,
+                        visible: bool,
+                        kind: ShapeKind,
+                        fill_mode: FillMode| VectorObject {
+            id,
+            name: name.into(),
+            visible,
+            floor_level,
+            kind,
+            fill_mode,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            overrides: ObjectOverrides::default(),
+            doors: Vec::new(),
+            windows: Vec::new(),
+            floor: if fill_mode == FillMode::Floor {
+                Some(FloorConfig::default())
+            } else {
+                None
+            },
+            rocks: RocksConfig::default(),
+            roof: RoofConfig::default(),
+            columns: Vec::new(),
+            stairs: StairsConfig::default(),
+            ladder: LadderConfig::default(),
+        };
+
+        // Floor 1: hollow wall perimeter + Stairs with automatic upper-floor cutout
+        scene.objects.push(make_obj(
+            1,
+            "Floor1Walls",
+            0,
+            true,
+            ShapeKind::Rectangle {
+                min: [0.5, 0.5],
+                max: [6.5, 6.5],
+                rotation_rad: 0.0,
+            },
+            FillMode::Hollow,
+        ));
+        scene.objects.push(make_obj(
+            2,
+            "Floor1Stairs",
+            0,
+            true,
+            ShapeKind::Rectangle {
+                min: [1.5, 1.5],
+                max: [3.5, 2.5],
+                rotation_rad: 0.0,
+            },
+            FillMode::Stairs,
+        ));
+
+        // Floor 2: hollow wall + standalone floor (overlapping Floor 1 stairs) + hidden object
+        scene.objects.push(make_obj(
+            3,
+            "Floor2Walls",
+            1,
+            true,
+            ShapeKind::Rectangle {
+                min: [0.5, 0.5],
+                max: [6.5, 6.5],
+                rotation_rad: 0.0,
+            },
+            FillMode::Hollow,
+        ));
+        scene.objects.push(make_obj(
+            4,
+            "Floor2Slab",
+            1,
+            true,
+            ShapeKind::Rectangle {
+                min: [0.5, 0.5],
+                max: [6.5, 6.5],
+                rotation_rad: 0.0,
+            },
+            FillMode::Floor,
+        ));
+        scene.objects.push(make_obj(
+            5,
+            "HiddenFloor2Obj",
+            1,
+            false,
+            ShapeKind::Rectangle {
+                min: [4.5, 4.5],
+                max: [5.5, 5.5],
+                rotation_rad: 0.0,
+            },
+            FillMode::Filled,
+        ));
+
+        let f1_mesh = build_floor_mesh(&scene, 0, None, true);
+        let f2_grounded = build_floor_mesh(&scene, 1, None, true);
+        let f2_stacked = build_floor_mesh(&scene, 1, None, false);
+
+        assert_watertight_2_manifold(&f1_mesh, "per_floor_f1");
+        assert_watertight_2_manifold(&f2_grounded, "per_floor_f2_grounded");
+        assert_watertight_2_manifold(&f2_stacked, "per_floor_f2_stacked");
+
+        let z_bounds = |m: &WallMesh| -> (f32, f32) {
+            let min_z = m.vertices.iter().map(|v| v.position[2]).fold(f32::MAX, f32::min);
+            let max_z = m.vertices.iter().map(|v| v.position[2]).fold(f32::MIN, f32::max);
+            (min_z, max_z)
+        };
+        let (f1_min, _) = z_bounds(&f1_mesh);
+        let (f2g_min, f2g_max) = z_bounds(&f2_grounded);
+        let (f2s_min, f2s_max) = z_bounds(&f2_stacked);
+        let step_z = scene.floor_base_z_mm(1);
+
+        assert!(f1_min.abs() < 0.05, "Floor 1 min Z expected ~0, got {f1_min}");
+        assert!(
+            f2g_min.abs() < 0.05,
+            "Grounded Floor 2 min Z expected ~0, got {f2g_min}"
+        );
+        assert!(
+            (f2s_min - step_z).abs() < 0.05,
+            "Stacked Floor 2 min Z expected ~{step_z}, got {f2s_min}"
+        );
+        assert!(
+            ((f2s_max - f2g_max) - step_z).abs() < 0.05,
+            "Grounded Floor 2 height offset mismatch: stacked max={f2s_max}, grounded max={f2g_max}, step={step_z}"
+        );
+
+        let full_scene = build_scene_mesh(&scene, None);
+        assert_eq!(
+            f1_mesh.triangle_count() + f2_grounded.triangle_count(),
+            full_scene.triangle_count(),
+            "Sum of per-floor triangle counts must match full scene (including Floor 2 stairwell hole and excluding hidden objects)"
+        );
+        assert_eq!(
+            build_floor_mesh(&scene, 2, None, true).triangle_count(),
+            0,
+            "Inactive/empty floor level must produce 0 triangles"
+        );
+
+        let mut items: Vec<(String, WallMesh)> = Vec::new();
+        for obj in &scene.objects {
+            if scene.is_object_active_in_scene(obj) {
+                let m = build_single_object_mesh(&scene, obj, None);
+                items.push((format!("{}_{}", obj.name, obj.id), m));
+            }
+        }
+        items.push(("floor_1_combined".into(), f1_mesh));
+        items.push(("floor_2_combined".into(), f2_grounded));
+        items.push(("dungeonwalls_combined_scene".into(), full_scene));
+        let layout_json = serde_json::to_vec_pretty(&scene).expect("serialize scene");
+        let zip_bytes =
+            build_scene_zip(&items, StlFormat::Binary, Some(&layout_json)).expect("build zip");
+
+        let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).expect("read zip");
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect();
+        for expected in [
+            "floor1walls_1.stl",
+            "floor1stairs_2.stl",
+            "floor2walls_3.stl",
+            "floor2slab_4.stl",
+            "floor_1_combined.stl",
+            "floor_2_combined.stl",
+            "dungeonwalls_combined_scene.stl",
+            "dungeonwalls_layout.json",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "Missing expected ZIP entry {expected}; got {names:?}"
+            );
+        }
+        assert!(
+            !names.iter().any(|n| n.contains("hiddenfloor2obj")),
+            "Hidden object should not appear in ZIP: {names:?}"
+        );
     }
 }

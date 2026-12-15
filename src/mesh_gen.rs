@@ -84,6 +84,30 @@ fn resolve_object_heightmap<'a>(
 }
 
 pub fn build_scene_mesh(scene: &SceneConfig, heightmap: Option<&Heightmap>) -> WallMesh {
+    build_filtered_scene_mesh(scene, heightmap, None, false)
+}
+
+/// Builds a combined watertight mesh for a single floor level (`floor_level`, 0-based).
+///
+/// Scene-wide active objects still contribute door exclusion zones, rock-wall clearance margins,
+/// and lower-floor stairwell/ladder cutouts so the exported floor matches the stacked scene.
+/// When `ground_to_zero` is true, vertices on Floor 2+ are shifted down by `floor_base_z_mm` so
+/// the floor sits flat at `Z = 0` for 3D printing.
+pub fn build_floor_mesh(
+    scene: &SceneConfig,
+    floor_level: u32,
+    heightmap: Option<&Heightmap>,
+    ground_to_zero: bool,
+) -> WallMesh {
+    build_filtered_scene_mesh(scene, heightmap, Some(floor_level), ground_to_zero)
+}
+
+fn build_filtered_scene_mesh(
+    scene: &SceneConfig,
+    heightmap: Option<&Heightmap>,
+    floor_filter: Option<u32>,
+    ground_to_zero: bool,
+) -> WallMesh {
     let mut out = WallMesh::default();
 
     let mut door_zones: Vec<DoorExclusionZone> = Vec::new();
@@ -105,7 +129,9 @@ pub fn build_scene_mesh(scene: &SceneConfig, heightmap: Option<&Heightmap>) -> W
     let mut roof_hm_cache: HashMap<RoofTexture, Heightmap> = HashMap::new();
     let wall_margin_mm = 0.45 + max_relief_mm * 0.65;
     for obj in &scene.objects {
-        if !scene.is_object_active_in_scene(obj) {
+        if !scene.is_object_active_in_scene(obj)
+            || floor_filter.is_some_and(|lvl| obj.floor_level != lvl)
+        {
             continue;
         }
         append_object_mesh(
@@ -119,6 +145,17 @@ pub fn build_scene_mesh(scene: &SceneConfig, heightmap: Option<&Heightmap>) -> W
             &mut roof_hm_cache,
             wall_margin_mm,
         );
+    }
+
+    if ground_to_zero {
+        if let Some(lvl) = floor_filter {
+            let z_offset = scene.floor_base_z_mm(lvl);
+            if z_offset > 0.0 {
+                for v in &mut out.vertices {
+                    v.position[2] -= z_offset;
+                }
+            }
+        }
     }
 
     out

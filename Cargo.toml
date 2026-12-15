@@ -1,6 +1,6 @@
 [package]
 name = "dungeonwalls"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Cross-platform 2D-to-3D tabletop dungeon wall and terrain generator with heightmap relief and STL export (Windows, Linux, WebAssembly)"
 license = "MIT OR Apache-2.0"

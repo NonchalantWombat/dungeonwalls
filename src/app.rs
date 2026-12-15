@@ -12,7 +12,7 @@ use crate::geometry_2d::{
 };
 use crate::heightmap::{Heightmap, ReferenceImageData};
 use crate::icon::draw_dungeonwalls_icon;
-use crate::mesh_gen::{build_scene_mesh, build_single_object_mesh, WallMesh};
+use crate::mesh_gen::{build_floor_mesh, build_scene_mesh, build_single_object_mesh, WallMesh};
 use crate::model::{
     BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DoorFrameStyle,
     DoorSettingsOverride, DrawTool, FillMode, FloorConfig, FloorTexture, GrimeOverride,
@@ -84,6 +84,8 @@ pub struct DungeonWallsApp {
     applied_ui_theme: Option<UiTheme>,
     export_selected_ids: HashSet<u64>,
     export_include_combined: bool,
+    export_include_per_floor: bool,
+    export_ground_floors_to_zero: bool,
     export_include_layout_config: bool,
     export_stl_format: StlFormat,
 
@@ -166,10 +168,12 @@ impl DungeonWallsApp {
             applied_ui_theme: None,
             export_selected_ids,
             export_include_combined: true,
+            export_include_per_floor: true,
+            export_ground_floors_to_zero: true,
             export_include_layout_config: true,
             export_stl_format: StlFormat::Binary,
             status_message:
-                "DungeonWalls v1.0 ready — draw in 2D Blueprint or switch to 3D Model to inspect & export."
+                "DungeonWalls v1.1 ready — draw in 2D Blueprint or switch to 3D Model to inspect & export."
                     .into(),
             gl_renderer: Arc::new(Mutex::new(gl_renderer)),
             async_inbox: Arc::new(Mutex::new(Vec::new())),
@@ -728,7 +732,7 @@ impl DungeonWallsApp {
         let stem = "dungeonwalls_scene";
         let default_name = format!("{stem}.stl");
         let bytes = match format {
-            StlFormat::Binary => to_binary_stl(&self.mesh, "DungeonWalls v1.0 Scene (mm)"),
+            StlFormat::Binary => to_binary_stl(&self.mesh, "DungeonWalls v1.1 Scene (mm)"),
             StlFormat::Ascii => to_ascii_stl(&self.mesh, stem).into_bytes(),
         };
         let inbox = self.async_inbox.clone();
@@ -754,6 +758,24 @@ impl DungeonWallsApp {
                 if m.triangle_count() > 0 {
                     let stem = format!("{}_{}", sanitize_filename(&obj.name), obj.id);
                     items.push((stem, m));
+                }
+            }
+        }
+        if self.export_include_per_floor {
+            let active_floor_count = if self.scene.floors.enabled {
+                self.scene.floors.count.max(1)
+            } else {
+                1
+            };
+            for floor_level in 0..active_floor_count {
+                let floor_mesh = build_floor_mesh(
+                    &self.scene,
+                    floor_level,
+                    self.active_heightmap.as_ref(),
+                    self.export_ground_floors_to_zero,
+                );
+                if floor_mesh.triangle_count() > 0 {
+                    items.push((format!("floor_{}_combined", floor_level + 1), floor_mesh));
                 }
             }
         }
@@ -1687,13 +1709,16 @@ impl eframe::App for DungeonWallsApp {
                         }
                     });
                     ui.separator();
+                    let show_floor_tag = self.scene.floors.enabled && self.scene.floors.count > 1;
                     egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                         for o in &self.scene.objects {
                             let mut checked = self.export_selected_ids.contains(&o.id);
-                            if ui
-                                .checkbox(&mut checked, format!("{} [{}]", o.name, o.kind.type_tag()))
-                                .changed()
-                            {
+                            let row_label = if show_floor_tag {
+                                format!("{} [{} · F{}]", o.name, o.kind.type_tag(), o.floor_level + 1)
+                            } else {
+                                format!("{} [{}]", o.name, o.kind.type_tag())
+                            };
+                            if ui.checkbox(&mut checked, row_label).changed() {
                                 if checked {
                                     self.export_selected_ids.insert(o.id);
                                 } else {
@@ -1707,6 +1732,38 @@ impl eframe::App for DungeonWallsApp {
                         &mut self.export_include_combined,
                         "Include combined scene STL",
                     );
+                    let active_floor_count = if self.scene.floors.enabled {
+                        self.scene.floors.count.max(1)
+                    } else {
+                        1
+                    };
+                    let non_empty_floors = (0..active_floor_count)
+                        .filter(|&lvl| {
+                            self.scene.objects.iter().any(|o| {
+                                self.scene.is_object_active_in_scene(o) && o.floor_level == lvl
+                            })
+                        })
+                        .count();
+                    let floor_label = if non_empty_floors == 1 {
+                        "Include combined STL per floor (1 active floor)".to_string()
+                    } else {
+                        format!("Include combined STL per floor ({non_empty_floors} active floors)")
+                    };
+                    ui.checkbox(&mut self.export_include_per_floor, floor_label)
+                        .on_hover_text(
+                            "Bundles one combined .stl file per active floor with geometry (floor_1_combined.stl, floor_2_combined.stl, ...).",
+                        );
+                    if self.export_include_per_floor && active_floor_count > 1 {
+                        ui.indent("ground_floors_indent", |ui| {
+                            ui.checkbox(
+                                &mut self.export_ground_floors_to_zero,
+                                "Ground upper floors to Z = 0 for 3D printing",
+                            )
+                            .on_hover_text(
+                                "Shifts Floor 2+ down to Z = 0 mm so each exported floor sits flat on a build plate. Uncheck to keep stacked world Z elevation.",
+                            );
+                        });
+                    }
                     ui.checkbox(
                         &mut self.export_include_layout_config,
                         "Include layout config (dungeonwalls_layout.json)",

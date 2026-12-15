@@ -3428,17 +3428,29 @@ fn append_floor_mesh(
     let needs_grid = has_tex || floor.show_grid;
     let step_mm = scene.texture.mesh_step_mm.clamp(0.45, 2.5);
 
-    let sl = subdivide_loop(&fp.outer_ccw, needs_grid, step_mm);
-    let m = sl.pts.len();
-    if m < 3 {
+    let mut sub_loops: Vec<SubdividedLoop> = Vec::with_capacity(1 + fp.holes_cw.len());
+    sub_loops.push(subdivide_loop(&fp.outer_ccw, needs_grid, step_mm));
+    if sub_loops[0].pts.len() < 3 {
         return;
     }
-    let loop_ranges = [(0usize, m)];
-    let sub_loops = [sl];
+    for hole in &fp.holes_cw {
+        let hsl = subdivide_loop(hole, needs_grid, step_mm);
+        if hsl.pts.len() >= 3 {
+            sub_loops.push(hsl);
+        }
+    }
+
+    let mut all_pts: Vec<Vec2> = Vec::new();
+    let mut loop_ranges: Vec<(usize, usize)> = Vec::with_capacity(sub_loops.len());
+    for sl in &sub_loops {
+        let start = all_pts.len();
+        all_pts.extend_from_slice(&sl.pts);
+        loop_ranges.push((start, sl.pts.len()));
+    }
 
     // 1. Bottom Cap (flat on Z = 0.0)
     let (bot_verts, bot_tris) =
-        tessellate_footprint_coarse(&fp, &sub_loops[0].pts, &loop_ranges, &sub_loops);
+        tessellate_footprint_coarse(&fp, &all_pts, &loop_ranges, &sub_loops);
     let bot_base = out.vertices.len() as u32;
     for &p in &bot_verts {
         out.vertices.push(MeshVertex {
@@ -3453,45 +3465,48 @@ fn append_floor_mesh(
             .extend_from_slice(&[bot_base + a as u32, bot_base + c as u32, bot_base + b as u32]);
     }
 
-    // 2. Vertical side rim (Z = 0.0 .. floor_h)
-    for i in 0..m {
-        let p0 = sub_loops[0].pts[i];
-        let p1 = sub_loops[0].pts[(i + 1) % m];
-        let d = (p1 - p0).normalize_or_zero();
-        let n3 = [d.y, -d.x, 0.0];
-        let base_v = out.vertices.len() as u32;
-        out.vertices.push(MeshVertex {
-            position: [p0.x, p0.y, 0.0],
-            normal: n3,
-            material_id: mat_id,
-            object_id: obj_id,
-        });
-        out.vertices.push(MeshVertex {
-            position: [p1.x, p1.y, 0.0],
-            normal: n3,
-            material_id: mat_id,
-            object_id: obj_id,
-        });
-        out.vertices.push(MeshVertex {
-            position: [p1.x, p1.y, floor_h],
-            normal: n3,
-            material_id: mat_id,
-            object_id: obj_id,
-        });
-        out.vertices.push(MeshVertex {
-            position: [p0.x, p0.y, floor_h],
-            normal: n3,
-            material_id: mat_id,
-            object_id: obj_id,
-        });
-        out.indices.extend_from_slice(&[
-            base_v,
-            base_v + 1,
-            base_v + 2,
-            base_v,
-            base_v + 2,
-            base_v + 3,
-        ]);
+    // 2. Vertical side rims (Z = 0.0 .. floor_h) for outer contour and any interior holes
+    for sl in &sub_loops {
+        let m = sl.pts.len();
+        for i in 0..m {
+            let p0 = sl.pts[i];
+            let p1 = sl.pts[(i + 1) % m];
+            let d = (p1 - p0).normalize_or_zero();
+            let n3 = [d.y, -d.x, 0.0];
+            let base_v = out.vertices.len() as u32;
+            out.vertices.push(MeshVertex {
+                position: [p0.x, p0.y, 0.0],
+                normal: n3,
+                material_id: mat_id,
+                object_id: obj_id,
+            });
+            out.vertices.push(MeshVertex {
+                position: [p1.x, p1.y, 0.0],
+                normal: n3,
+                material_id: mat_id,
+                object_id: obj_id,
+            });
+            out.vertices.push(MeshVertex {
+                position: [p1.x, p1.y, floor_h],
+                normal: n3,
+                material_id: mat_id,
+                object_id: obj_id,
+            });
+            out.vertices.push(MeshVertex {
+                position: [p0.x, p0.y, floor_h],
+                normal: n3,
+                material_id: mat_id,
+                object_id: obj_id,
+            });
+            out.indices.extend_from_slice(&[
+                base_v,
+                base_v + 1,
+                base_v + 2,
+                base_v,
+                base_v + 2,
+                base_v + 3,
+            ]);
+        }
     }
 
     // 3. Top Cap (either smooth coarse cap or textured + world-grid-engraved surface)
@@ -3512,10 +3527,10 @@ fn append_floor_mesh(
         return;
     }
 
-    let boundary_count = sub_loops[0].pts.len();
+    let boundary_count = all_pts.len();
     let (top_verts, top_tris) = build_uniform_top_triangulation(
         &fp,
-        &sub_loops[0].pts,
+        &all_pts,
         &loop_ranges,
         &sub_loops,
         step_mm,
@@ -4676,6 +4691,7 @@ fn append_roof_mesh(
         ShapeKind::Polygon {
             points,
             regular_info,
+            ..
         } => {
             let mut corners: Vec<Vec2> = if let Some(info) = regular_info {
                 info.compute_points()

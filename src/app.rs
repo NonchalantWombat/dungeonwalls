@@ -5,7 +5,9 @@ use eframe::egui;
 
 use crate::canvas_2d::{Canvas2DAction, Canvas2DState, ColumnToolParams, WindowToolParams};
 use crate::export_zip::{build_scene_zip, sanitize_filename, StlFormat};
-use crate::geometry_2d::{merge_enclosed_objects, merge_open_lines, snap_scalar};
+use crate::geometry_2d::{
+    boolean_enclosed_objects, merge_open_lines, snap_scalar, BooleanOp,
+};
 use crate::heightmap::{Heightmap, ReferenceImageData};
 use crate::icon::draw_dungeonwalls_icon;
 use crate::mesh_gen::{build_scene_mesh, build_single_object_mesh, WallMesh};
@@ -50,6 +52,8 @@ pub struct DungeonWallsApp {
     column_material: ColumnMaterial,
     column_size_mm: f32,
     selected_ids: Vec<u64>,
+    clipboard_objects: Vec<crate::model::VectorObject>,
+    paste_serial: u32,
 
     canvas_2d: Canvas2DState,
     camera: OrbitCamera,
@@ -132,6 +136,8 @@ impl DungeonWallsApp {
             column_material: ColumnMaterial::Stone,
             column_size_mm: 12.0,
             selected_ids: Vec::new(),
+            clipboard_objects: Vec::new(),
+            paste_serial: 0,
             canvas_2d: Canvas2DState::default(),
             camera,
             wireframe: false,
@@ -237,13 +243,178 @@ impl DungeonWallsApp {
         self.selected_merge_kind().is_some()
     }
 
+    fn copy_selected_objects(&mut self) {
+        let copies: Vec<crate::model::VectorObject> = self
+            .selected_ids
+            .iter()
+            .filter_map(|id| self.scene.objects.iter().find(|o| o.id == *id).cloned())
+            .collect();
+        if copies.is_empty() {
+            return;
+        }
+        let count = copies.len();
+        self.clipboard_objects = copies;
+        self.paste_serial = 0;
+        self.status_message = format!("Copied {count} object(s). Press Ctrl+V to paste.");
+    }
+
+    fn paste_clipboard_objects(&mut self) {
+        if self.clipboard_objects.is_empty() {
+            return;
+        }
+        self.push_undo(self.scene.clone());
+        self.paste_serial = self.paste_serial.saturating_add(1);
+        let target_floor = self.scene.effective_active_floor();
+        let cross_floor_first = self.paste_serial == 1
+            && self
+                .clipboard_objects
+                .iter()
+                .all(|o| o.floor_level != target_floor);
+        let delta = if cross_floor_first {
+            glam::Vec2::ZERO
+        } else {
+            glam::Vec2::splat(0.5 * self.paste_serial as f32)
+        };
+
+        let mut new_ids = Vec::with_capacity(self.clipboard_objects.len());
+        let cloned = self.clipboard_objects.clone();
+        for mut copy in cloned {
+            copy.id = self.scene.alloc_id();
+            for d in &mut copy.doors {
+                d.id = self.scene.alloc_id();
+            }
+            for w in &mut copy.windows {
+                w.id = self.scene.alloc_id();
+            }
+            for c in &mut copy.columns {
+                c.id = self.scene.alloc_id();
+            }
+            copy.floor_level = target_floor;
+            copy.visible = true;
+            if !copy.name.ends_with(" Copy") {
+                copy.name = format!("{} Copy", copy.name);
+            }
+            if delta.length_squared() > 0.0 {
+                crate::geometry_2d::translate_object(&mut copy, delta);
+            }
+            self.export_selected_ids.insert(copy.id);
+            new_ids.push(copy.id);
+            self.scene.objects.push(copy);
+        }
+
+        let count = new_ids.len();
+        self.selected_ids = new_ids;
+        self.dirty_mesh = true;
+        self.status_message = format!("Pasted {count} object(s).");
+    }
+
+    fn perform_boolean_selected(&mut self, op: BooleanOp) {
+        let selected_refs: Vec<&crate::model::VectorObject> = self
+            .selected_ids
+            .iter()
+            .filter_map(|id| self.scene.objects.iter().find(|o| o.id == *id))
+            .collect();
+        let src_count = selected_refs.len();
+        if src_count < 2 || self.selected_merge_kind() != Some(MergeKind::EnclosedShapes) {
+            self.status_message =
+                "Select at least two enclosed shapes on the same floor for Boolean operations."
+                    .into();
+            return;
+        }
+
+        match boolean_enclosed_objects(&selected_refs, op) {
+            Ok(results) => {
+                let base = selected_refs[0];
+                let fill_mode = base.fill_mode;
+                let donor_floor_level = base.floor_level;
+                let custom_h = base.custom_height_mm;
+                let custom_t = base.custom_thickness_mm;
+                let custom_top = base.custom_top_style;
+                let donor_overrides = base.overrides.clone();
+                let donor_floor = base.floor.clone();
+                let donor_rocks = base.rocks.clone();
+                let donor_roof = base.roof.clone();
+
+                let consumed: HashSet<u64> = self.selected_ids.iter().copied().collect();
+                self.push_undo(self.scene.clone());
+                self.scene.objects.retain(|o| !consumed.contains(&o.id));
+                self.export_selected_ids.retain(|id| !consumed.contains(id));
+
+                let prefix = match op {
+                    BooleanOp::Union => "Merged Shape",
+                    BooleanOp::Subtract => "Subtracted Shape",
+                    BooleanOp::Intersect => "Intersected Shape",
+                };
+
+                let mut hole_total = 0usize;
+                let mut new_ids = Vec::with_capacity(results.len());
+                for res in results {
+                    hole_total += res.holes.len();
+                    let out_fill_mode = if fill_mode == FillMode::Roof && !res.holes.is_empty() {
+                        FillMode::Filled
+                    } else {
+                        fill_mode
+                    };
+                    let id = self.scene.alloc_id();
+                    let n = self.scene.objects.len() + 1;
+                    self.scene.objects.push(crate::model::VectorObject {
+                        id,
+                        name: format!("{prefix} {n}"),
+                        visible: true,
+                        floor_level: donor_floor_level,
+                        kind: ShapeKind::Polygon {
+                            points: res.outer,
+                            holes: res.holes,
+                            regular_info: None,
+                        },
+                        fill_mode: out_fill_mode,
+                        custom_height_mm: custom_h,
+                        custom_thickness_mm: custom_t,
+                        custom_top_style: custom_top,
+                        overrides: donor_overrides.clone(),
+                        doors: Vec::new(),
+                        windows: Vec::new(),
+                        floor: donor_floor.clone(),
+                        rocks: donor_rocks.clone(),
+                        roof: donor_roof.clone(),
+                        columns: Vec::new(),
+                    });
+                    self.export_selected_ids.insert(id);
+                    new_ids.push(id);
+                }
+
+                let out_count = new_ids.len();
+                self.selected_ids = new_ids;
+                self.dirty_mesh = true;
+                let hole_note = if hole_total > 0 {
+                    format!(" ({hole_total} interior hole(s))")
+                } else {
+                    String::new()
+                };
+                self.status_message = match op {
+                    BooleanOp::Union => format!(
+                        "Union combined {src_count} shapes into {out_count} profile(s){hole_note}."
+                    ),
+                    BooleanOp::Subtract => format!(
+                        "Subtracted cutter(s) from base -> {out_count} profile(s){hole_note}."
+                    ),
+                    BooleanOp::Intersect => format!(
+                        "Intersected {src_count} shapes -> {out_count} profile(s){hole_note}."
+                    ),
+                };
+            }
+            Err(msg) => {
+                self.status_message = msg;
+            }
+        }
+    }
+
     fn perform_merge_selected(&mut self) {
         let merge_kind = self.selected_merge_kind();
         let selected_refs: Vec<&crate::model::VectorObject> = self
-            .scene
-            .objects
+            .selected_ids
             .iter()
-            .filter(|o| self.selected_ids.contains(&o.id))
+            .filter_map(|id| self.scene.objects.iter().find(|o| o.id == *id))
             .collect();
         let src_count = selected_refs.len();
         if src_count < 2 {
@@ -253,66 +424,7 @@ impl DungeonWallsApp {
         }
 
         match merge_kind {
-            Some(MergeKind::EnclosedShapes) => match merge_enclosed_objects(&selected_refs) {
-                Ok(merged_polys) => {
-                    let primary = self
-                        .primary_selected_id()
-                        .and_then(|id| selected_refs.iter().copied().find(|o| o.id == id))
-                        .unwrap_or(selected_refs[0]);
-                    let fill_mode = primary.fill_mode;
-                    let donor_floor_level = primary.floor_level;
-                    let custom_h = primary.custom_height_mm;
-                    let custom_t = primary.custom_thickness_mm;
-                    let custom_top = primary.custom_top_style;
-                    let donor_overrides = primary.overrides.clone();
-                    let donor_floor = primary.floor.clone();
-                    let donor_rocks = primary.rocks.clone();
-
-                    self.push_undo(self.scene.clone());
-                    self.scene
-                        .objects
-                        .retain(|o| !self.selected_ids.contains(&o.id));
-
-                    let mut new_ids = Vec::with_capacity(merged_polys.len());
-                    for pts in merged_polys {
-                        let id = self.scene.alloc_id();
-                        let n = self.scene.objects.len() + 1;
-                        self.scene.objects.push(crate::model::VectorObject {
-                            id,
-                            name: format!("Merged Shape {n}"),
-                            visible: true,
-                            floor_level: donor_floor_level,
-                            kind: ShapeKind::Polygon {
-                                points: pts,
-                                regular_info: None,
-                            },
-                            fill_mode,
-                            custom_height_mm: custom_h,
-                            custom_thickness_mm: custom_t,
-                            custom_top_style: custom_top,
-                            overrides: donor_overrides.clone(),
-                            doors: Vec::new(),
-                            windows: Vec::new(),
-                            floor: donor_floor.clone(),
-                            rocks: donor_rocks.clone(),
-                            roof: RoofConfig::default(),
-                            columns: Vec::new(),
-                        });
-                        self.export_selected_ids.insert(id);
-                        new_ids.push(id);
-                    }
-
-                    let out_count = new_ids.len();
-                    self.selected_ids = new_ids;
-                    self.dirty_mesh = true;
-                    self.status_message = format!(
-                        "Merged {src_count} overlapping shapes into {out_count} outer profile(s)."
-                    );
-                }
-                Err(msg) => {
-                    self.status_message = msg;
-                }
-            },
+            Some(MergeKind::EnclosedShapes) => self.perform_boolean_selected(BooleanOp::Union),
             Some(MergeKind::OpenLines) => match merge_open_lines(&selected_refs) {
                 Ok(chains) => {
                     let primary_id = self.primary_selected_id();
@@ -708,6 +820,11 @@ impl DungeonWallsApp {
                     ViewMode::View3D => ViewMode::View2D,
                 };
             }
+            let wants_copy = (i.modifiers.command && i.key_pressed(egui::Key::C))
+                || i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+            let wants_paste = (i.modifiers.command && i.key_pressed(egui::Key::V))
+                || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
+
             if i.modifiers.command && i.key_pressed(egui::Key::Z) {
                 if i.modifiers.shift {
                     self.perform_redo();
@@ -716,6 +833,10 @@ impl DungeonWallsApp {
                 }
             } else if i.modifiers.command && i.key_pressed(egui::Key::Y) {
                 self.perform_redo();
+            } else if wants_copy && !self.selected_ids.is_empty() {
+                self.copy_selected_objects();
+            } else if wants_paste && !self.clipboard_objects.is_empty() {
+                self.paste_clipboard_objects();
             } else if !i.modifiers.any() {
                 if i.key_pressed(egui::Key::V) {
                     self.active_tool = DrawTool::Select;
@@ -1216,15 +1337,35 @@ impl eframe::App for DungeonWallsApp {
                         }
 
                         ui.separator();
-                        let can_merge = self.can_merge_selected();
+                        let merge_kind = self.selected_merge_kind();
+                        let can_merge = merge_kind.is_some();
+                        let can_bool = merge_kind == Some(MergeKind::EnclosedShapes);
                         if ui
-                            .add_enabled(can_merge, egui::Button::new("Merge"))
+                            .add_enabled(can_merge, egui::Button::new("Merge / Union"))
                             .on_hover_text(
-                                "Merge 2+ overlapping enclosed shapes into 1 profile, or 2+ endpoint-connected lines into a continuous chain (M)",
+                                "Union 2+ overlapping enclosed shapes (preserving holes), or join 2+ endpoint-connected lines into a chain (M)",
                             )
                             .clicked()
                         {
                             self.perform_merge_selected();
+                        }
+                        if ui
+                            .add_enabled(can_bool, egui::Button::new("Subtract"))
+                            .on_hover_text(
+                                "Cut the 2nd+ selected enclosed shapes out of the 1st selected base shape (supports interior holes like a torus/donut)",
+                            )
+                            .clicked()
+                        {
+                            self.perform_boolean_selected(BooleanOp::Subtract);
+                        }
+                        if ui
+                            .add_enabled(can_bool, egui::Button::new("Intersect"))
+                            .on_hover_text(
+                                "Keep only the overlapping area shared by all selected enclosed shapes (e.g., lens/ellipse from two circles)",
+                            )
+                            .clicked()
+                        {
+                            self.perform_boolean_selected(BooleanOp::Intersect);
                         }
 
                         ui.separator();
@@ -2616,13 +2757,17 @@ impl eframe::App for DungeonWallsApp {
                             let multi_floor = self.scene.floors.enabled;
                             let mut switch_to_floor: Option<u32> = None;
                             for obj in &self.scene.objects {
-                                if !self.scene.is_object_active_in_scene(obj) {
+                                if !self.scene.is_object_on_active_floors(obj) {
                                     continue;
                                 }
                                 let is_sel = self.selected_ids.contains(&obj.id);
                                 ui.horizontal(|ui| {
                                     let mut vis = obj.visible;
-                                    if ui.checkbox(&mut vis, "").changed() {
+                                    if ui
+                                        .checkbox(&mut vis, "")
+                                        .on_hover_text("Toggle visibility")
+                                        .changed()
+                                    {
                                         toggle_vis_id = Some(obj.id);
                                     }
                                     let badge = if obj.kind.is_enclosed() {
@@ -2639,7 +2784,11 @@ impl eframe::App for DungeonWallsApp {
                                     } else {
                                         format!("{}  {}", obj.name, badge)
                                     };
-                                    let lbl_text = if multi_floor && obj.floor_level != cur_active_floor
+                                    let lbl_text = if !obj.visible {
+                                        egui::RichText::new(label)
+                                            .color(egui::Color32::from_gray(115))
+                                            .strikethrough()
+                                    } else if multi_floor && obj.floor_level != cur_active_floor
                                     {
                                         egui::RichText::new(label)
                                             .color(egui::Color32::from_gray(145))
@@ -2686,32 +2835,74 @@ impl eframe::App for DungeonWallsApp {
                         });
                 });
 
-                ui.small("Click in 2D or 3D to select; Shift/Ctrl+Click to multi-select.");
+                ui.small("Click in 2D or 3D to select; Shift/Ctrl+Click to multi-select; Ctrl+C/V to copy.");
                 if self.selected_ids.len() >= 2 {
                     let merge_kind = self.selected_merge_kind();
-                    let (btn_text, tip) = match merge_kind {
-                        Some(MergeKind::EnclosedShapes) => (
-                            format!(
-                                "Merge Selected ({}) into 1 Profile",
-                                self.selected_ids.len()
-                            ),
-                            "Combines overlapping enclosed shapes into one outer wall profile",
-                        ),
-                        Some(MergeKind::OpenLines) => (
-                            format!("Merge Selected ({}) into Chain", self.selected_ids.len()),
-                            "Joins selected vector lines that share endpoints into a continuous chain",
-                        ),
-                        None => (
-                            format!("Merge Selected ({})", self.selected_ids.len()),
-                            "Select 2+ overlapping enclosed shapes or 2+ endpoint-connected lines to merge",
-                        ),
-                    };
-                    if ui
-                        .add_enabled(merge_kind.is_some(), egui::Button::new(btn_text))
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
-                        self.perform_merge_selected();
+                    match merge_kind {
+                        Some(MergeKind::EnclosedShapes) => {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button("Union")
+                                    .on_hover_text("Combine selected enclosed shapes into one profile")
+                                    .clicked()
+                                {
+                                    self.perform_boolean_selected(BooleanOp::Union);
+                                }
+                                if ui
+                                    .button("Subtract")
+                                    .on_hover_text("Cut 2nd+ selected shapes out of the 1st selected base shape")
+                                    .clicked()
+                                {
+                                    self.perform_boolean_selected(BooleanOp::Subtract);
+                                }
+                                if ui
+                                    .button("Intersect")
+                                    .on_hover_text("Keep only the overlap shared by all selected shapes")
+                                    .clicked()
+                                {
+                                    self.perform_boolean_selected(BooleanOp::Intersect);
+                                }
+                            });
+                            if let Some(base_name) = self
+                                .selected_ids
+                                .first()
+                                .and_then(|id| self.scene.objects.iter().find(|o| o.id == *id))
+                                .map(|o| o.name.as_str())
+                            {
+                                ui.horizontal(|ui| {
+                                    ui.small(format!("Subtract base: {base_name}"));
+                                    if ui
+                                        .small_button("Swap Base")
+                                        .on_hover_text("Cycle which selected shape is the Subtract base")
+                                        .clicked()
+                                    {
+                                        self.selected_ids.rotate_left(1);
+                                    }
+                                });
+                            }
+                        }
+                        Some(MergeKind::OpenLines) => {
+                            if ui
+                                .button(format!(
+                                    "Merge Selected ({}) into Chain",
+                                    self.selected_ids.len()
+                                ))
+                                .on_hover_text("Joins selected vector lines that share endpoints into a continuous chain")
+                                .clicked()
+                            {
+                                self.perform_merge_selected();
+                            }
+                        }
+                        None => {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::new(format!(
+                                    "Boolean / Merge ({})",
+                                    self.selected_ids.len()
+                                )),
+                            )
+                            .on_hover_text("Select 2+ enclosed shapes on the same floor or 2+ endpoint-connected lines");
+                        }
                     }
                 }
 
@@ -2732,6 +2923,9 @@ impl eframe::App for DungeonWallsApp {
                         }
                         for w in &mut copy.windows {
                             w.id = self.scene.alloc_id();
+                        }
+                        for c in &mut copy.columns {
+                            c.id = self.scene.alloc_id();
                         }
                         copy.name = format!("{} Copy", copy.name);
                         let delta = glam::Vec2::splat(0.5);
@@ -3475,6 +3669,7 @@ impl eframe::App for DungeonWallsApp {
                                     ShapeKind::Polygon {
                                         points,
                                         regular_info: Some(info),
+                                        ..
                                     } => {
                                         ui.label("Polygon Sides");
                                         let mut changed_poly = false;

@@ -80,9 +80,10 @@ mod tests {
 
     use crate::export_zip::{build_scene_zip, StlFormat};
     use crate::geometry_2d::{
-        build_shape_footprints, merge_enclosed_objects, merge_open_lines, point_in_footprint,
+        boolean_enclosed_objects, build_shape_footprints, compute_rock_placements,
+        hit_test_object, merge_enclosed_objects, merge_open_lines, point_in_footprint,
         rect_corners_grid, rotate_shape_from_snapshot, signed_area, snap_point,
-        snap_polygon_angle,
+        snap_polygon_angle, BooleanOp,
     };
     use crate::heightmap::{Heightmap, ReferenceImageData};
     use crate::mesh_gen::{build_scene_mesh, build_single_object_mesh, WallMesh};
@@ -390,6 +391,7 @@ mod tests {
                     floor_level: 0,
                     kind: ShapeKind::Polygon {
                         points: poly_info.compute_points(),
+                        holes: Vec::new(),
                         regular_info: Some(poly_info.clone()),
                     },
                     fill_mode: FillMode::Hollow,
@@ -407,6 +409,7 @@ mod tests {
                     floor_level: 0,
                     kind: ShapeKind::Polygon {
                         points: poly_info.compute_points(),
+                        holes: Vec::new(),
                         regular_info: Some(poly_info),
                     },
                     fill_mode: FillMode::Filled,
@@ -625,6 +628,7 @@ mod tests {
                 floor_level: 0,
                 kind: ShapeKind::Polygon {
                     points: merged_l[0].clone(),
+                    holes: Vec::new(),
                     regular_info: None,
                 },
                 fill_mode: fm,
@@ -697,6 +701,7 @@ mod tests {
                 floor_level: 0,
                 kind: ShapeKind::Polygon {
                     points: merged[0].clone(),
+                    holes: Vec::new(),
                     regular_info: None,
                 },
                 fill_mode: fm,
@@ -3531,6 +3536,7 @@ mod tests {
             floor_level: 0,
             kind: ShapeKind::Polygon {
                 points: vec![],
+                holes: Vec::new(),
                 regular_info: Some(RegularPolyInfo {
                     center: [4.0, 4.0],
                     radius: 1.5,
@@ -3570,6 +3576,7 @@ mod tests {
                     [2.5, 5.0],
                     [1.0, 5.0],
                 ],
+                holes: Vec::new(),
                 regular_info: None,
             },
             fill_mode: FillMode::Roof,
@@ -3954,6 +3961,7 @@ mod tests {
         // 3. Rotate Free Polygon & Regular Polygon & FreehandSquiggle
         let poly_start = ShapeKind::Polygon {
             points: vec![[1.0, 1.0], [4.0, 1.0], [3.5, 3.0], [1.2, 2.8]],
+            holes: Vec::new(),
             regular_info: None,
         };
         let mut poly_rot = poly_start.clone();
@@ -3980,6 +3988,7 @@ mod tests {
 
         let reg_start = ShapeKind::Polygon {
             points: Vec::new(),
+            holes: Vec::new(),
             regular_info: Some(RegularPolyInfo {
                 center: [4.0, 4.0],
                 radius: 1.5,
@@ -3993,6 +4002,7 @@ mod tests {
             ShapeKind::Polygon {
                 points,
                 regular_info: Some(info),
+                ..
             } => {
                 assert!((info.rotation_rad - 30.0_f32.to_radians()).abs() < 1e-4);
                 assert_eq!(points.len(), 6);
@@ -4033,5 +4043,258 @@ mod tests {
             &build_single_object_mesh(&scene, &fh_obj, Some(&hm)),
             "rotated_freehand_roof",
         );
+    }
+
+    #[test]
+    fn boolean_union_subtract_torus_and_intersect_lens_are_watertight() {
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::StoneBrick;
+        scene.texture.relief_depth_mm = 1.0;
+        scene.texture.mesh_step_mm = 2.0;
+
+        let make_circle = |id: u64, cx: f32, cy: f32, r: f32| VectorObject {
+            id,
+            name: format!("C{id}"),
+            visible: true,
+            floor_level: 0,
+            kind: ShapeKind::Circle {
+                center: [cx, cy],
+                radius: r,
+                segments: 24,
+            },
+            fill_mode: FillMode::Filled,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            overrides: ObjectOverrides::default(),
+            doors: Vec::new(),
+            windows: Vec::new(),
+            floor: None,
+            rocks: RocksConfig::default(),
+            roof: RoofConfig::default(),
+            columns: Vec::new(),
+        };
+
+        // 1. Subtract concentric inner circle from outer circle -> Torus / Donut with 1 hole
+        let outer_c = make_circle(1, 4.0, 4.0, 2.5);
+        let inner_c = make_circle(2, 4.0, 4.0, 1.1);
+        let torus_res = boolean_enclosed_objects(&[&outer_c, &inner_c], BooleanOp::Subtract)
+            .expect("torus subtract");
+        assert_eq!(torus_res.len(), 1);
+        assert_eq!(torus_res[0].holes.len(), 1, "torus must have 1 interior hole");
+
+        let mut torus_obj = VectorObject {
+            id: 10,
+            name: "Torus".into(),
+            visible: true,
+            floor_level: 0,
+            kind: ShapeKind::Polygon {
+                points: torus_res[0].outer.clone(),
+                holes: torus_res[0].holes.clone(),
+                regular_info: None,
+            },
+            fill_mode: FillMode::Filled,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            overrides: ObjectOverrides::default(),
+            doors: Vec::new(),
+            windows: Vec::new(),
+            floor: None,
+            rocks: RocksConfig::default(),
+            roof: RoofConfig::default(),
+            columns: Vec::new(),
+        };
+        assert!(!torus_obj.supports_roof());
+        assert!(hit_test_object(Vec2::new(5.8, 4.0), &torus_obj, 0.1));
+        assert!(!hit_test_object(Vec2::new(4.0, 4.0), &torus_obj, 0.1));
+
+        // Verify Filled, Hollow, Floor, and Rocks on Torus are all watertight
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&scene, &torus_obj, Some(&hm)),
+            "torus_filled_textured",
+        );
+
+        torus_obj.fill_mode = FillMode::Hollow;
+        torus_obj.floor = Some(FloorConfig::default());
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&scene, &torus_obj, Some(&hm)),
+            "torus_hollow_floor_textured",
+        );
+
+        torus_obj.floor = None;
+        torus_obj.fill_mode = FillMode::Rocks;
+        let rocks = compute_rock_placements(&torus_obj, &scene.grid, &[], 0.35);
+        assert!(!rocks.is_empty(), "torus rock fill should place rocks");
+        let sq = scene.grid.square_size_mm();
+        let center_mm = Vec2::new(4.0 * sq, 4.0 * sq);
+        for rk in &rocks {
+            assert!(
+                rk.center.distance(center_mm) > 1.05 * sq,
+                "no rock should spawn inside the torus center hole"
+            );
+        }
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&scene, &torus_obj, Some(&hm)),
+            "torus_rocks",
+        );
+
+        // Chained boolean: subtract a rectangle cutting through the torus
+        torus_obj.fill_mode = FillMode::Filled;
+        let slot = VectorObject {
+            id: 11,
+            name: "Slot".into(),
+            visible: true,
+            floor_level: 0,
+            kind: ShapeKind::Rectangle {
+                min: [3.6, 4.0],
+                max: [4.4, 7.2],
+                rotation_rad: 0.0,
+            },
+            fill_mode: FillMode::Filled,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            overrides: ObjectOverrides::default(),
+            doors: Vec::new(),
+            windows: Vec::new(),
+            floor: None,
+            rocks: RocksConfig::default(),
+            roof: RoofConfig::default(),
+            columns: Vec::new(),
+        };
+        let c_res = boolean_enclosed_objects(&[&torus_obj, &slot], BooleanOp::Subtract)
+            .expect("split torus subtract");
+        assert_eq!(c_res.len(), 1);
+        assert_eq!(c_res[0].holes.len(), 0, "slotted ring opens hole to exterior");
+        let c_obj = VectorObject {
+            kind: ShapeKind::Polygon {
+                points: c_res[0].outer.clone(),
+                holes: c_res[0].holes.clone(),
+                regular_info: None,
+            },
+            ..torus_obj.clone()
+        };
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&scene, &c_obj, Some(&hm)),
+            "torus_slotted_c",
+        );
+
+        // 2. Intersect two overlapping circles -> Lens / Ellipse shape
+        let c_left = make_circle(21, 3.0, 4.0, 2.0);
+        let c_right = make_circle(22, 5.0, 4.0, 2.0);
+        let lens_res = boolean_enclosed_objects(&[&c_left, &c_right], BooleanOp::Intersect)
+            .expect("circle intersection lens");
+        assert_eq!(lens_res.len(), 1);
+        assert!(lens_res[0].holes.is_empty());
+        for &[x, y] in &lens_res[0].outer {
+            assert!(Vec2::new(x, y).distance(Vec2::new(3.0, 4.0)) <= 2.05);
+            assert!(Vec2::new(x, y).distance(Vec2::new(5.0, 4.0)) <= 2.05);
+        }
+        let mut lens_obj = VectorObject {
+            id: 23,
+            name: "Lens".into(),
+            visible: true,
+            floor_level: 0,
+            kind: ShapeKind::Polygon {
+                points: lens_res[0].outer.clone(),
+                holes: Vec::new(),
+                regular_info: None,
+            },
+            fill_mode: FillMode::Filled,
+            ..torus_obj.clone()
+        };
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&scene, &lens_obj, Some(&hm)),
+            "lens_filled",
+        );
+        lens_obj.fill_mode = FillMode::Hollow;
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&scene, &lens_obj, Some(&hm)),
+            "lens_hollow",
+        );
+
+        // 3. Union 4 overlapping bars forming an enclosed courtyard -> Union preserving hole
+        let make_rect = |id: u64, x0: f32, y0: f32, x1: f32, y1: f32| VectorObject {
+            id,
+            name: format!("R{id}"),
+            kind: ShapeKind::Rectangle {
+                min: [x0, y0],
+                max: [x1, y1],
+                rotation_rad: 0.0,
+            },
+            ..torus_obj.clone()
+        };
+        let b1 = make_rect(31, 1.0, 1.0, 6.0, 2.0);
+        let b2 = make_rect(32, 1.0, 5.0, 6.0, 6.0);
+        let b3 = make_rect(33, 1.0, 1.0, 2.0, 6.0);
+        let b4 = make_rect(34, 5.0, 1.0, 6.0, 6.0);
+        let courtyard = boolean_enclosed_objects(&[&b1, &b2, &b3, &b4], BooleanOp::Union)
+            .expect("union courtyard hole");
+        assert_eq!(courtyard.len(), 1);
+        assert_eq!(courtyard[0].holes.len(), 1, "courtyard union must preserve center hole");
+        let cy_obj = VectorObject {
+            id: 35,
+            name: "Courtyard".into(),
+            kind: ShapeKind::Polygon {
+                points: courtyard[0].outer.clone(),
+                holes: courtyard[0].holes.clone(),
+                regular_info: None,
+            },
+            fill_mode: FillMode::Filled,
+            ..torus_obj.clone()
+        };
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&scene, &cy_obj, Some(&hm)),
+            "courtyard_union_hole",
+        );
+
+        // 4. Disjoint errors
+        let d1 = make_circle(41, 1.0, 1.0, 0.8);
+        let d2 = make_circle(42, 6.0, 6.0, 0.8);
+        assert!(boolean_enclosed_objects(&[&d1, &d2], BooleanOp::Subtract).is_err());
+        assert!(boolean_enclosed_objects(&[&d1, &d2], BooleanOp::Intersect).is_err());
+
+        // 5. Legacy JSON deserialization without "holes" field
+        let legacy_json = r#"{"Polygon":{"points":[[0.0,0.0],[2.0,0.0],[2.0,2.0]],"regular_info":null}}"#;
+        let legacy_kind: ShapeKind = serde_json::from_str(legacy_json).expect("legacy polygon json");
+        match legacy_kind {
+            ShapeKind::Polygon { holes, .. } => assert!(holes.is_empty()),
+            _ => panic!("expected Polygon"),
+        }
+    }
+
+    #[test]
+    fn visibility_toggle_keeps_object_on_active_floors_but_excludes_from_mesh() {
+        let mut scene = SceneConfig::empty();
+        let id = scene.add_object(
+            "Room".into(),
+            ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [4.0, 4.0],
+                rotation_rad: 0.0,
+            },
+            FillMode::Hollow,
+        );
+        scene.objects[0].visible = false;
+
+        let obj = scene.objects.iter().find(|o| o.id == id).unwrap();
+        assert!(
+            scene.is_object_on_active_floors(obj),
+            "Object Browser must still show hidden object so user can toggle it back on"
+        );
+        assert!(
+            !scene.is_object_active_in_scene(obj),
+            "Hidden object must be inactive in 2D/3D/export"
+        );
+        let hidden_mesh = build_scene_mesh(&scene, None);
+        assert_eq!(hidden_mesh.triangle_count(), 0);
+
+        scene.objects[0].visible = true;
+        let shown_mesh = build_scene_mesh(&scene, None);
+        assert!(shown_mesh.triangle_count() > 0);
+        assert_watertight_2_manifold(&shown_mesh, "visibility_restored");
     }
 }

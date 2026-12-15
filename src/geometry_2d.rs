@@ -145,6 +145,17 @@ pub fn compute_rock_placements(
     }
     ensure_ccw(&mut poly);
 
+    let mut holes_mm: Vec<Vec<Vec2>> = shape_holes_mm(&obj.kind, square_mm)
+        .into_iter()
+        .map(|h| clean_consecutive_dups(&h, true, 0.05))
+        .filter(|h| h.len() >= 3 && signed_area(h).abs() > 1.0)
+        .collect();
+    for h in &mut holes_mm {
+        ensure_ccw(h);
+    }
+    let hole_area: f32 = holes_mm.iter().map(|h| signed_area(h).abs()).sum();
+    let area = (area - hole_area).max(1.0);
+
     let mut bmin = Vec2::splat(f32::MAX);
     let mut bmax = Vec2::splat(f32::MIN);
     for &p in &poly {
@@ -159,6 +170,14 @@ pub fn compute_rock_placements(
     let max_h = obj.rocks.max_height_mm.clamp(3.0, 120.0);
     let density = obj.rocks.density.clamp(0.15, 1.0);
 
+    let min_edge_with_holes = |p: Vec2| -> f32 {
+        let mut d = min_dist_to_loop(p, &poly);
+        for h in &holes_mm {
+            d = d.min(min_dist_to_loop(p, h));
+        }
+        d
+    };
+
     let mut max_edge_d = min_r.max(4.0);
     for iy in 1..=10 {
         for ix in 1..=10 {
@@ -166,8 +185,8 @@ pub fn compute_rock_placements(
                 bmin.x + bw * (ix as f32 / 11.0),
                 bmin.y + bh * (iy as f32 / 11.0),
             );
-            if point_in_polygon(p, &poly) {
-                max_edge_d = max_edge_d.max(min_dist_to_loop(p, &poly));
+            if point_in_polygon(p, &poly) && !holes_mm.iter().any(|h| point_in_polygon(p, h)) {
+                max_edge_d = max_edge_d.max(min_edge_with_holes(p));
             }
         }
     }
@@ -264,7 +283,7 @@ pub fn compute_rock_placements(
                 Vec2::new(bmin.x + bw * next_f32(), bmin.y + bh * next_f32())
             };
 
-            if !point_in_polygon(c, &poly) {
+            if !point_in_polygon(c, &poly) || holes_mm.iter().any(|h| point_in_polygon(c, h)) {
                 continue;
             }
 
@@ -273,7 +292,7 @@ pub fn compute_rock_placements(
                 continue;
             }
 
-            let edge_d = min_dist_to_loop(c, &poly);
+            let edge_d = min_edge_with_holes(c);
             let pile_factor = 0.45 + 0.55 * (edge_d / max_edge_d).clamp(0.0, 1.0).sqrt();
 
             let mut rx = r_raw;
@@ -494,6 +513,7 @@ pub fn shape_centerline_points_grid(kind: &ShapeKind) -> (Vec<Vec2>, bool, bool)
         ShapeKind::Polygon {
             points,
             regular_info,
+            ..
         } => {
             let raw = if let Some(info) = regular_info {
                 info.compute_points()
@@ -504,6 +524,28 @@ pub fn shape_centerline_points_grid(kind: &ShapeKind) -> (Vec<Vec2>, bool, bool)
             (pts, true, false)
         }
     }
+}
+
+pub fn shape_holes_grid(kind: &ShapeKind) -> Vec<Vec<Vec2>> {
+    match kind {
+        ShapeKind::Polygon { holes, .. } => holes
+            .iter()
+            .map(|h| h.iter().map(|&p| Vec2::from_array(p)).collect())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn shape_holes_mm(kind: &ShapeKind, square_mm: f32) -> Vec<Vec<Vec2>> {
+    shape_holes_grid(kind)
+        .into_iter()
+        .map(|mut h| {
+            for p in &mut h {
+                *p *= square_mm;
+            }
+            h
+        })
+        .collect()
 }
 
 pub fn shape_centerline_points_mm(kind: &ShapeKind, square_mm: f32) -> (Vec<Vec2>, bool, bool) {
@@ -1034,11 +1076,105 @@ pub fn build_floor_footprint_mm(obj: &VectorObject, grid: &GridConfig) -> Option
         return None;
     }
     ensure_ccw(&mut pts);
+    let holes_cw: Vec<Vec<Vec2>> = shape_holes_mm(&obj.kind, square_mm)
+        .into_iter()
+        .filter_map(|h| {
+            let mut ch = clean_consecutive_dups(&h, true, 0.05);
+            if ch.len() >= 3 && signed_area(&ch).abs() > 1.0 {
+                ensure_ccw(&mut ch);
+                ch.reverse();
+                Some(ch)
+            } else {
+                None
+            }
+        })
+        .collect();
     Some(Footprint2D {
         outer_ccw: pts,
-        holes_cw: Vec::new(),
+        holes_cw,
         warning: None,
     })
+}
+
+fn build_hollow_loop_pair(
+    loop_ccw: &[Vec2],
+    half_t: f32,
+    is_freehand: bool,
+) -> Option<(Vec<Vec2>, Vec<Vec2>)> {
+    let mut outer = offset_closed_loop(loop_ccw, half_t, is_freehand);
+    untangle_self_intersections(&mut outer);
+    outer = clean_consecutive_dups(&outer, true, 0.05);
+    ensure_ccw(&mut outer);
+    if outer.len() < 3 || signed_area(&outer).abs() <= 1.0 {
+        return None;
+    }
+
+    let mut inner_ccw = offset_closed_loop(loop_ccw, -half_t, is_freehand);
+    untangle_self_intersections(&mut inner_ccw);
+    inner_ccw = clean_consecutive_dups(&inner_ccw, true, 0.05);
+
+    let inner_area = signed_area(&inner_ccw);
+    let min_clear = half_t * 0.85;
+    let inner_inside_centerline = inner_ccw.iter().enumerate().all(|(i, &p)| {
+        let next = inner_ccw[(i + 1) % inner_ccw.len()];
+        let mid = p.lerp(next, 0.5);
+        point_in_polygon(p, loop_ccw)
+            && point_in_polygon(mid, loop_ccw)
+            && min_dist_to_loop(p, loop_ccw) >= min_clear
+            && min_dist_to_loop(mid, loop_ccw) >= min_clear
+    });
+    let inner_valid = inner_ccw.len() >= 3
+        && inner_area > 1.0
+        && !loop_self_intersects(&inner_ccw)
+        && inner_inside_centerline;
+
+    if inner_valid {
+        Some((outer, inner_ccw))
+    } else {
+        None
+    }
+}
+
+fn loop_strictly_inside_loop(inner: &[Vec2], outer: &[Vec2]) -> bool {
+    if inner.len() < 3 || outer.len() < 3 {
+        return false;
+    }
+    let min_clear = 0.25_f32;
+    for i in 0..inner.len() {
+        let a = inner[i];
+        let b = inner[(i + 1) % inner.len()];
+        let mid = a.lerp(b, 0.5);
+        if !point_in_polygon(a, outer)
+            || !point_in_polygon(mid, outer)
+            || min_dist_to_loop(a, outer) < min_clear
+            || min_dist_to_loop(mid, outer) < min_clear
+        {
+            return false;
+        }
+        for j in 0..outer.len() {
+            let c = outer[j];
+            let d = outer[(j + 1) % outer.len()];
+            if segments_properly_intersect(a, b, c, d) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn collect_clean_holes_ccw_mm(kind: &ShapeKind, square_mm: f32) -> Vec<Vec<Vec2>> {
+    shape_holes_mm(kind, square_mm)
+        .into_iter()
+        .filter_map(|h| {
+            let mut ch = clean_consecutive_dups(&h, true, 0.05);
+            if ch.len() >= 3 && signed_area(&ch).abs() > 1.0 {
+                ensure_ccw(&mut ch);
+                Some(ch)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 #[allow(dead_code)]
@@ -1095,6 +1231,19 @@ pub fn build_shape_footprints_with_thickness(
                 warning: None,
             });
         }
+        let holes_ccw = collect_clean_holes_ccw_mm(&obj.kind, square_mm);
+        for h in holes_ccw {
+            if let Some((h_outer, mut h_inner_ccw)) =
+                build_hollow_loop_pair(&h, half_t, is_freehand)
+            {
+                h_inner_ccw.reverse();
+                out.push(Footprint2D {
+                    outer_ccw: h_outer,
+                    holes_cw: vec![h_inner_ccw],
+                    warning: None,
+                });
+            }
+        }
         return out;
     }
 
@@ -1121,56 +1270,97 @@ pub fn build_shape_footprints_with_thickness(
     }
 
     ensure_ccw(&mut pts);
+    let holes_ccw = collect_clean_holes_ccw_mm(&obj.kind, square_mm);
+    let holes_cw: Vec<Vec<Vec2>> = holes_ccw
+        .iter()
+        .map(|h| {
+            let mut cw = h.clone();
+            cw.reverse();
+            cw
+        })
+        .collect();
 
     match obj.fill_mode {
         FillMode::Rocks | FillMode::Roof => Vec::new(),
         FillMode::Filled => vec![Footprint2D {
             outer_ccw: pts,
-            holes_cw: Vec::new(),
+            holes_cw,
             warning: None,
         }],
         FillMode::Hollow => {
-            let mut outer = offset_closed_loop(&pts, half_t, is_freehand);
-            untangle_self_intersections(&mut outer);
-            outer = clean_consecutive_dups(&outer, true, 0.05);
-            ensure_ccw(&mut outer);
-
-            let mut inner_ccw = offset_closed_loop(&pts, -half_t, is_freehand);
-            untangle_self_intersections(&mut inner_ccw);
-            inner_ccw = clean_consecutive_dups(&inner_ccw, true, 0.05);
-
-            let inner_area = signed_area(&inner_ccw);
-            let min_clear = half_t * 0.85;
-            let inner_inside_centerline = inner_ccw.iter().enumerate().all(|(i, &p)| {
-                let next = inner_ccw[(i + 1) % inner_ccw.len()];
-                let mid = p.lerp(next, 0.5);
-                point_in_polygon(p, &pts)
-                    && point_in_polygon(mid, &pts)
-                    && min_dist_to_loop(p, &pts) >= min_clear
-                    && min_dist_to_loop(mid, &pts) >= min_clear
-            });
-            let inner_valid = inner_ccw.len() >= 3
-                && inner_area > 1.0
-                && !loop_self_intersects(&inner_ccw)
-                && inner_inside_centerline;
-
-            if inner_valid {
-                let mut inner_cw = inner_ccw;
-                inner_cw.reverse();
-                vec![Footprint2D {
-                    outer_ccw: outer,
-                    holes_cw: vec![inner_cw],
-                    warning: None,
-                }]
+            if holes_ccw.is_empty() {
+                if let Some((outer, mut inner_ccw)) =
+                    build_hollow_loop_pair(&pts, half_t, is_freehand)
+                {
+                    inner_ccw.reverse();
+                    vec![Footprint2D {
+                        outer_ccw: outer,
+                        holes_cw: vec![inner_ccw],
+                        warning: None,
+                    }]
+                } else {
+                    let mut outer = offset_closed_loop(&pts, half_t, is_freehand);
+                    untangle_self_intersections(&mut outer);
+                    outer = clean_consecutive_dups(&outer, true, 0.05);
+                    ensure_ccw(&mut outer);
+                    vec![Footprint2D {
+                        outer_ccw: outer,
+                        holes_cw: Vec::new(),
+                        warning: Some(format!(
+                            "'{}' is too narrow for {:.1} mm hollow walls; rendered as solid.",
+                            obj.name, thickness
+                        )),
+                    }]
+                }
             } else {
-                vec![Footprint2D {
-                    outer_ccw: outer,
-                    holes_cw: Vec::new(),
-                    warning: Some(format!(
-                        "'{}' is too narrow for {:.1} mm hollow walls; rendered as solid.",
-                        obj.name, thickness
-                    )),
-                }]
+                let outer_pair = build_hollow_loop_pair(&pts, half_t, is_freehand);
+                let mut hole_rings: Vec<Footprint2D> = Vec::with_capacity(holes_ccw.len());
+                let mut all_valid = outer_pair.is_some();
+
+                if let Some((_, ref outer_in_ccw)) = outer_pair {
+                    for h in &holes_ccw {
+                        if let Some((h_outer, mut h_inner_ccw)) =
+                            build_hollow_loop_pair(h, half_t, is_freehand)
+                        {
+                            if loop_strictly_inside_loop(&h_outer, outer_in_ccw) {
+                                h_inner_ccw.reverse();
+                                hole_rings.push(Footprint2D {
+                                    outer_ccw: h_outer,
+                                    holes_cw: vec![h_inner_ccw],
+                                    warning: None,
+                                });
+                            } else {
+                                all_valid = false;
+                                break;
+                            }
+                        } else {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                }
+
+                if all_valid {
+                    let (outer, mut outer_in_ccw) = outer_pair.unwrap();
+                    outer_in_ccw.reverse();
+                    let mut fps = Vec::with_capacity(1 + hole_rings.len());
+                    fps.push(Footprint2D {
+                        outer_ccw: outer,
+                        holes_cw: vec![outer_in_ccw],
+                        warning: None,
+                    });
+                    fps.extend(hole_rings);
+                    fps
+                } else {
+                    vec![Footprint2D {
+                        outer_ccw: pts,
+                        holes_cw,
+                        warning: Some(format!(
+                            "'{}' ring is too narrow for {:.1} mm double hollow walls; rendered as a solid ring.",
+                            obj.name, thickness
+                        )),
+                    }]
+                }
             }
         }
     }
@@ -1533,7 +1723,18 @@ pub fn hit_test_object(pt_grid: Vec2, obj: &VectorObject, tol_grid: f32) -> bool
             return true;
         }
     }
-    if closed && point_in_polygon(pt_grid, &pts) {
+    let holes = shape_holes_grid(&obj.kind);
+    for h in &holes {
+        if h.len() >= 2 {
+            for i in 0..h.len() {
+                if dist_point_to_segment(pt_grid, h[i], h[(i + 1) % h.len()]) <= tol_grid {
+                    return true;
+                }
+            }
+        }
+    }
+    if closed && point_in_polygon(pt_grid, &pts) && !holes.iter().any(|h| point_in_polygon(pt_grid, h))
+    {
         return true;
     }
     false
@@ -1559,11 +1760,18 @@ pub fn translate_object(obj: &mut VectorObject, delta: Vec2) {
         }
         ShapeKind::Polygon {
             points,
+            holes,
             regular_info,
         } => {
             for p in &mut *points {
                 p[0] += delta.x;
                 p[1] += delta.y;
+            }
+            for hole in holes {
+                for p in hole {
+                    p[0] += delta.x;
+                    p[1] += delta.y;
+                }
             }
             if let Some(info) = regular_info {
                 info.center[0] += delta.x;
@@ -1588,11 +1796,365 @@ pub fn object_bounds_grid(obj: &VectorObject) -> Option<(Vec2, Vec2)> {
     Some((min_p, max_p))
 }
 
-pub fn merge_enclosed_objects(objects: &[&VectorObject]) -> Result<Vec<Vec<[f32; 2]>>, String> {
-    if objects.len() < 2 {
-        return Err("Select at least two enclosed shapes to merge.".into());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BooleanOp {
+    Union,
+    Subtract,
+    Intersect,
+}
+
+#[derive(Debug, Clone)]
+pub struct BooleanPolyResult {
+    pub outer: Vec<[f32; 2]>,
+    pub holes: Vec<Vec<[f32; 2]>>,
+}
+
+#[derive(Clone)]
+struct Region2D {
+    outer: Vec<DVec2>,
+    holes: Vec<Vec<DVec2>>,
+}
+
+fn signed_area_f64(pts: &[DVec2]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
     }
-    let mut polys: Vec<Vec<Vec2>> = Vec::with_capacity(objects.len());
+    let mut sum = 0.0_f64;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    0.5 * sum
+}
+
+fn point_in_region_f64(p: DVec2, r: &Region2D) -> bool {
+    point_in_polygon_f64(p, &r.outer) && !r.holes.iter().any(|h| point_in_polygon_f64(p, h))
+}
+
+fn region_area_f64(r: &Region2D) -> f64 {
+    let outer_a = signed_area_f64(&r.outer).abs();
+    let hole_a: f64 = r.holes.iter().map(|h| signed_area_f64(h).abs()).sum();
+    (outer_a - hole_a).max(0.0)
+}
+
+fn boolean_regions_2d(regions: &[Region2D], op: BooleanOp) -> Vec<BooleanPolyResult> {
+    if regions.is_empty() {
+        return Vec::new();
+    }
+
+    let mut all_rings: Vec<&Vec<DVec2>> = Vec::new();
+    for r in regions {
+        all_rings.push(&r.outer);
+        for h in &r.holes {
+            all_rings.push(h);
+        }
+    }
+
+    // 1. Split every ring edge against every edge of every other ring
+    let mut raw_segments: Vec<(DVec2, DVec2)> = Vec::new();
+    for (ri, ring_a) in all_rings.iter().enumerate() {
+        let na = ring_a.len();
+        for ia in 0..na {
+            let a = ring_a[ia];
+            let b = ring_a[(ia + 1) % na];
+            let r = b - a;
+            let r_len_sq = r.length_squared();
+            if r_len_sq < 1e-14 {
+                continue;
+            }
+            let r_len = r_len_sq.sqrt();
+            let mut ts: Vec<f64> = vec![0.0, 1.0];
+
+            for (rj, ring_b) in all_rings.iter().enumerate() {
+                if ri == rj {
+                    continue;
+                }
+                let nb = ring_b.len();
+                for ib in 0..nb {
+                    let c = ring_b[ib];
+                    let d = ring_b[(ib + 1) % nb];
+                    let s = d - c;
+                    let denom = r.x * s.y - r.y * s.x;
+                    if denom.abs() > 1e-10 {
+                        let ca = c - a;
+                        let t = (ca.x * s.y - ca.y * s.x) / denom;
+                        let u = (ca.x * r.y - ca.y * r.x) / denom;
+                        if (-1e-7..=1.0 + 1e-7).contains(&t) && (-1e-7..=1.0 + 1e-7).contains(&u) {
+                            ts.push(t.clamp(0.0, 1.0));
+                        }
+                    } else {
+                        let ca = c - a;
+                        let perp = (ca.x * r.y - ca.y * r.x).abs() / r_len;
+                        if perp <= 1e-6 {
+                            let tc = ca.dot(r) / r_len_sq;
+                            let td = (d - a).dot(r) / r_len_sq;
+                            if (-1e-7..=1.0 + 1e-7).contains(&tc) {
+                                ts.push(tc.clamp(0.0, 1.0));
+                            }
+                            if (-1e-7..=1.0 + 1e-7).contains(&td) {
+                                ts.push(td.clamp(0.0, 1.0));
+                            }
+                        }
+                    }
+                }
+            }
+
+            ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            let mut dedup_ts: Vec<f64> = Vec::with_capacity(ts.len());
+            for t in ts {
+                if dedup_ts.last().map_or(true, |&prev| (t - prev) > 1e-6) {
+                    dedup_ts.push(t);
+                }
+            }
+            for w in dedup_ts.windows(2) {
+                raw_segments.push((a.lerp(b, w[0]), a.lerp(b, w[1])));
+            }
+        }
+    }
+
+    // 2. Weld vertices within 1e-5 grid units and deduplicate undirected elementary edges
+    let mut verts: Vec<DVec2> = Vec::new();
+    let weld_eps_sq = 1e-5_f64 * 1e-5_f64;
+    let mut get_vert = |p: DVec2| -> usize {
+        for (idx, &vp) in verts.iter().enumerate() {
+            if vp.distance_squared(p) <= weld_eps_sq {
+                return idx;
+            }
+        }
+        let idx = verts.len();
+        verts.push(p);
+        idx
+    };
+
+    let mut unique_undirected: HashSet<(usize, usize)> = HashSet::new();
+    for (p0, p1) in raw_segments {
+        let u = get_vert(p0);
+        let v = get_vert(p1);
+        if u == v {
+            continue;
+        }
+        let key = if u < v { (u, v) } else { (v, u) };
+        unique_undirected.insert(key);
+    }
+
+    // 3. Keep directed half-edges with result on LEFT and outside on RIGHT
+    let in_result = |p: DVec2| -> bool {
+        match op {
+            BooleanOp::Union => regions.iter().any(|r| point_in_region_f64(p, r)),
+            BooleanOp::Subtract => {
+                point_in_region_f64(p, &regions[0])
+                    && !regions[1..].iter().any(|r| point_in_region_f64(p, r))
+            }
+            BooleanOp::Intersect => regions.iter().all(|r| point_in_region_f64(p, r)),
+        }
+    };
+
+    let mut boundary_edges: HashSet<(usize, usize)> = HashSet::new();
+    for (u, v) in unique_undirected {
+        let pu = verts[u];
+        let pv = verts[v];
+        let len = pu.distance(pv);
+        if len < 1e-6 {
+            continue;
+        }
+        let t = (pv - pu) / len;
+        let left_n = DVec2::new(-t.y, t.x);
+        let right_n = DVec2::new(t.y, -t.x);
+        let mid = (pu + pv) * 0.5;
+        let eps = (1e-4_f64).min(len * 0.15).max(1e-7);
+
+        let in_left = in_result(mid + left_n * eps);
+        let in_right = in_result(mid + right_n * eps);
+
+        if in_left && !in_right {
+            boundary_edges.insert((u, v));
+        } else if !in_left && in_right {
+            boundary_edges.insert((v, u));
+        }
+    }
+
+    // 4. Trace directed half-edges into closed loops (both CCW outers and CW holes)
+    let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &(u, v) in &boundary_edges {
+        adj.entry(u).or_default().push(v);
+    }
+
+    struct OuterContour {
+        pts: Vec<[f32; 2]>,
+        pts_f64: Vec<DVec2>,
+        area: f64,
+        holes: Vec<Vec<[f32; 2]>>,
+    }
+    struct HoleContour {
+        pts: Vec<[f32; 2]>,
+        pts_f64: Vec<DVec2>,
+        sample_solid: DVec2,
+        area: f64,
+    }
+
+    let mut used: HashSet<(usize, usize)> = HashSet::new();
+    let mut outers: Vec<OuterContour> = Vec::new();
+    let mut holes: Vec<HoleContour> = Vec::new();
+
+    let mut sorted_edges: Vec<(usize, usize)> = boundary_edges.iter().copied().collect();
+    sorted_edges.sort_unstable();
+
+    for (start_u, start_v) in sorted_edges {
+        if used.contains(&(start_u, start_v)) {
+            continue;
+        }
+        let mut loop_indices = vec![start_u, start_v];
+        used.insert((start_u, start_v));
+        let mut prev = start_u;
+        let mut cur = start_v;
+
+        for _step in 0..(boundary_edges.len() + 2) {
+            if cur == start_u {
+                break;
+            }
+            let Some(cands) = adj.get(&cur) else {
+                break;
+            };
+            let in_dir = (verts[cur] - verts[prev]).normalize_or_zero();
+            let back_dir = -in_dir;
+
+            let mut best_next: Option<usize> = None;
+            let mut best_ang = f64::MIN;
+
+            for &cand in cands {
+                if used.contains(&(cur, cand)) {
+                    continue;
+                }
+                let out_dir = (verts[cand] - verts[cur]).normalize_or_zero();
+                let cross = back_dir.x * out_dir.y - back_dir.y * out_dir.x;
+                let dot = back_dir.dot(out_dir);
+                let mut ang = cross.atan2(dot);
+                if ang <= 1e-12 {
+                    ang += std::f64::consts::TAU;
+                }
+                if ang > best_ang {
+                    best_ang = ang;
+                    best_next = Some(cand);
+                }
+            }
+
+            let Some(next) = best_next else {
+                break;
+            };
+            used.insert((cur, next));
+            if next != start_u {
+                loop_indices.push(next);
+            }
+            prev = cur;
+            cur = next;
+        }
+
+        if cur == start_u && loop_indices.len() >= 3 {
+            let mut pts_f32: Vec<Vec2> = loop_indices
+                .into_iter()
+                .map(|i| Vec2::new(verts[i].x as f32, verts[i].y as f32))
+                .collect();
+            pts_f32 = clean_consecutive_dups(&pts_f32, true, 1e-4);
+            pts_f32 = clean_collinear_vertices(&pts_f32, 1e-4);
+            if pts_f32.len() < 3 {
+                continue;
+            }
+            let pts_f64: Vec<DVec2> = pts_f32
+                .iter()
+                .map(|p| DVec2::new(p.x as f64, p.y as f64))
+                .collect();
+            let area = signed_area_f64(&pts_f64);
+            if area > 1e-4 {
+                outers.push(OuterContour {
+                    pts: pts_f32.into_iter().map(|p| p.to_array()).collect(),
+                    pts_f64,
+                    area,
+                    holes: Vec::new(),
+                });
+            } else if area < -1e-4 {
+                // Sample just to the left of the longest CW edge -> strictly inside parent solid
+                let mut best_len_sq = -1.0_f64;
+                let mut sample = pts_f64[0];
+                let hn = pts_f64.len();
+                for i in 0..hn {
+                    let a = pts_f64[i];
+                    let b = pts_f64[(i + 1) % hn];
+                    let lsq = a.distance_squared(b);
+                    if lsq > best_len_sq {
+                        best_len_sq = lsq;
+                        let len = lsq.sqrt().max(1e-9);
+                        let t = (b - a) / len;
+                        let left_n = DVec2::new(-t.y, t.x);
+                        let eps = (1e-4_f64).min(len * 0.15).max(1e-7);
+                        sample = (a + b) * 0.5 + left_n * eps;
+                    }
+                }
+                holes.push(HoleContour {
+                    pts: pts_f32.into_iter().map(|p| p.to_array()).collect(),
+                    pts_f64,
+                    sample_solid: sample,
+                    area: area.abs(),
+                });
+            }
+        }
+    }
+
+    outers.sort_by(|a, b| {
+        b.area
+            .partial_cmp(&a.area)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Pair each CW hole with the smallest-area CCW outer containing it
+    for h in holes {
+        let mut parent_idx: Option<usize> = None;
+        for (oi, outer) in outers.iter().enumerate() {
+            if outer.area > h.area && point_in_polygon_f64(h.sample_solid, &outer.pts_f64) {
+                match parent_idx {
+                    None => parent_idx = Some(oi),
+                    Some(prev) if outer.area < outers[prev].area => parent_idx = Some(oi),
+                    _ => {}
+                }
+            }
+        }
+        if parent_idx.is_none() {
+            for (oi, outer) in outers.iter().enumerate() {
+                if outer.area > h.area
+                    && h.pts_f64
+                        .first()
+                        .map_or(false, |&p0| point_in_polygon_f64(p0, &outer.pts_f64))
+                {
+                    match parent_idx {
+                        None => parent_idx = Some(oi),
+                        Some(prev) if outer.area < outers[prev].area => parent_idx = Some(oi),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(oi) = parent_idx {
+            outers[oi].holes.push(h.pts);
+        }
+    }
+
+    outers
+        .into_iter()
+        .map(|o| BooleanPolyResult {
+            outer: o.pts,
+            holes: o.holes,
+        })
+        .collect()
+}
+
+pub fn boolean_enclosed_objects(
+    objects: &[&VectorObject],
+    op: BooleanOp,
+) -> Result<Vec<BooleanPolyResult>, String> {
+    if objects.len() < 2 {
+        return Err("Select at least two enclosed shapes.".into());
+    }
+    let mut regions: Vec<Region2D> = Vec::with_capacity(objects.len());
     for obj in objects {
         if !obj.kind.is_enclosed() {
             return Err(
@@ -1601,23 +2163,108 @@ pub fn merge_enclosed_objects(objects: &[&VectorObject]) -> Result<Vec<Vec<[f32;
             );
         }
         let (pts, _, _) = shape_centerline_points_grid(&obj.kind);
-        if pts.len() < 3 {
-            return Err(format!("'{}' does not have enough vertices to merge.", obj.name));
+        let mut outer = clean_consecutive_dups(&pts, true, 1e-4);
+        if outer.len() < 3 || signed_area(&outer).abs() < 1e-5 {
+            return Err(format!("'{}' does not have a valid enclosed area.", obj.name));
         }
-        polys.push(pts);
+        ensure_ccw(&mut outer);
+        let outer_f64: Vec<DVec2> = outer
+            .into_iter()
+            .map(|p| DVec2::new(p.x as f64, p.y as f64))
+            .collect();
+        let holes_f64: Vec<Vec<DVec2>> = shape_holes_grid(&obj.kind)
+            .into_iter()
+            .filter_map(|h| {
+                let mut ch = clean_consecutive_dups(&h, true, 1e-4);
+                if ch.len() >= 3 && signed_area(&ch).abs() > 1e-5 {
+                    ensure_ccw(&mut ch);
+                    ch.reverse();
+                    Some(
+                        ch.into_iter()
+                            .map(|p| DVec2::new(p.x as f64, p.y as f64))
+                            .collect(),
+                    )
+                } else {
+                    None
+                }
+            })
+            .collect();
+        regions.push(Region2D {
+            outer: outer_f64,
+            holes: holes_f64,
+        });
     }
 
-    let merged = union_polygons_outer_profiles(&polys);
-    if merged.is_empty() || merged.len() >= objects.len() {
-        return Err(
-            "Selected enclosed objects do not overlap or touch — move them so they overlap before merging."
-                .into(),
-        );
+    let results = boolean_regions_2d(&regions, op);
+    match op {
+        BooleanOp::Union => {
+            if results.is_empty()
+                || (results.len() >= objects.len() && results.iter().all(|r| r.holes.is_empty()))
+            {
+                return Err(
+                    "Selected enclosed shapes do not overlap or touch — move them so they overlap before applying Union."
+                        .into(),
+                );
+            }
+        }
+        BooleanOp::Subtract => {
+            if results.is_empty() {
+                return Err(
+                    "Subtract removed the entire base shape — adjust the shapes or swap the base."
+                        .into(),
+                );
+            }
+            let base_area = region_area_f64(&regions[0]);
+            let base_holes = regions[0].holes.len();
+            let result_area: f64 = results
+                .iter()
+                .map(|r| {
+                    let out: Vec<DVec2> = r
+                        .outer
+                        .iter()
+                        .map(|p| DVec2::new(p[0] as f64, p[1] as f64))
+                        .collect();
+                    let ha: f64 = r
+                        .holes
+                        .iter()
+                        .map(|h| {
+                            let hf: Vec<DVec2> =
+                                h.iter().map(|p| DVec2::new(p[0] as f64, p[1] as f64)).collect();
+                            signed_area_f64(&hf).abs()
+                        })
+                        .sum();
+                    (signed_area_f64(&out).abs() - ha).max(0.0)
+                })
+                .sum();
+            let total_holes: usize = results.iter().map(|r| r.holes.len()).sum();
+            if (base_area - result_area).abs() < 1e-3
+                && results.len() == 1
+                && total_holes == base_holes
+            {
+                return Err(
+                    "Cutter shapes do not overlap the base shape — move them to overlap before subtracting."
+                        .into(),
+                );
+            }
+        }
+        BooleanOp::Intersect => {
+            if results.is_empty() {
+                return Err(
+                    "Selected enclosed shapes do not overlap — move them so they intersect."
+                        .into(),
+                );
+            }
+        }
     }
 
-    Ok(merged
+    Ok(results)
+}
+
+#[allow(dead_code)]
+pub fn merge_enclosed_objects(objects: &[&VectorObject]) -> Result<Vec<Vec<[f32; 2]>>, String> {
+    Ok(boolean_enclosed_objects(objects, BooleanOp::Union)?
         .into_iter()
-        .map(|loop_pts| loop_pts.into_iter().map(|p| p.to_array()).collect())
+        .map(|r| r.outer)
         .collect())
 }
 
@@ -1938,223 +2585,27 @@ pub fn merge_open_lines(objects: &[&VectorObject]) -> Result<Vec<MergedLineChain
     Ok(chains)
 }
 
+#[allow(dead_code)]
 pub fn union_polygons_outer_profiles(polygons: &[Vec<Vec2>]) -> Vec<Vec<Vec2>> {
-    let mut polys_f64: Vec<Vec<DVec2>> = Vec::with_capacity(polygons.len());
+    let mut regions: Vec<Region2D> = Vec::with_capacity(polygons.len());
     for poly in polygons {
         let mut cleaned = clean_consecutive_dups(poly, true, 1e-4);
         if cleaned.len() < 3 || signed_area(&cleaned).abs() < 1e-5 {
             continue;
         }
         ensure_ccw(&mut cleaned);
-        polys_f64.push(
-            cleaned
+        regions.push(Region2D {
+            outer: cleaned
                 .into_iter()
                 .map(|p| DVec2::new(p.x as f64, p.y as f64))
                 .collect(),
-        );
+            holes: Vec::new(),
+        });
     }
-    if polys_f64.is_empty() {
-        return Vec::new();
-    }
-
-    // 1. Split every polygon edge against every edge of every other polygon
-    let mut raw_segments: Vec<(DVec2, DVec2)> = Vec::new();
-    for (pi, poly_a) in polys_f64.iter().enumerate() {
-        let na = poly_a.len();
-        for ia in 0..na {
-            let a = poly_a[ia];
-            let b = poly_a[(ia + 1) % na];
-            let r = b - a;
-            let r_len_sq = r.length_squared();
-            if r_len_sq < 1e-14 {
-                continue;
-            }
-            let r_len = r_len_sq.sqrt();
-            let mut ts: Vec<f64> = vec![0.0, 1.0];
-
-            for (pj, poly_b) in polys_f64.iter().enumerate() {
-                if pi == pj {
-                    continue;
-                }
-                let nb = poly_b.len();
-                for ib in 0..nb {
-                    let c = poly_b[ib];
-                    let d = poly_b[(ib + 1) % nb];
-                    let s = d - c;
-                    let denom = r.x * s.y - r.y * s.x;
-                    if denom.abs() > 1e-10 {
-                        let ca = c - a;
-                        let t = (ca.x * s.y - ca.y * s.x) / denom;
-                        let u = (ca.x * r.y - ca.y * r.x) / denom;
-                        if (-1e-7..=1.0 + 1e-7).contains(&t) && (-1e-7..=1.0 + 1e-7).contains(&u) {
-                            ts.push(t.clamp(0.0, 1.0));
-                        }
-                    } else {
-                        // Collinear overlap check
-                        let ca = c - a;
-                        let perp = (ca.x * r.y - ca.y * r.x).abs() / r_len;
-                        if perp <= 1e-6 {
-                            let tc = ca.dot(r) / r_len_sq;
-                            let td = (d - a).dot(r) / r_len_sq;
-                            if (-1e-7..=1.0 + 1e-7).contains(&tc) {
-                                ts.push(tc.clamp(0.0, 1.0));
-                            }
-                            if (-1e-7..=1.0 + 1e-7).contains(&td) {
-                                ts.push(td.clamp(0.0, 1.0));
-                            }
-                        }
-                    }
-                }
-            }
-
-            ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-            let mut dedup_ts: Vec<f64> = Vec::with_capacity(ts.len());
-            for t in ts {
-                if dedup_ts.last().map_or(true, |&prev| (t - prev) > 1e-6) {
-                    dedup_ts.push(t);
-                }
-            }
-            for w in dedup_ts.windows(2) {
-                raw_segments.push((a.lerp(b, w[0]), a.lerp(b, w[1])));
-            }
-        }
-    }
-
-    // 2. Weld vertices within 1e-5 grid units and deduplicate undirected elementary edges
-    let mut verts: Vec<DVec2> = Vec::new();
-    let weld_eps_sq = 1e-5_f64 * 1e-5_f64;
-    let mut get_vert = |p: DVec2| -> usize {
-        for (idx, &vp) in verts.iter().enumerate() {
-            if vp.distance_squared(p) <= weld_eps_sq {
-                return idx;
-            }
-        }
-        let idx = verts.len();
-        verts.push(p);
-        idx
-    };
-
-    let mut unique_undirected: HashSet<(usize, usize)> = HashSet::new();
-    for (p0, p1) in raw_segments {
-        let u = get_vert(p0);
-        let v = get_vert(p1);
-        if u == v {
-            continue;
-        }
-        let key = if u < v { (u, v) } else { (v, u) };
-        unique_undirected.insert(key);
-    }
-
-    // 3. Keep only directed half-edges with solid union on LEFT and exterior air on RIGHT
-    let mut boundary_edges: HashSet<(usize, usize)> = HashSet::new();
-    for (u, v) in unique_undirected {
-        let pu = verts[u];
-        let pv = verts[v];
-        let len = pu.distance(pv);
-        if len < 1e-6 {
-            continue;
-        }
-        let t = (pv - pu) / len;
-        let left_n = DVec2::new(-t.y, t.x);
-        let right_n = DVec2::new(t.y, -t.x);
-        let mid = (pu + pv) * 0.5;
-        let eps = (1e-4_f64).min(len * 0.15).max(1e-7);
-
-        let in_left = polys_f64
-            .iter()
-            .any(|poly| point_in_polygon_f64(mid + left_n * eps, poly));
-        let in_right = polys_f64
-            .iter()
-            .any(|poly| point_in_polygon_f64(mid + right_n * eps, poly));
-
-        if in_left && !in_right {
-            boundary_edges.insert((u, v));
-        } else if !in_left && in_right {
-            boundary_edges.insert((v, u));
-        }
-    }
-
-    // 4. Trace directed half-edges into closed loops, keeping CCW outer profiles
-    let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
-    for &(u, v) in &boundary_edges {
-        adj.entry(u).or_default().push(v);
-    }
-
-    let mut used: HashSet<(usize, usize)> = HashSet::new();
-    let mut outer_profiles: Vec<Vec<Vec2>> = Vec::new();
-
-    let mut sorted_edges: Vec<(usize, usize)> = boundary_edges.iter().copied().collect();
-    sorted_edges.sort_unstable();
-
-    for (start_u, start_v) in sorted_edges {
-        if used.contains(&(start_u, start_v)) {
-            continue;
-        }
-        let mut loop_indices = vec![start_u, start_v];
-        used.insert((start_u, start_v));
-        let mut prev = start_u;
-        let mut cur = start_v;
-
-        for _step in 0..(boundary_edges.len() + 2) {
-            if cur == start_u {
-                break;
-            }
-            let Some(cands) = adj.get(&cur) else {
-                break;
-            };
-            let in_dir = (verts[cur] - verts[prev]).normalize_or_zero();
-            let back_dir = -in_dir;
-
-            let mut best_next: Option<usize> = None;
-            let mut best_ang = f64::MIN;
-
-            for &cand in cands {
-                if used.contains(&(cur, cand)) {
-                    continue;
-                }
-                let out_dir = (verts[cand] - verts[cur]).normalize_or_zero();
-                let cross = back_dir.x * out_dir.y - back_dir.y * out_dir.x;
-                let dot = back_dir.dot(out_dir);
-                let mut ang = cross.atan2(dot);
-                if ang <= 1e-12 {
-                    ang += std::f64::consts::TAU;
-                }
-                if ang > best_ang {
-                    best_ang = ang;
-                    best_next = Some(cand);
-                }
-            }
-
-            let Some(next) = best_next else {
-                break;
-            };
-            used.insert((cur, next));
-            if next != start_u {
-                loop_indices.push(next);
-            }
-            prev = cur;
-            cur = next;
-        }
-
-        if cur == start_u && loop_indices.len() >= 3 {
-            let mut pts_f32: Vec<Vec2> = loop_indices
-                .into_iter()
-                .map(|i| Vec2::new(verts[i].x as f32, verts[i].y as f32))
-                .collect();
-            pts_f32 = clean_consecutive_dups(&pts_f32, true, 1e-4);
-            pts_f32 = clean_collinear_vertices(&pts_f32, 1e-4);
-            if pts_f32.len() >= 3 && signed_area(&pts_f32) > 1e-4 {
-                outer_profiles.push(pts_f32);
-            }
-        }
-    }
-
-    outer_profiles.sort_by(|a, b| {
-        signed_area(b)
-            .partial_cmp(&signed_area(a))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    outer_profiles
+    boolean_regions_2d(&regions, BooleanOp::Union)
+        .into_iter()
+        .map(|r| r.outer.into_iter().map(Vec2::from_array).collect())
+        .collect()
 }
 
 fn point_in_polygon_f64(p: DVec2, poly: &[DVec2]) -> bool {
@@ -2253,6 +2704,7 @@ pub fn object_column_vertices_grid(kind: &ShapeKind) -> Vec<(Vec2, Vec2)> {
         ShapeKind::Polygon {
             points,
             regular_info,
+            ..
         } => {
             let raw: Vec<Vec2> = if let Some(info) = regular_info {
                 info.compute_points()
@@ -2395,6 +2847,7 @@ pub fn rotate_shape_from_snapshot(
             ShapeKind::Polygon {
                 points,
                 regular_info: Some(info),
+                ..
             },
         ) => {
             *info = i0.clone();
@@ -2402,10 +2855,20 @@ pub fn rotate_shape_from_snapshot(
             *points = info.compute_points();
         }
         (
-            ShapeKind::Polygon { points: p0, .. },
-            ShapeKind::Polygon { points, .. },
-        )
-        | (
+            ShapeKind::Polygon {
+                points: p0,
+                holes: h0,
+                ..
+            },
+            ShapeKind::Polygon { points, holes, .. },
+        ) => {
+            *points = p0.iter().copied().map(rot_pt).collect();
+            *holes = h0
+                .iter()
+                .map(|h| h.iter().copied().map(rot_pt).collect())
+                .collect();
+        }
+        (
             ShapeKind::FreehandSquiggle { points: p0, .. },
             ShapeKind::FreehandSquiggle { points, .. },
         ) => {

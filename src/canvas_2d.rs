@@ -12,8 +12,8 @@ use crate::geometry_2d::{
     hit_test_object, object_bounds_grid, object_column_vertices_grid,
     project_point_onto_centerline, rdp_simplify, rect_corners_grid, rect_roof_frame_mm,
     rotate_shape_from_snapshot, sample_centerline_at_t, sample_closed_loop_evenly,
-    shape_centerline_points_grid, snap_point, snap_polygon_angle, snap_scalar,
-    split_centerline_by_openings, translate_object,
+    shape_centerline_points_grid, shape_holes_grid, shape_holes_mm, snap_point,
+    snap_polygon_angle, snap_scalar, split_centerline_by_openings, translate_object,
 };
 use crate::model::{
     ColumnMaterial, ColumnShape, DoorFrameStyle, DrawTool, FillMode, FloorTexture, PolygonToolMode,
@@ -540,6 +540,7 @@ impl Canvas2DState {
                                 ShapeKind::Polygon {
                                     points,
                                     regular_info,
+                                    ..
                                 } => {
                                     *regular_info = None;
                                     if let Some(pt) = points.get_mut(*vertex_idx) {
@@ -1007,6 +1008,7 @@ impl Canvas2DState {
                                 format!("Polygon {n}"),
                                 ShapeKind::Polygon {
                                     points: pts,
+                                    holes: Vec::new(),
                                     regular_info: None,
                                 },
                                 crate::model::FillMode::Hollow,
@@ -1059,6 +1061,7 @@ impl Canvas2DState {
                         format!("Polygon {n}"),
                         ShapeKind::Polygon {
                             points: pts,
+                            holes: Vec::new(),
                             regular_info: None,
                         },
                         crate::model::FillMode::Hollow,
@@ -1316,6 +1319,7 @@ impl Canvas2DState {
                         format!("{sides}-Gon {n}"),
                         ShapeKind::Polygon {
                             points,
+                            holes: Vec::new(),
                             regular_info: Some(info),
                         },
                         crate::model::FillMode::Hollow,
@@ -1864,15 +1868,15 @@ impl Canvas2DState {
                 }
 
                 let (pts, closed, is_freehand) = shape_centerline_points_grid(&obj.kind);
+                let line_col = scale_alpha(
+                    if is_freehand {
+                        pal.line_freehand
+                    } else {
+                        pal.line_straight
+                    },
+                    alpha,
+                );
                 if pts.len() >= 2 {
-                    let line_col = scale_alpha(
-                        if is_freehand {
-                            pal.line_freehand
-                        } else {
-                            pal.line_straight
-                        },
-                        alpha,
-                    );
                     let screen_pts: Vec<Pos2> =
                         pts.iter().map(|&p| self.grid_to_screen(p, rect)).collect();
                     if closed {
@@ -1884,6 +1888,16 @@ impl Canvas2DState {
                         painter.add(egui::Shape::line(
                             screen_pts,
                             Stroke::new(1.3_f32, line_col),
+                        ));
+                    }
+                }
+                for hole in shape_holes_grid(&obj.kind) {
+                    if hole.len() >= 3 {
+                        let hole_scr: Vec<Pos2> =
+                            hole.iter().map(|&p| self.grid_to_screen(p, rect)).collect();
+                        painter.add(egui::Shape::closed_line(
+                            hole_scr,
+                            Stroke::new(1.1_f32, line_col),
                         ));
                     }
                 }
@@ -1938,8 +1952,27 @@ impl Canvas2DState {
                 if closed_r && pts_grid.len() >= 3 {
                     let mut outer_mm: Vec<Vec2> = pts_grid.iter().map(|&p| p * sq_mm).collect();
                     ensure_ccw(&mut outer_mm);
+                    let holes_cw_mm: Vec<Vec<Vec2>> = shape_holes_mm(&obj.kind, sq_mm)
+                        .into_iter()
+                        .filter_map(|mut h| {
+                            if h.len() >= 3 {
+                                ensure_ccw(&mut h);
+                                h.reverse();
+                                Some(h)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
                     let rock_region_fill = Color32::from_rgba_unmultiplied(125, 132, 142, 38);
-                    self.paint_footprint_fill(painter, rect, &outer_mm, &[], sq_mm, rock_region_fill);
+                    self.paint_footprint_fill(
+                        painter,
+                        rect,
+                        &outer_mm,
+                        &holes_cw_mm,
+                        sq_mm,
+                        rock_region_fill,
+                    );
                 }
 
                 let wall_margin_mm = 0.45
@@ -2065,6 +2098,16 @@ impl Canvas2DState {
                         painter.add(egui::Shape::closed_line(screen_pts, Stroke::new(width, line_col)));
                     } else {
                         painter.add(egui::Shape::line(screen_pts, Stroke::new(width, line_col)));
+                    }
+                }
+                for hole in shape_holes_grid(&obj.kind) {
+                    if hole.len() >= 3 {
+                        let hole_scr: Vec<Pos2> =
+                            hole.iter().map(|&p| self.grid_to_screen(p, rect)).collect();
+                        painter.add(egui::Shape::closed_line(
+                            hole_scr,
+                            Stroke::new((width * 0.85).max(1.2), line_col),
+                        ));
                     }
                 }
             }
@@ -2854,6 +2897,7 @@ impl Canvas2DState {
             ShapeKind::Polygon {
                 points,
                 regular_info,
+                ..
             } => {
                 let corners: Vec<Vec2> = if let Some(info) = regular_info {
                     info.compute_points()

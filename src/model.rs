@@ -622,6 +622,9 @@ pub enum ShapeKind {
     },
     Polygon {
         points: Vec<[f32; 2]>,
+        #[serde(default)]
+        holes: Vec<Vec<[f32; 2]>>,
+        #[serde(default)]
         regular_info: Option<RegularPolyInfo>,
     },
 }
@@ -1270,6 +1273,11 @@ impl VectorObject {
     }
 
     pub fn supports_roof(&self) -> bool {
+        if let ShapeKind::Polygon { holes, .. } = &self.kind {
+            if !holes.is_empty() {
+                return false;
+            }
+        }
         self.kind.is_enclosed()
     }
 
@@ -1543,9 +1551,12 @@ impl SceneConfig {
         }
     }
 
+    pub fn is_object_on_active_floors(&self, obj: &VectorObject) -> bool {
+        obj.floor_level == 0 || (self.floors.enabled && obj.floor_level < self.floors.count)
+    }
+
     pub fn is_object_active_in_scene(&self, obj: &VectorObject) -> bool {
-        obj.visible
-            && (obj.floor_level == 0 || (self.floors.enabled && obj.floor_level < self.floors.count))
+        obj.visible && self.is_object_on_active_floors(obj)
     }
 
     pub fn object_reaches_floor(&self, obj: &VectorObject, target_floor: u32) -> bool {

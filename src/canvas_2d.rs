@@ -9,7 +9,7 @@ use lyon_tessellation::{
 use crate::geometry_2d::{
     build_floor_footprints_for_scene_mm, build_shape_footprints_with_thickness,
     collect_wall_priority_footprints, compute_polygon_apex_2d, compute_rock_placements, ensure_ccw,
-    hit_test_object, object_bounds_grid, object_column_vertices_grid,
+    hit_test_object, object_bounds_grid, object_column_vertices_grid, point_in_polygon,
     project_point_onto_centerline, rdp_simplify, rect_corners_grid, rect_roof_frame_mm,
     rotate_shape_from_snapshot, sample_centerline_at_t, sample_closed_loop_evenly,
     shape_centerline_points_grid, shape_holes_grid, shape_holes_mm, snap_point,
@@ -18,8 +18,8 @@ use crate::geometry_2d::{
 use crate::model::{
     ColumnMaterial, ColumnShape, ConnectorMaterial, DoorFrameStyle, DrawTool, FillMode,
     FloorConfig, FloorTexture, PolygonToolMode, PresetTexture, RectRoofStyle, RegularPolyInfo,
-    RoofTexture, SceneConfig, ShapeKind, VectorObject, WallColumn, WallDoor, WallWindow,
-    WindowFrameStyle, WindowShape,
+    RoofTexture, SceneConfig, ShapeKind, VectorObject, WallColumn, WallDoor, WallPinHole,
+    WallWindow, WindowFrameStyle, WindowShape,
 };
 use crate::theme::UiTheme;
 
@@ -35,6 +35,12 @@ pub struct ColumnToolParams {
     pub shape: ColumnShape,
     pub material: ColumnMaterial,
     pub size_mm: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PinHoleToolParams {
+    pub diameter_mm: f32,
+    pub depth_mm: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +80,11 @@ enum DragOperation {
     MoveWindow {
         obj_id: u64,
         window_id: u64,
+        undo_pushed: bool,
+    },
+    MovePinHole {
+        obj_id: u64,
+        pin_id: u64,
         undo_pushed: bool,
     },
     ResizeRectCorner {
@@ -179,6 +190,7 @@ impl Canvas2DState {
         door_width_squares: f32,
         window_params: WindowToolParams,
         column_params: ColumnToolParams,
+        pin_hole_params: PinHoleToolParams,
         connector_params: ConnectorToolParams,
         ui_theme: UiTheme,
         selected_ids: &mut Vec<u64>,
@@ -388,6 +400,21 @@ impl Canvas2DState {
                         action = a;
                     }
                 }
+                DrawTool::PinHole => {
+                    let a = self.handle_pin_hole_tool(
+                        &response,
+                        rect,
+                        p_screen,
+                        w_raw,
+                        pin_hole_params,
+                        scene,
+                        selected_ids,
+                        undo_snapshot_cb,
+                    );
+                    if !matches!(a, Canvas2DAction::None) {
+                        action = a;
+                    }
+                }
                 DrawTool::Stairs | DrawTool::Ladder => {
                     let a = self.handle_connector_tool(
                         &response,
@@ -418,6 +445,7 @@ impl Canvas2DState {
             door_width_squares,
             window_params.width_squares,
             column_params,
+            pin_hole_params,
             connector_params,
             pointer_pos,
             world_snapped,
@@ -643,6 +671,37 @@ impl Canvas2DState {
                                     obj.windows.iter_mut().find(|w| w.id == *window_id)
                                 {
                                     w.t = new_t;
+                                }
+                            }
+                            action = Canvas2DAction::SceneModified { status: None };
+                        }
+                    }
+                    DragOperation::MovePinHole {
+                        obj_id,
+                        pin_id,
+                        undo_pushed,
+                    } => {
+                        let snap_inc = scene.grid.snap_increment;
+                        let update = scene
+                            .objects
+                            .iter()
+                            .find(|o| o.id == *obj_id)
+                            .and_then(|obj| {
+                                let cur_t = obj.pin_holes.iter().find(|p| p.id == *pin_id)?.t;
+                                let (new_t, _, _, _) =
+                                    project_point_onto_centerline(w_raw, &obj.kind, snap_inc)?;
+                                ((cur_t - new_t).abs() > 1e-5).then_some(new_t)
+                            });
+                        if let Some(new_t) = update {
+                            if !*undo_pushed {
+                                undo_snapshot_cb(scene);
+                                *undo_pushed = true;
+                            }
+                            if let Some(obj) = scene.objects.iter_mut().find(|o| o.id == *obj_id) {
+                                if let Some(p) =
+                                    obj.pin_holes.iter_mut().find(|p| p.id == *pin_id)
+                                {
+                                    p.t = new_t;
                                 }
                             }
                             action = Canvas2DAction::SceneModified { status: None };
@@ -933,7 +992,7 @@ impl Canvas2DState {
                 });
             }
         }
-        if obj.supports_doors() && (!obj.doors.is_empty() || !obj.windows.is_empty()) {
+        if obj.supports_doors() && !obj.doors.is_empty() {
             let (pts, closed, _) = shape_centerline_points_grid(&obj.kind);
             for d in &obj.doors {
                 if let Some((pos, _)) = sample_centerline_at_t(&pts, closed, d.t) {
@@ -946,12 +1005,29 @@ impl Canvas2DState {
                     }
                 }
             }
+        }
+        if obj.supports_windows() && !obj.windows.is_empty() {
+            let (pts, closed, _) = shape_centerline_points_grid(&obj.kind);
             for w in &obj.windows {
                 if let Some((pos, _)) = sample_centerline_at_t(&pts, closed, w.t) {
                     if self.grid_to_screen(pos, rect).distance(p_screen) <= hit_r {
                         return Some(DragOperation::MoveWindow {
                             obj_id: obj.id,
                             window_id: w.id,
+                            undo_pushed: false,
+                        });
+                    }
+                }
+            }
+        }
+        if obj.supports_pin_holes() && !obj.pin_holes.is_empty() {
+            let (pts, closed, _) = shape_centerline_points_grid(&obj.kind);
+            for pin in &obj.pin_holes {
+                if let Some((pos, _)) = sample_centerline_at_t(&pts, closed, pin.t) {
+                    if self.grid_to_screen(pos, rect).distance(p_screen) <= hit_r {
+                        return Some(DragOperation::MovePinHole {
+                            obj_id: obj.id,
+                            pin_id: pin.id,
                             undo_pushed: false,
                         });
                     }
@@ -1467,18 +1543,24 @@ impl Canvas2DState {
         Canvas2DAction::None
     }
 
-    fn find_nearest_door_wall_hit(
+    fn find_nearest_opening_wall_hit(
         &self,
         w_raw: Vec2,
         scene: &SceneConfig,
+        for_windows: bool,
     ) -> Option<(usize, f32, Vec2, Vec2)> {
         let active_floor = scene.effective_active_floor();
         let tol = (18.0 / self.px_per_sq).max(0.32);
         let mut best: Option<(usize, f32, Vec2, Vec2, f32)> = None;
         for (idx, obj) in scene.objects.iter().enumerate().rev() {
+            let supported = if for_windows {
+                obj.supports_windows()
+            } else {
+                obj.supports_doors()
+            };
             if !scene.is_object_active_in_scene(obj)
                 || obj.floor_level != active_floor
-                || !obj.supports_doors()
+                || !supported
             {
                 continue;
             }
@@ -1491,6 +1573,22 @@ impl Canvas2DState {
             }
         }
         best.map(|(idx, t, pos, tan, _)| (idx, t, pos, tan))
+    }
+
+    fn find_nearest_door_wall_hit(
+        &self,
+        w_raw: Vec2,
+        scene: &SceneConfig,
+    ) -> Option<(usize, f32, Vec2, Vec2)> {
+        self.find_nearest_opening_wall_hit(w_raw, scene, false)
+    }
+
+    fn find_nearest_window_wall_hit(
+        &self,
+        w_raw: Vec2,
+        scene: &SceneConfig,
+    ) -> Option<(usize, f32, Vec2, Vec2)> {
+        self.find_nearest_opening_wall_hit(w_raw, scene, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1594,7 +1692,7 @@ impl Canvas2DState {
             for (oi, obj) in scene.objects.iter().enumerate().rev() {
                 if !scene.is_object_active_in_scene(obj)
                     || obj.floor_level != active_floor
-                    || !obj.supports_doors()
+                    || !obj.supports_windows()
                     || obj.windows.is_empty()
                 {
                     continue;
@@ -1621,23 +1719,43 @@ impl Canvas2DState {
         }
 
         if response.clicked_by(egui::PointerButton::Primary) {
-            if let Some((idx, t, _, _)) = self.find_nearest_door_wall_hit(w_raw, scene) {
+            if let Some((idx, t, _, _)) = self.find_nearest_window_wall_hit(w_raw, scene) {
                 undo_snapshot_cb(scene);
                 let win_id = scene.alloc_id();
                 let obj_id = scene.objects[idx].id;
                 let obj_name = scene.objects[idx].name.clone();
+                let is_roof = scene.objects[idx].is_roof();
+                let (win_h, win_sill) = if is_roof {
+                    let eave = scene.objects[idx].roof.eave_height_mm.max(0.8);
+                    let roof_h = scene.objects[idx].roof.roof_height_mm.clamp(2.0, 120.0);
+                    let total_h = eave + roof_h;
+                    let sill = params
+                        .sill_height_mm
+                        .min((eave + roof_h * 0.22).max(2.0))
+                        .clamp(2.0, 60.0);
+                    let max_h = (total_h - sill - 5.0).max(4.0);
+                    let h = params.height_mm.min(max_h).clamp(4.0, 60.0);
+                    (h, sill)
+                } else {
+                    (
+                        params.height_mm.clamp(4.0, 60.0),
+                        params.sill_height_mm.clamp(2.0, 60.0),
+                    )
+                };
                 scene.objects[idx].windows.push(WallWindow::new(
                     win_id,
                     t,
                     params.width_squares.clamp(0.25, 4.0),
-                    params.height_mm.clamp(4.0, 60.0),
-                    params.sill_height_mm.clamp(2.0, 60.0),
+                    win_h,
+                    win_sill,
                 ));
                 *selected_ids = vec![obj_id];
+                let kind_word = if is_roof { "dormer window" } else { "window" };
                 return Canvas2DAction::SceneModified {
                     status: Some(format!(
-                        "Added {:.2}\" window to '{}'.",
+                        "Added {:.2}\" {} to '{}'.",
                         params.width_squares * scene.grid.square_size_in,
+                        kind_word,
                         obj_name
                     )),
                 };
@@ -1646,11 +1764,11 @@ impl Canvas2DState {
                 if scene.objects.iter().any(|o| {
                     scene.is_object_active_in_scene(o)
                         && o.floor_level == active_floor
-                        && !o.supports_doors()
+                        && !o.supports_windows()
                         && hit_test_object(w_raw, o, tol_hit)
                 }) {
                     return Canvas2DAction::Status(
-                        "Windows only apply to non-filled (open or Hollow) walls.".into(),
+                        "Windows only apply to open walls, Hollow shapes, and Roofs.".into(),
                     );
                 }
             }
@@ -1770,6 +1888,165 @@ impl Canvas2DState {
                             vi + 1
                         )),
                     };
+                }
+            }
+        }
+
+        Canvas2DAction::None
+    }
+
+    fn find_nearest_pin_hole_wall_hit(
+        &self,
+        p_screen: Pos2,
+        w_raw: Vec2,
+        rect: Rect,
+        scene: &SceneConfig,
+    ) -> Option<(usize, f32, Vec2, bool)> {
+        let active_floor = scene.effective_active_floor();
+        let tol = (18.0 / self.px_per_sq).max(0.32);
+        let mut best: Option<(usize, f32, Vec2, bool, f32)> = None;
+        for (idx, obj) in scene.objects.iter().enumerate().rev() {
+            if !scene.is_object_active_in_scene(obj)
+                || obj.floor_level != active_floor
+                || !obj.supports_pin_holes()
+            {
+                continue;
+            }
+            let mut probe = w_raw;
+            if scene.grid.snap_increment > 0.0 {
+                let mut snapped_vtx = false;
+                for (vpos, _) in object_column_vertices_grid(&obj.kind) {
+                    if self.grid_to_screen(vpos, rect).distance(p_screen) <= 10.0 {
+                        probe = vpos;
+                        snapped_vtx = true;
+                        break;
+                    }
+                }
+                if !snapped_vtx {
+                    probe = snap_point(w_raw, scene.grid.snap_increment);
+                }
+            }
+            if let Some((t, pos, _, proj_dist)) =
+                project_point_onto_centerline(probe, &obj.kind, scene.grid.snap_increment)
+            {
+                let pointer_dist = w_raw.distance(pos);
+                if (proj_dist <= tol || pointer_dist <= tol * 1.4)
+                    && best.as_ref().map_or(true, |b| pointer_dist < b.4)
+                {
+                    let eligible = obj.pin_holes_top_eligible(scene);
+                    best = Some((idx, t, pos, eligible, pointer_dist));
+                }
+            }
+        }
+        best.map(|(idx, t, pos, eligible, _)| (idx, t, pos, eligible))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_pin_hole_tool(
+        &mut self,
+        response: &egui::Response,
+        rect: Rect,
+        p_screen: Pos2,
+        w_raw: Vec2,
+        params: PinHoleToolParams,
+        scene: &mut SceneConfig,
+        selected_ids: &mut Vec<u64>,
+        undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
+    ) -> Canvas2DAction {
+        let active_floor = scene.effective_active_floor();
+        if response.secondary_clicked() {
+            let mut hit_pin: Option<(usize, usize)> = None;
+            let mut best_px = f32::MAX;
+            for (oi, obj) in scene.objects.iter().enumerate().rev() {
+                if !scene.is_object_active_in_scene(obj)
+                    || obj.floor_level != active_floor
+                    || !obj.supports_pin_holes()
+                    || obj.pin_holes.is_empty()
+                {
+                    continue;
+                }
+                let (pts, closed, _) = shape_centerline_points_grid(&obj.kind);
+                for (pi, pin) in obj.pin_holes.iter().enumerate() {
+                    if let Some((pos, _)) = sample_centerline_at_t(&pts, closed, pin.t) {
+                        let d_px = self.grid_to_screen(pos, rect).distance(p_screen);
+                        if d_px <= 14.0 && d_px < best_px {
+                            best_px = d_px;
+                            hit_pin = Some((oi, pi));
+                        }
+                    }
+                }
+            }
+            if let Some((oi, pi)) = hit_pin {
+                undo_snapshot_cb(scene);
+                scene.objects[oi].pin_holes.remove(pi);
+                return Canvas2DAction::SceneModified {
+                    status: Some("Removed alignment pin hole.".into()),
+                };
+            }
+        }
+
+        if response.clicked_by(egui::PointerButton::Primary) {
+            if let Some((idx, t, pos_g, eligible)) =
+                self.find_nearest_pin_hole_wall_hit(p_screen, w_raw, rect, scene)
+            {
+                let sq_mm = scene.grid.square_size_mm().max(1.0);
+                let dia = params.diameter_mm.clamp(0.8, 12.0);
+                let depth = params.depth_mm.clamp(0.5, 25.0);
+                let min_sep_mm = dia + 0.5;
+                let (pts, closed, _) = shape_centerline_points_grid(&scene.objects[idx].kind);
+                let existing_idx = scene.objects[idx].pin_holes.iter().position(|pin| {
+                    sample_centerline_at_t(&pts, closed, pin.t)
+                        .is_some_and(|(ep, _)| ep.distance(pos_g) * sq_mm < min_sep_mm)
+                });
+                undo_snapshot_cb(scene);
+                let obj_id = scene.objects[idx].id;
+                let obj_name = scene.objects[idx].name.clone();
+                if let Some(ei) = existing_idx {
+                    let pin = &mut scene.objects[idx].pin_holes[ei];
+                    pin.t = t;
+                    pin.diameter_mm = dia;
+                    pin.depth_mm = depth;
+                    *selected_ids = vec![obj_id];
+                    let note = if eligible {
+                        ""
+                    } else {
+                        " (currently suppressed: requires Flat untextured top)"
+                    };
+                    return Canvas2DAction::SceneModified {
+                        status: Some(format!(
+                            "Updated alignment pin on '{}' to Ø{:.1} × {:.1} mm{note}.",
+                            obj_name, dia, depth
+                        )),
+                    };
+                } else {
+                    let pin_id = scene.alloc_id();
+                    scene.objects[idx]
+                        .pin_holes
+                        .push(WallPinHole::new(pin_id, t, dia, depth));
+                    *selected_ids = vec![obj_id];
+                    let note = if eligible {
+                        ""
+                    } else {
+                        " (currently suppressed: requires Flat untextured top)"
+                    };
+                    return Canvas2DAction::SceneModified {
+                        status: Some(format!(
+                            "Added Ø{:.1} × {:.1} mm alignment pin to '{}'{note}.",
+                            dia, depth, obj_name
+                        )),
+                    };
+                }
+            } else {
+                let tol_hit = (12.0 / self.px_per_sq).max(0.18);
+                if scene.objects.iter().any(|o| {
+                    scene.is_object_active_in_scene(o)
+                        && o.floor_level == active_floor
+                        && !o.supports_pin_holes()
+                        && hit_test_object(w_raw, o, tol_hit)
+                }) {
+                    return Canvas2DAction::Status(
+                        "Alignment pin holes apply to open walls and Hollow shapes.".into(),
+                    );
                 }
             }
         }
@@ -2091,6 +2368,17 @@ impl Canvas2DState {
                 if obj.supports_columns() && !obj.columns.is_empty() {
                     self.draw_object_columns_2d(painter, rect, obj, sq_mm, false, alpha);
                 }
+                if obj.pin_holes_top_eligible(scene) && !obj.pin_holes.is_empty() {
+                    self.draw_object_pin_holes_2d(
+                        painter,
+                        rect,
+                        obj,
+                        sq_mm,
+                        true,
+                        false,
+                        (alpha + 0.35).min(0.85),
+                    );
+                }
             }
         }
 
@@ -2307,10 +2595,16 @@ impl Canvas2DState {
                     pal.line_straight
                 };
                 let width = if is_sel { 2.4_f32 } else { 1.8_f32 };
-                if obj.supports_doors() && (!obj.doors.is_empty() || !obj.windows.is_empty()) {
-                    let mut openings: Vec<(f32, f32)> =
-                        obj.doors.iter().map(|d| (d.t, d.width_squares)).collect();
-                    openings.extend(obj.windows.iter().map(|w| (w.t, w.width_squares)));
+                let has_doors = obj.supports_doors() && !obj.doors.is_empty();
+                let has_wins = obj.supports_windows() && !obj.windows.is_empty();
+                if has_doors || has_wins {
+                    let mut openings: Vec<(f32, f32)> = Vec::new();
+                    if has_doors {
+                        openings.extend(obj.doors.iter().map(|d| (d.t, d.width_squares)));
+                    }
+                    if has_wins {
+                        openings.extend(obj.windows.iter().map(|w| (w.t, w.width_squares)));
+                    }
                     let split = split_centerline_by_openings(&pts, closed, &openings, 1.0);
                     for seg in split {
                         if seg.len() >= 2 {
@@ -2372,8 +2666,13 @@ impl Canvas2DState {
             }
 
             // 2c. Draw placed windows (glass double-line + frame ticks + center handle)
-            if obj.supports_doors() && !obj.windows.is_empty() && pts.len() >= 2 {
-                let thickness_grid = eff_thick_mm / sq_mm;
+            if obj.supports_windows() && !obj.windows.is_empty() && pts.len() >= 2 {
+                let win_thick_mm = if obj.is_roof() {
+                    obj.roof.wall_thickness_mm.max(1.2)
+                } else {
+                    eff_thick_mm
+                };
+                let thickness_grid = win_thick_mm / sq_mm;
                 let tick_half_px = (thickness_grid * 0.5 * self.px_per_sq + 3.0).max(6.0);
                 let win_col = if is_sel {
                     Color32::from_rgb(130, 232, 255)
@@ -2384,6 +2683,46 @@ impl Canvas2DState {
                 let show_win_tag = is_sel && (show_handles || tool == DrawTool::Window);
                 for (wi, w) in obj.windows.iter().enumerate() {
                     if let Some((pos, tan)) = sample_centerline_at_t(&pts, closed, w.t) {
+                        if obj.is_roof() {
+                            let perp_l = Vec2::new(-tan.y, tan.x);
+                            let inward = if point_in_polygon(pos + perp_l * 0.05, &pts) {
+                                perp_l
+                            } else {
+                                -perp_l
+                            };
+                            let half_w = w.width_squares * 0.5;
+                            let depth_sq = (w.width_squares * 0.65).clamp(0.35, 1.1);
+                            let a_g = pos - tan * half_w;
+                            let b_g = pos + tan * half_w;
+                            let a_in = a_g + inward * depth_sq;
+                            let b_in = b_g + inward * depth_sq;
+                            let c_in = pos + inward * depth_sq;
+                            let dormer_stroke = Stroke::new(
+                                1.3_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    win_col.r(),
+                                    win_col.g(),
+                                    win_col.b(),
+                                    170,
+                                ),
+                            );
+                            painter.line_segment(
+                                [self.grid_to_screen(a_g, rect), self.grid_to_screen(a_in, rect)],
+                                dormer_stroke,
+                            );
+                            painter.line_segment(
+                                [self.grid_to_screen(b_g, rect), self.grid_to_screen(b_in, rect)],
+                                dormer_stroke,
+                            );
+                            painter.line_segment(
+                                [self.grid_to_screen(a_in, rect), self.grid_to_screen(b_in, rect)],
+                                dormer_stroke,
+                            );
+                            painter.line_segment(
+                                [self.grid_to_screen(pos, rect), self.grid_to_screen(c_in, rect)],
+                                dormer_stroke,
+                            );
+                        }
                         let tag_str = show_win_tag.then(|| format!("W{}", wi + 1));
                         self.draw_window_marker(
                             painter,
@@ -2405,6 +2744,20 @@ impl Canvas2DState {
             // 2d. Draw placed wall vertex columns
             if obj.supports_columns() && !obj.columns.is_empty() {
                 self.draw_object_columns_2d(painter, rect, obj, sq_mm, is_sel, 1.0);
+            }
+
+            // 2d2. Draw alignment pin holes along wall midlines
+            if obj.supports_pin_holes() && !obj.pin_holes.is_empty() {
+                let top_eligible = obj.pin_holes_top_eligible(scene);
+                self.draw_object_pin_holes_2d(
+                    painter,
+                    rect,
+                    obj,
+                    sq_mm,
+                    top_eligible,
+                    is_sel,
+                    1.0,
+                );
             }
 
             // 2e. Highlight clickable column vertex targets when Column tool is active
@@ -2837,6 +3190,7 @@ impl Canvas2DState {
         door_width_squares: f32,
         window_width_squares: f32,
         column_params: ColumnToolParams,
+        pin_hole_params: PinHoleToolParams,
         connector_params: ConnectorToolParams,
         pointer_pos: Option<Pos2>,
         world_snapped: Option<Vec2>,
@@ -2990,10 +3344,15 @@ impl Canvas2DState {
             }
         } else if tool == DrawTool::Window {
             if let Some(w_raw) = world_raw {
-                if let Some((_, _, pos, tan)) = self.find_nearest_door_wall_hit(w_raw, scene) {
+                if let Some((idx, _, pos, tan)) = self.find_nearest_window_wall_hit(w_raw, scene) {
                     let sq_mm = scene.grid.square_size_mm().max(1.0);
+                    let preview_t = if scene.objects[idx].is_roof() {
+                        scene.objects[idx].roof.wall_thickness_mm.max(1.2)
+                    } else {
+                        scene.objects[idx].effective_thickness_mm(scene)
+                    };
                     let tick_half_px =
-                        ((scene.wall.thickness_mm / sq_mm) * 0.5 * self.px_per_sq + 3.0).max(6.0);
+                        ((preview_t / sq_mm) * 0.5 * self.px_per_sq + 3.0).max(6.0);
                     self.draw_window_marker(
                         painter,
                         rect,
@@ -3008,8 +3367,14 @@ impl Canvas2DState {
                         None,
                     );
                     cursor_snapped = Some(pos);
+                    let noun = if scene.objects[idx].is_roof() {
+                        "Dormer Window"
+                    } else {
+                        "Window"
+                    };
                     measure_label = Some(format!(
-                        "Window {:.2}\" ({:.1} mm)",
+                        "{} {:.2}\" ({:.1} mm)",
+                        noun,
                         window_width_squares * sq_in,
                         window_width_squares * sq_mm
                     ));
@@ -3040,6 +3405,34 @@ impl Canvas2DState {
                         column_params.shape.label(),
                         column_params.size_mm
                     ));
+                }
+            }
+        } else if tool == DrawTool::PinHole {
+            if let (Some(p_screen), Some(w_raw)) = (pointer_pos, world_raw) {
+                if let Some((_, _, pos, eligible)) =
+                    self.find_nearest_pin_hole_wall_hit(p_screen, w_raw, rect, scene)
+                {
+                    let sq_mm = scene.grid.square_size_mm().max(1.0);
+                    self.draw_single_pin_hole_2d(
+                        painter,
+                        rect,
+                        pos,
+                        pin_hole_params.diameter_mm,
+                        sq_mm,
+                        eligible,
+                        true,
+                        0.9,
+                        None,
+                    );
+                    cursor_snapped = Some(pos);
+                    measure_label = Some(if eligible {
+                        format!(
+                            "Pin Hole: Ø{:.1} × {:.1} mm",
+                            pin_hole_params.diameter_mm, pin_hole_params.depth_mm
+                        )
+                    } else {
+                        "Pin Hole suppressed (Flat untextured top required)".into()
+                    });
                 }
             }
         } else if tool == DrawTool::Stairs || tool == DrawTool::Ladder {
@@ -3483,6 +3876,109 @@ impl Canvas2DState {
                     Stroke::new(0.9_f32, scale_alpha(Color32::from_rgba_unmultiplied(30, 34, 42, 135), alpha)),
                 ));
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_object_pin_holes_2d(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        obj: &VectorObject,
+        sq_mm: f32,
+        eligible: bool,
+        is_sel: bool,
+        alpha: f32,
+    ) {
+        let (pts, closed, _) = shape_centerline_points_grid(&obj.kind);
+        for (pi, pin) in obj.pin_holes.iter().enumerate() {
+            if let Some((pos, _)) = sample_centerline_at_t(&pts, closed, pin.t) {
+                let tag = is_sel.then(|| format!("P{}", pi + 1));
+                self.draw_single_pin_hole_2d(
+                    painter,
+                    rect,
+                    pos,
+                    pin.diameter_mm,
+                    sq_mm,
+                    eligible,
+                    is_sel,
+                    alpha,
+                    tag.as_deref(),
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_single_pin_hole_2d(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        pos_g: Vec2,
+        diameter_mm: f32,
+        sq_mm: f32,
+        eligible: bool,
+        highlighted: bool,
+        alpha: f32,
+        tag: Option<&str>,
+    ) {
+        let center_scr = self.grid_to_screen(pos_g, rect);
+        let r_px = ((diameter_mm * 0.5 / sq_mm) * self.px_per_sq).clamp(3.8, 18.0);
+        let (fill, ring_col) = if eligible {
+            (
+                scale_alpha(Color32::from_rgba_unmultiplied(16, 26, 36, 210), alpha),
+                if highlighted {
+                    scale_alpha(Color32::from_rgb(120, 245, 255), alpha)
+                } else {
+                    scale_alpha(Color32::from_rgb(64, 210, 232), alpha)
+                },
+            )
+        } else {
+            (
+                scale_alpha(Color32::from_rgba_unmultiplied(46, 34, 20, 175), alpha),
+                scale_alpha(Color32::from_rgb(232, 168, 72), alpha),
+            )
+        };
+        painter.circle(
+            center_scr,
+            r_px,
+            fill,
+            Stroke::new(if highlighted { 1.8_f32 } else { 1.4_f32 }, ring_col),
+        );
+        if eligible {
+            let cross = (r_px * 0.55).max(2.0);
+            painter.line_segment(
+                [
+                    Pos2::new(center_scr.x - cross, center_scr.y),
+                    Pos2::new(center_scr.x + cross, center_scr.y),
+                ],
+                Stroke::new(1.0_f32, ring_col),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center_scr.x, center_scr.y - cross),
+                    Pos2::new(center_scr.x, center_scr.y + cross),
+                ],
+                Stroke::new(1.0_f32, ring_col),
+            );
+        } else {
+            let d = (r_px * 0.7).max(2.5);
+            painter.line_segment(
+                [
+                    Pos2::new(center_scr.x - d, center_scr.y - d),
+                    Pos2::new(center_scr.x + d, center_scr.y + d),
+                ],
+                Stroke::new(1.2_f32, ring_col),
+            );
+        }
+        if let Some(t) = tag {
+            painter.text(
+                Pos2::new(center_scr.x, center_scr.y - r_px - 3.0),
+                Align2::CENTER_BOTTOM,
+                t,
+                FontId::proportional(10.0),
+                ring_col,
+            );
         }
     }
 }

@@ -12,9 +12,10 @@ use crate::geometry_2d::{
     build_shape_footprints_with_thickness, build_window_spans_with_thickness,
     clean_consecutive_dups, collect_wall_priority_footprints, compute_door_jambs_mm,
     compute_polygon_apex_2d, compute_rock_placements, dist_point_to_segment, ensure_ccw,
-    object_column_vertices_mm, point_in_polygon, rect_roof_frame_mm, sample_closed_loop_evenly,
-    shape_centerline_points_mm, signed_area, untangle_self_intersections, Footprint2D,
-    RockPlacement,
+    loop_self_intersects, min_dist_to_loop, object_column_vertices_mm, offset_closed_loop,
+    point_in_polygon, rect_roof_frame_mm, sample_centerline_at_t, sample_closed_loop_evenly,
+    segments_properly_intersect, shape_centerline_points_mm, signed_area,
+    untangle_self_intersections, Footprint2D, RockPlacement,
 };
 use crate::heightmap::Heightmap;
 use crate::model::{
@@ -102,6 +103,312 @@ pub fn build_floor_mesh(
     build_filtered_scene_mesh(scene, heightmap, Some(floor_level), ground_to_zero)
 }
 
+const PIN_HOLE_SEGMENTS: usize = 16;
+
+#[derive(Debug, Clone, Copy)]
+struct ResolvedPinHole {
+    center_mm: Vec2,
+    radius_mm: f32,
+    depth_mm: f32,
+}
+
+fn is_top_flat_untextured(
+    top_style: TopStyle,
+    eff_tex: &TextureConfig,
+    eff_hm: Option<&Heightmap>,
+) -> bool {
+    if top_style != TopStyle::Flat {
+        return false;
+    }
+    let has_base_hm = eff_hm.is_some() && eff_tex.relief_depth_mm > 0.01;
+    let apply_tex =
+        eff_tex.texture_top && (has_base_hm || eff_tex.has_grime_effect(has_base_hm));
+    !apply_tex
+}
+
+fn pin_circle_cw(center: Vec2, radius: f32) -> Vec<Vec2> {
+    (0..PIN_HOLE_SEGMENTS)
+        .map(|i| {
+            let ang = -(i as f32) * (std::f32::consts::TAU / PIN_HOLE_SEGMENTS as f32);
+            center + Vec2::new(ang.cos() * radius, ang.sin() * radius)
+        })
+        .collect()
+}
+
+fn filter_cap_pin_holes(
+    pins: &[ResolvedPinHole],
+    fp: &Footprint2D,
+    max_depth_mm: f32,
+    clearance_mm: f32,
+) -> Vec<ResolvedPinHole> {
+    if pins.is_empty() || max_depth_mm < 0.5 {
+        return Vec::new();
+    }
+    let mut accepted: Vec<ResolvedPinHole> = Vec::new();
+    for &pin in pins {
+        if pin.depth_mm > max_depth_mm || pin.depth_mm < 0.5 || pin.radius_mm < 0.35 {
+            continue;
+        }
+        if !point_in_footprint(pin.center_mm, fp)
+            || min_dist_to_fp(pin.center_mm, fp) < pin.radius_mm + clearance_mm
+        {
+            continue;
+        }
+        if accepted.iter().any(|prev| {
+            pin.center_mm.distance(prev.center_mm) < pin.radius_mm + prev.radius_mm + 0.50
+        }) {
+            continue;
+        }
+        accepted.push(pin);
+    }
+    accepted
+}
+
+fn resolve_object_top_pin_holes(
+    obj: &VectorObject,
+    scene: &SceneConfig,
+    eff_hm: Option<&Heightmap>,
+) -> Vec<ResolvedPinHole> {
+    if !obj.supports_pin_holes() || obj.pin_holes.is_empty() {
+        return Vec::new();
+    }
+    let top_style = obj.effective_top_config(scene).0;
+    let eff_tex = obj.effective_texture_config(scene);
+    if !is_top_flat_untextured(top_style, &eff_tex, eff_hm) {
+        return Vec::new();
+    }
+    let sq_mm = scene.grid.square_size_mm().max(1.0);
+    let (pts, closed, _) = shape_centerline_points_mm(&obj.kind, sq_mm);
+    if pts.len() < 2 {
+        return Vec::new();
+    }
+    obj.pin_holes
+        .iter()
+        .filter_map(|ph| {
+            let (center_mm, _) = sample_centerline_at_t(&pts, closed, ph.t)?;
+            Some(ResolvedPinHole {
+                center_mm,
+                radius_mm: ph.diameter_mm.clamp(0.8, 12.0) * 0.5,
+                depth_mm: ph.depth_mm.clamp(0.5, 25.0),
+            })
+        })
+        .collect()
+}
+
+fn collect_scene_underside_pin_holes(
+    scene: &SceneConfig,
+    global_hm: Option<&Heightmap>,
+    wall_hm_cache: &mut HashMap<(PresetTexture, i32, bool, u32), Heightmap>,
+) -> Vec<(u32, f32, ResolvedPinHole)> {
+    let mut out = Vec::new();
+    for obj in &scene.objects {
+        if !scene.is_object_active_in_scene(obj)
+            || !obj.supports_pin_holes()
+            || obj.pin_holes.is_empty()
+        {
+            continue;
+        }
+        let eff_tex = obj.effective_texture_config(scene);
+        let eff_hm = resolve_object_heightmap(&eff_tex, &scene.texture, global_hm, wall_hm_cache);
+        let candidates = resolve_object_top_pin_holes(obj, scene, eff_hm);
+        if candidates.is_empty() {
+            continue;
+        }
+        let wall_full_h = obj.effective_height_mm(scene).max(1.0);
+        let wall_t = obj.effective_thickness_mm(scene).max(0.5);
+        let top_base_z = scene.floor_base_z_mm(obj.floor_level) + wall_full_h;
+
+        let mut accepted_for_obj: Vec<ResolvedPinHole> = Vec::new();
+        let footprints = build_shape_footprints_with_thickness(obj, &scene.grid, wall_t);
+        for fp in &footprints {
+            for pin in filter_cap_pin_holes(&candidates, fp, wall_full_h - 0.8, 0.30) {
+                if !accepted_for_obj.iter().any(|p| {
+                    p.center_mm.distance(pin.center_mm) < p.radius_mm + pin.radius_mm + 0.50
+                }) {
+                    accepted_for_obj.push(pin);
+                }
+            }
+        }
+        let win_spans = build_window_spans_with_thickness(obj, &scene.grid, wall_t);
+        for ws in &win_spans {
+            let win = &obj.windows[ws.window_idx];
+            let (_sill_z, head_z) = window_vertical_bounds(win.sill_height_mm, win.height_mm, wall_full_h);
+            if wall_full_h - head_z >= 1.2 {
+                let z_top_header = (wall_full_h - 0.03).max(head_z + 0.8);
+                let header_max_depth = z_top_header - head_z - 0.8;
+                for pin in filter_cap_pin_holes(&candidates, &ws.footprint, header_max_depth, 0.30) {
+                    if !accepted_for_obj.iter().any(|p| {
+                        p.center_mm.distance(pin.center_mm) < p.radius_mm + pin.radius_mm + 0.50
+                    }) {
+                        accepted_for_obj.push(pin);
+                    }
+                }
+            }
+        }
+        for pin in accepted_for_obj {
+            out.push((obj.floor_level, top_base_z, pin));
+        }
+    }
+    out
+}
+
+fn tessellate_cap_with_pins(
+    fp: &Footprint2D,
+    cap_verts: &[Vec2],
+    loop_ranges: &[(usize, usize)],
+    sub_loops: &[SubdividedLoop],
+    pins: &[ResolvedPinHole],
+) -> (Vec<Vec2>, Vec<[usize; 3]>, Vec<(ResolvedPinHole, Vec<Vec2>)>) {
+    if pins.is_empty() {
+        let (verts, tris) = tessellate_footprint_coarse(fp, cap_verts, loop_ranges, sub_loops);
+        return (verts, tris, Vec::new());
+    }
+    let mut mod_fp = fp.clone();
+    let mut mod_cap_verts = cap_verts.to_vec();
+    let mut mod_loop_ranges = loop_ranges.to_vec();
+    let mut mod_sub_loops: Vec<SubdividedLoop> = Vec::with_capacity(sub_loops.len() + pins.len());
+    for sl in sub_loops {
+        mod_sub_loops.push(SubdividedLoop {
+            pts: sl.pts.clone(),
+            arc_s: sl.arc_s.clone(),
+            disp_n: sl.disp_n.clone(),
+            subdiv_chains: sl.subdiv_chains.clone(),
+        });
+    }
+    let mut circles = Vec::with_capacity(pins.len());
+    for &pin in pins {
+        let circle = pin_circle_cw(pin.center_mm, pin.radius_mm);
+        let start = mod_cap_verts.len();
+        mod_cap_verts.extend_from_slice(&circle);
+        mod_loop_ranges.push((start, circle.len()));
+        mod_fp.holes_cw.push(circle.clone());
+        mod_sub_loops.push(subdivide_loop(&circle, false, 1.0));
+        circles.push((pin, circle));
+    }
+    let (verts, tris) =
+        tessellate_footprint_coarse(&mod_fp, &mod_cap_verts, &mod_loop_ranges, &mod_sub_loops);
+    (verts, tris, circles)
+}
+
+fn emit_blind_pin_cavity(
+    out: &mut WallMesh,
+    pin: ResolvedPinHole,
+    circle_cw: &[Vec2],
+    z_surface: f32,
+    is_top_cap: bool,
+    obj_id: f32,
+) {
+    let m = circle_cw.len();
+    if m < 3 {
+        return;
+    }
+    let z_plug = if is_top_cap {
+        z_surface - pin.depth_mm
+    } else {
+        z_surface + pin.depth_mm
+    };
+
+    for i in 0..m {
+        let p0 = circle_cw[i];
+        let p1 = circle_cw[(i + 1) % m];
+        let mid = (p0 + p1) * 0.5;
+        let inward = (pin.center_mm - mid).normalize_or_zero();
+        let n3 = [inward.x, inward.y, 0.0];
+        let base_idx = out.vertices.len() as u32;
+        if is_top_cap {
+            // Top cap hole rim goes p0 -> p1; shaft top edge goes p1 -> p0
+            out.vertices.push(MeshVertex {
+                position: [p1.x, p1.y, z_surface],
+                normal: n3,
+                material_id: 1.0,
+                object_id: obj_id,
+            });
+            out.vertices.push(MeshVertex {
+                position: [p0.x, p0.y, z_surface],
+                normal: n3,
+                material_id: 1.0,
+                object_id: obj_id,
+            });
+            out.vertices.push(MeshVertex {
+                position: [p0.x, p0.y, z_plug],
+                normal: n3,
+                material_id: 1.0,
+                object_id: obj_id,
+            });
+            out.vertices.push(MeshVertex {
+                position: [p1.x, p1.y, z_plug],
+                normal: n3,
+                material_id: 1.0,
+                object_id: obj_id,
+            });
+        } else {
+            // Bottom cap (-Z) hole rim goes p1 -> p0; shaft bottom edge goes p0 -> p1
+            out.vertices.push(MeshVertex {
+                position: [p0.x, p0.y, z_surface],
+                normal: n3,
+                material_id: 1.0,
+                object_id: obj_id,
+            });
+            out.vertices.push(MeshVertex {
+                position: [p1.x, p1.y, z_surface],
+                normal: n3,
+                material_id: 1.0,
+                object_id: obj_id,
+            });
+            out.vertices.push(MeshVertex {
+                position: [p1.x, p1.y, z_plug],
+                normal: n3,
+                material_id: 1.0,
+                object_id: obj_id,
+            });
+            out.vertices.push(MeshVertex {
+                position: [p0.x, p0.y, z_plug],
+                normal: n3,
+                material_id: 1.0,
+                object_id: obj_id,
+            });
+        }
+        out.indices.extend_from_slice(&[
+            base_idx,
+            base_idx + 1,
+            base_idx + 2,
+            base_idx,
+            base_idx + 2,
+            base_idx + 3,
+        ]);
+    }
+
+    let plug_n = if is_top_cap {
+        [0.0, 0.0, 1.0]
+    } else {
+        [0.0, 0.0, -1.0]
+    };
+    let c_idx = out.vertices.len() as u32;
+    out.vertices.push(MeshVertex {
+        position: [pin.center_mm.x, pin.center_mm.y, z_plug],
+        normal: plug_n,
+        material_id: 1.0,
+        object_id: obj_id,
+    });
+    for &p in circle_cw {
+        out.vertices.push(MeshVertex {
+            position: [p.x, p.y, z_plug],
+            normal: plug_n,
+            material_id: 1.0,
+            object_id: obj_id,
+        });
+    }
+    for i in 0..m {
+        let v0 = c_idx + 1 + i as u32;
+        let v1 = c_idx + 1 + ((i + 1) % m) as u32;
+        if is_top_cap {
+            out.indices.extend_from_slice(&[c_idx, v1, v0]);
+        } else {
+            out.indices.extend_from_slice(&[c_idx, v0, v1]);
+        }
+    }
+}
+
 fn build_filtered_scene_mesh(
     scene: &SceneConfig,
     heightmap: Option<&Heightmap>,
@@ -127,6 +434,8 @@ fn build_filtered_scene_mesh(
     let mut wall_hm_cache: HashMap<(PresetTexture, i32, bool, u32), Heightmap> = HashMap::new();
     let mut floor_hm_cache: HashMap<PresetTexture, Heightmap> = HashMap::new();
     let mut roof_hm_cache: HashMap<RoofTexture, Heightmap> = HashMap::new();
+    let scene_underside_pins =
+        collect_scene_underside_pin_holes(scene, heightmap, &mut wall_hm_cache);
     let wall_margin_mm = 0.45 + max_relief_mm * 0.65;
     for obj in &scene.objects {
         if !scene.is_object_active_in_scene(obj)
@@ -141,6 +450,7 @@ fn build_filtered_scene_mesh(
             heightmap,
             &mut wall_hm_cache,
             &door_zones,
+            &scene_underside_pins,
             &mut floor_hm_cache,
             &mut roof_hm_cache,
             wall_margin_mm,
@@ -172,6 +482,8 @@ pub fn build_single_object_mesh(
     let mut wall_hm_cache: HashMap<(PresetTexture, i32, bool, u32), Heightmap> = HashMap::new();
     let mut floor_hm_cache: HashMap<PresetTexture, Heightmap> = HashMap::new();
     let mut roof_hm_cache: HashMap<RoofTexture, Heightmap> = HashMap::new();
+    let scene_underside_pins =
+        collect_scene_underside_pin_holes(scene, heightmap, &mut wall_hm_cache);
     let eff_tex = obj.effective_texture_config(scene);
     let wall_margin_mm = 0.45
         + if eff_tex.preset != PresetTexture::None {
@@ -186,6 +498,7 @@ pub fn build_single_object_mesh(
         heightmap,
         &mut wall_hm_cache,
         &door_zones,
+        &scene_underside_pins,
         &mut floor_hm_cache,
         &mut roof_hm_cache,
         wall_margin_mm,
@@ -201,6 +514,7 @@ fn append_object_mesh(
     global_hm: Option<&Heightmap>,
     wall_hm_cache: &mut HashMap<(PresetTexture, i32, bool, u32), Heightmap>,
     door_zones: &[DoorExclusionZone],
+    scene_underside_pins: &[(u32, f32, ResolvedPinHole)],
     floor_hm_cache: &mut HashMap<PresetTexture, Heightmap>,
     roof_hm_cache: &mut HashMap<RoofTexture, Heightmap>,
     wall_margin_mm: f32,
@@ -248,6 +562,21 @@ fn append_object_mesh(
         return;
     }
 
+    let obj_bottom_pins: Vec<ResolvedPinHole> = if obj.floor_level > 0 {
+        scene_underside_pins
+            .iter()
+            .filter_map(|&(src_floor, pin_top_z, pin)| {
+                if src_floor < obj.floor_level && (pin_top_z - z_floor_offset).abs() <= 1.5 {
+                    Some(pin)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let wall_full_h = obj.effective_height_mm(scene).max(1.0);
     let wall_t = obj.effective_thickness_mm(scene).max(0.5);
     let top_cfg = obj.effective_top_config(scene);
@@ -262,6 +591,7 @@ fn append_object_mesh(
             eff_hm,
             &eff_tex,
             door_zones,
+            &obj_bottom_pins,
             roof_hm_cache,
             z_floor_offset,
         );
@@ -273,6 +603,8 @@ fn append_object_mesh(
         }
         return;
     }
+
+    let obj_top_pins = resolve_object_top_pin_holes(obj, scene, eff_hm);
 
     let wall_body_top_cfg = if top_cfg.0 == TopStyle::Castellation {
         (TopStyle::Flat, top_cfg.1, top_cfg.2, top_cfg.3, top_cfg.4)
@@ -291,6 +623,8 @@ fn append_object_mesh(
             &eff_tex,
             eff_hm,
             door_zones,
+            &obj_top_pins,
+            &obj_bottom_pins,
             0.0,
             wall_full_h,
             wall_full_h,
@@ -307,8 +641,11 @@ fn append_object_mesh(
         scene,
         eff_hm,
         &eff_tex,
+        top_cfg,
         wall_body_top_cfg,
         door_zones,
+        &obj_top_pins,
+        &obj_bottom_pins,
         z_floor_offset,
     );
     if top_cfg.0 == TopStyle::Castellation {
@@ -327,6 +664,8 @@ fn append_object_mesh(
                 &eff_tex,
                 eff_hm,
                 door_zones,
+                &[],
+                &[],
                 z_merlon_base,
                 z_merlon_top,
                 z_merlon_top,
@@ -356,6 +695,8 @@ fn append_footprint_mesh(
     texture: &TextureConfig,
     heightmap: Option<&Heightmap>,
     door_zones: &[DoorExclusionZone],
+    top_pin_holes: &[ResolvedPinHole],
+    bottom_pin_holes: &[ResolvedPinHole],
     z_base: f32,
     z_top_base: f32,
     wall_full_height_mm: f32,
@@ -428,6 +769,8 @@ fn append_footprint_mesh(
         relief_mm,
         allow_texture_top,
         door_zones,
+        top_pin_holes,
+        bottom_pin_holes,
         obj_id_attr,
         z_floor_offset,
     );
@@ -972,6 +1315,8 @@ fn emit_caps(
     relief_mm: f32,
     allow_texture_top: bool,
     door_zones: &[DoorExclusionZone],
+    top_pin_holes: &[ResolvedPinHole],
+    bottom_pin_holes: &[ResolvedPinHole],
     obj_id: f32,
     z_floor_offset: f32,
 ) {
@@ -985,9 +1330,14 @@ fn emit_caps(
     }
     let boundary_count = cap_verts.len();
 
-    // 1. Bottom Cap (always flat on z_base; keep minimal coarse triangulation)
-    let (bot_verts, bot_tris) =
-        tessellate_footprint_coarse(fp, &cap_verts, &loop_ranges, sub_loops);
+    let z_top_clamped = z_top_base.max(z_base + 0.8);
+    let span_z = (z_top_clamped - z_base).max(0.8);
+    let max_pin_depth = span_z - 0.8;
+
+    // 1. Bottom Cap (always flat on z_base; optionally punched with matching alignment pin recesses)
+    let bot_pins = filter_cap_pin_holes(bottom_pin_holes, fp, max_pin_depth, 0.30);
+    let (bot_verts, bot_tris, bot_circles) =
+        tessellate_cap_with_pins(fp, &cap_verts, &loop_ranges, sub_loops, &bot_pins);
     let bot_base = out.vertices.len() as u32;
     for &p in &bot_verts {
         out.vertices.push(MeshVertex {
@@ -1001,27 +1351,62 @@ fn emit_caps(
         out.indices
             .extend_from_slice(&[bot_base + a as u32, bot_base + c as u32, bot_base + b as u32]);
     }
+    for (pin, circle) in &bot_circles {
+        emit_blind_pin_cavity(out, *pin, circle, z_base, false, obj_id);
+    }
 
     // 2. Top Cap
-    let z_top_clamped = z_top_base.max(z_base + 0.8);
     let has_base_hm = heightmap.is_some() && relief_mm > 0.01;
     let apply_tex =
         allow_texture_top && texture.texture_top && (has_base_hm || texture.has_grime_effect(has_base_hm));
     let needs_top_grid = apply_tex || top_style != TopStyle::Flat;
 
     if !needs_top_grid {
-        let top_base = out.vertices.len() as u32;
-        for &p in &bot_verts {
-            out.vertices.push(MeshVertex {
-                position: [p.x, p.y, z_top_clamped],
-                normal: [0.0, 0.0, 1.0],
-                material_id: 1.0,
-                object_id: obj_id,
+        let mut top_pins = filter_cap_pin_holes(top_pin_holes, fp, max_pin_depth, 0.30);
+        if !bot_pins.is_empty() && !top_pins.is_empty() {
+            top_pins.retain(|tp| {
+                !bot_pins.iter().any(|bp| {
+                    tp.center_mm.distance(bp.center_mm) < tp.radius_mm + bp.radius_mm + 0.50
+                        && tp.depth_mm + bp.depth_mm > max_pin_depth
+                })
             });
         }
-        for &[a, b, c] in &bot_tris {
-            out.indices
-                .extend_from_slice(&[top_base + a as u32, top_base + b as u32, top_base + c as u32]);
+        if top_pins.is_empty() && bot_pins.is_empty() {
+            let top_base = out.vertices.len() as u32;
+            for &p in &bot_verts {
+                out.vertices.push(MeshVertex {
+                    position: [p.x, p.y, z_top_clamped],
+                    normal: [0.0, 0.0, 1.0],
+                    material_id: 1.0,
+                    object_id: obj_id,
+                });
+            }
+            for &[a, b, c] in &bot_tris {
+                out.indices
+                    .extend_from_slice(&[top_base + a as u32, top_base + b as u32, top_base + c as u32]);
+            }
+        } else {
+            let (top_verts_p, top_tris_p, top_circles) =
+                tessellate_cap_with_pins(fp, &cap_verts, &loop_ranges, sub_loops, &top_pins);
+            let top_base = out.vertices.len() as u32;
+            for &p in &top_verts_p {
+                out.vertices.push(MeshVertex {
+                    position: [p.x, p.y, z_top_clamped],
+                    normal: [0.0, 0.0, 1.0],
+                    material_id: 1.0,
+                    object_id: obj_id,
+                });
+            }
+            for &[a, b, c] in &top_tris_p {
+                out.indices.extend_from_slice(&[
+                    top_base + a as u32,
+                    top_base + b as u32,
+                    top_base + c as u32,
+                ]);
+            }
+            for (pin, circle) in &top_circles {
+                emit_blind_pin_cavity(out, *pin, circle, z_top_clamped, true, obj_id);
+            }
         }
         return;
     }
@@ -1890,6 +2275,9 @@ fn restore_subdivided_edges(
     }
     let mut chain_map: HashMap<(usize, usize), Vec<usize>> = HashMap::with_capacity(chains.len() * 2);
     for (ga, gb, fwd) in chains {
+        if fwd.is_empty() {
+            continue;
+        }
         let rev: Vec<usize> = fwd.iter().rev().copied().collect();
         chain_map.insert((*ga, *gb), fwd.clone());
         chain_map.insert((*gb, *ga), rev);
@@ -2206,8 +2594,11 @@ fn append_window_sections_and_frames(
     scene: &SceneConfig,
     heightmap: Option<&Heightmap>,
     eff_tex: &TextureConfig,
+    true_top_cfg: (TopStyle, f32, f32, f32, f32),
     top_cfg: (TopStyle, f32, f32, f32, f32),
     door_zones: &[DoorExclusionZone],
+    top_pin_holes: &[ResolvedPinHole],
+    bottom_pin_holes: &[ResolvedPinHole],
     z_floor_offset: f32,
 ) {
     let wall_full_h = obj.effective_height_mm(scene).max(4.5);
@@ -2217,6 +2608,11 @@ fn append_window_sections_and_frames(
         return;
     }
     let (top_style, jagged_amp_mm, jagged_freq, _dome_h, _dome_r) = top_cfg;
+    let header_top_pins: &[ResolvedPinHole] = if true_top_cfg.0 == TopStyle::Flat {
+        top_pin_holes
+    } else {
+        &[]
+    };
     let obj_seed = (obj.id as u32).wrapping_mul(2_654_435_761);
     let obj_id_attr = obj.id as f32;
 
@@ -2249,6 +2645,8 @@ fn append_window_sections_and_frames(
             eff_tex,
             heightmap,
             door_zones,
+            &[],
+            bottom_pin_holes,
             0.0,
             sill_z,
             wall_full_h,
@@ -2269,6 +2667,8 @@ fn append_window_sections_and_frames(
                 eff_tex,
                 heightmap,
                 door_zones,
+                header_top_pins,
+                &[],
                 head_z,
                 z_top_header,
                 wall_full_h,
@@ -5252,14 +5652,12 @@ fn emit_triangular_roof_facet(
             let ct = c as f32 / seg_r as f32;
             let base_p = if r == 0 {
                 canonical_seg_lerp3(p00, p10, c, seg_r)
+            } else if c == 0 {
+                canonical_seg_lerp3(p00, p_apex, r, nr)
+            } else if c == seg_r {
+                canonical_seg_lerp3(p10, p_apex, r, nr)
             } else {
-                let p2 = if c == 0 {
-                    left_2d
-                } else if c == seg_r {
-                    right_2d
-                } else {
-                    left_2d.lerp(right_2d, ct)
-                };
+                let p2 = left_2d.lerp(right_2d, ct);
                 Vec3::new(p2.x, p2.y, z)
             };
             let p2 = Vec2::new(base_p.x, base_p.y);
@@ -5470,6 +5868,2301 @@ fn emit_apex_capstone(
     emit_closed_tube(out, &rings, 3.0, obj_id, false);
 }
 
+fn canonical_seam_segs(a: Vec3, b: Vec3, step_mm: f32) -> usize {
+    let (p0, p1) = if (a.x, a.y, a.z) <= (b.x, b.y, b.z) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    ((p0.distance(p1) / step_mm.max(0.2)).ceil() as usize).clamp(1, 96)
+}
+
+fn build_panel_loop(
+    edges: &[(Vec2, Vec2, Vec3, Vec3, usize)],
+    boundary_2d: &mut Vec<Vec2>,
+    boundary_3d: &mut Vec<Vec3>,
+) -> ((usize, usize), SubdividedLoop) {
+    let base = boundary_2d.len();
+    let mut pts: Vec<Vec2> = Vec::new();
+    let mut arc_s: Vec<f32> = Vec::new();
+    let mut subdiv_chains: Vec<(usize, usize, Vec<usize>)> = Vec::with_capacity(edges.len());
+    let mut corner_indices: Vec<usize> = Vec::with_capacity(edges.len());
+    let mut cum = 0.0_f32;
+
+    for &(a2, b2, a3, b3, n_seg) in edges {
+        let segs = n_seg.max(1);
+        let c0 = pts.len();
+        corner_indices.push(c0);
+        pts.push(a2);
+        arc_s.push(cum);
+        boundary_2d.push(a2);
+        boundary_3d.push(a3);
+
+        let edge_len = a2.distance(b2);
+        let swap = (a3.x, a3.y, a3.z) > (b3.x, b3.y, b3.z);
+        let mut mids = Vec::with_capacity(segs.saturating_sub(1));
+        for k in 1..segs {
+            let t = k as f32 / segs as f32;
+            let p2 = if swap {
+                b2.lerp(a2, (segs - k) as f32 / segs as f32)
+            } else {
+                a2.lerp(b2, t)
+            };
+            let p3 = canonical_seg_lerp3(a3, b3, k, segs);
+            let local_idx = pts.len();
+            mids.push(local_idx);
+            pts.push(p2);
+            arc_s.push(cum + edge_len * t);
+            boundary_2d.push(p2);
+            boundary_3d.push(p3);
+        }
+        cum += edge_len;
+        subdiv_chains.push((c0, 0, mids));
+    }
+
+    let nc = corner_indices.len();
+    for ci in 0..nc {
+        subdiv_chains[ci].1 = corner_indices[(ci + 1) % nc];
+    }
+
+    let m = pts.len();
+    let mut disp_n = Vec::with_capacity(m);
+    for i in 0..m {
+        let prev = pts[(i + m - 1) % m];
+        let curr = pts[i];
+        let next = pts[(i + 1) % m];
+        let d0 = (curr - prev).normalize_or_zero();
+        let d1 = (next - curr).normalize_or_zero();
+        let n0 = Vec2::new(d0.y, -d0.x);
+        let n1 = Vec2::new(d1.y, -d1.x);
+        let avg = (n0 + n1).normalize_or_zero();
+        disp_n.push(if avg.length_squared() > 1e-4 { avg } else { n1 });
+    }
+
+    (
+        (base, pts.len()),
+        SubdividedLoop {
+            pts,
+            arc_s,
+            disp_n,
+            subdiv_chains,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_planar_panel_3d(
+    out: &mut WallMesh,
+    outer_edges: &[(Vec2, Vec2, Vec3, Vec3, usize)],
+    holes_cw: &[Vec<(Vec2, Vec2, Vec3, Vec3, usize)>],
+    lift: impl Fn(Vec2) -> Vec3,
+    n_face: Vec3,
+    dense_step_mm: Option<f32>,
+    displace_interior: impl Fn(Vec2, Vec3, f32) -> f32,
+    mat_id: f32,
+    obj_id: f32,
+) {
+    if outer_edges.len() < 3 {
+        return;
+    }
+    let outer_ccw: Vec<Vec2> = outer_edges.iter().map(|e| e.0).collect();
+    if signed_area(&outer_ccw) <= 1e-3 {
+        return;
+    }
+    let holes_2d: Vec<Vec<Vec2>> = holes_cw
+        .iter()
+        .filter(|h| h.len() >= 3)
+        .map(|h| h.iter().map(|e| e.0).collect())
+        .collect();
+    let fp = Footprint2D {
+        outer_ccw,
+        holes_cw: holes_2d,
+        warning: None,
+    };
+
+    let mut boundary_2d: Vec<Vec2> = Vec::new();
+    let mut boundary_3d: Vec<Vec3> = Vec::new();
+    let mut loop_ranges: Vec<(usize, usize)> = Vec::with_capacity(1 + holes_cw.len());
+    let mut sub_loops: Vec<SubdividedLoop> = Vec::with_capacity(1 + holes_cw.len());
+
+    let (r_out, sl_out) = build_panel_loop(outer_edges, &mut boundary_2d, &mut boundary_3d);
+    loop_ranges.push(r_out);
+    sub_loops.push(sl_out);
+    for hole in holes_cw {
+        if hole.len() >= 3 {
+            let (r_h, sl_h) = build_panel_loop(hole, &mut boundary_2d, &mut boundary_3d);
+            loop_ranges.push(r_h);
+            sub_loops.push(sl_h);
+        }
+    }
+
+    let (verts_2d, tris) = if let Some(step) = dense_step_mm {
+        build_uniform_top_triangulation(&fp, &boundary_2d, &loop_ranges, &sub_loops, step, None)
+    } else {
+        tessellate_footprint_coarse(&fp, &boundary_2d, &loop_ranges, &sub_loops)
+    };
+    if tris.is_empty() {
+        return;
+    }
+
+    let boundary_count = boundary_3d.len();
+    let mut pos3 = Vec::with_capacity(verts_2d.len());
+    for idx in 0..verts_2d.len() {
+        if idx < boundary_count {
+            pos3.push(boundary_3d[idx]);
+        } else {
+            let p2 = verts_2d[idx];
+            let base = lift(p2);
+            let min_d = min_dist_to_fp(p2, &fp);
+            let disp = displace_interior(p2, base, min_d);
+            pos3.push(base + n_face * disp);
+        }
+    }
+
+    let frame_n = (lift(Vec2::X) - lift(Vec2::ZERO)).cross(lift(Vec2::Y) - lift(Vec2::ZERO));
+    let flip = frame_n.dot(n_face) < 0.0;
+
+    let base_v = out.vertices.len() as u32;
+    if dense_step_mm.is_some() {
+        let mut accum_n = vec![Vec3::ZERO; pos3.len()];
+        for &[a, b, c] in &tris {
+            let (i0, i1, i2) = if flip { (a, c, b) } else { (a, b, c) };
+            let fn_v = (pos3[i1] - pos3[i0]).cross(pos3[i2] - pos3[i0]);
+            accum_n[i0] += fn_v;
+            accum_n[i1] += fn_v;
+            accum_n[i2] += fn_v;
+            out.indices
+                .extend_from_slice(&[base_v + i0 as u32, base_v + i1 as u32, base_v + i2 as u32]);
+        }
+        for idx in 0..pos3.len() {
+            let n = accum_n[idx].normalize_or_zero();
+            let n_arr = if n.length_squared() < 1e-4 {
+                n_face.to_array()
+            } else {
+                n.to_array()
+            };
+            out.vertices.push(MeshVertex {
+                position: pos3[idx].to_array(),
+                normal: n_arr,
+                material_id: mat_id,
+                object_id: obj_id,
+            });
+        }
+    } else {
+        let n_arr = n_face.normalize_or_zero().to_array();
+        for &p in &pos3 {
+            out.vertices.push(MeshVertex {
+                position: p.to_array(),
+                normal: n_arr,
+                material_id: mat_id,
+                object_id: obj_id,
+            });
+        }
+        for &[a, b, c] in &tris {
+            let (i0, i1, i2) = if flip { (a, c, b) } else { (a, b, c) };
+            out.indices
+                .extend_from_slice(&[base_v + i0 as u32, base_v + i1 as u32, base_v + i2 as u32]);
+        }
+    }
+}
+
+fn emit_inner_wall_strip_with_heights(
+    out: &mut WallMesh,
+    inner_sl_ccw: &SubdividedLoop,
+    local_heights: &[f32],
+    obj_id: f32,
+) {
+    let m = inner_sl_ccw.pts.len();
+    if m < 3 || local_heights.len() != m {
+        return;
+    }
+    for i in 0..m {
+        let i_next = (i + 1) % m;
+        let p0 = inner_sl_ccw.pts[i];
+        let p1 = inner_sl_ccw.pts[i_next];
+        let h0 = local_heights[i];
+        let h1 = local_heights[i_next];
+        let d = (p1 - p0).normalize_or_zero();
+        let n3 = [-d.y, d.x, 0.0];
+
+        let base_idx = out.vertices.len() as u32;
+        out.vertices.push(MeshVertex {
+            position: [p1.x, p1.y, 0.0],
+            normal: n3,
+            material_id: 0.0,
+            object_id: obj_id,
+        });
+        out.vertices.push(MeshVertex {
+            position: [p0.x, p0.y, 0.0],
+            normal: n3,
+            material_id: 0.0,
+            object_id: obj_id,
+        });
+        out.vertices.push(MeshVertex {
+            position: [p0.x, p0.y, h0],
+            normal: n3,
+            material_id: 0.0,
+            object_id: obj_id,
+        });
+        out.vertices.push(MeshVertex {
+            position: [p1.x, p1.y, h1],
+            normal: n3,
+            material_id: 0.0,
+            object_id: obj_id,
+        });
+        out.indices.extend_from_slice(&[
+            base_idx,
+            base_idx + 1,
+            base_idx + 2,
+            base_idx,
+            base_idx + 2,
+            base_idx + 3,
+        ]);
+    }
+}
+
+fn emit_hollow_roof_bottom_cap(
+    out: &mut WallMesh,
+    outer_edges_2d: &[(Vec2, Vec2, usize)],
+    inner_edges_2d_ccw: &[(Vec2, Vec2, usize)],
+    bottom_pin_holes: &[ResolvedPinHole],
+    max_cavity_z_mm: f32,
+    obj_id: f32,
+) {
+    let outer_edges: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = outer_edges_2d
+        .iter()
+        .map(|&(a, b, n)| (a, b, Vec3::new(a.x, a.y, 0.0), Vec3::new(b.x, b.y, 0.0), n))
+        .collect();
+    let hole_cw: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = inner_edges_2d_ccw
+        .iter()
+        .rev()
+        .map(|&(a, b, n)| (b, a, Vec3::new(b.x, b.y, 0.0), Vec3::new(a.x, a.y, 0.0), n))
+        .collect();
+    let mut holes = vec![hole_cw];
+    let mut emitted_pins: Vec<(ResolvedPinHole, Vec<Vec2>)> = Vec::new();
+    if !bottom_pin_holes.is_empty() && max_cavity_z_mm >= 1.3 {
+        let roof_fp = Footprint2D {
+            outer_ccw: outer_edges_2d.iter().map(|e| e.0).collect(),
+            holes_cw: vec![inner_edges_2d_ccw.iter().rev().map(|e| e.1).collect()],
+            warning: None,
+        };
+        let accepted = filter_cap_pin_holes(
+            bottom_pin_holes,
+            &roof_fp,
+            max_cavity_z_mm - 0.8,
+            0.30,
+        );
+        for pin in accepted {
+            let circle = pin_circle_cw(pin.center_mm, pin.radius_mm);
+            let m = circle.len();
+            let pin_edges: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = (0..m)
+                .map(|i| {
+                    let a = circle[i];
+                    let b = circle[(i + 1) % m];
+                    (a, b, Vec3::new(a.x, a.y, 0.0), Vec3::new(b.x, b.y, 0.0), 1)
+                })
+                .collect();
+            holes.push(pin_edges);
+            emitted_pins.push((pin, circle));
+        }
+    }
+    emit_planar_panel_3d(
+        out,
+        &outer_edges,
+        &holes,
+        |p| Vec3::new(p.x, p.y, 0.0),
+        -Vec3::Z,
+        None,
+        |_, _, _| 0.0,
+        1.0,
+        obj_id,
+    );
+    for (pin, circle) in &emitted_pins {
+        emit_blind_pin_cavity(out, *pin, circle, 0.0, false, obj_id);
+    }
+}
+
+fn roof_inner_heights_multi_slope(
+    z_eave: f32,
+    roof_h: f32,
+    min_run_mm: f32,
+    max_run_mm: f32,
+    shell_t: f32,
+) -> Option<(f32, f32)> {
+    let r_min = min_run_mm.max(0.5);
+    let r_max = max_run_mm.max(r_min);
+    if r_min <= shell_t + 1.5 {
+        return None;
+    }
+    let sl_max = r_min.hypot(roof_h);
+    let cos_max = (r_min / sl_max).max(0.08);
+    let sl_min = r_max.hypot(roof_h);
+    let sin_min = roof_h / sl_min;
+    let cos_min = (r_max / sl_min).max(0.08);
+
+    let z_apex_in = z_eave + roof_h - shell_t / cos_max;
+    let z_eave_in = (z_eave - shell_t * (1.0 - sin_min) / cos_min).max(0.25);
+    if z_apex_in <= z_eave_in + 0.5 || z_eave_in >= z_eave + shell_t * (roof_h / r_min) - 0.15 {
+        return None;
+    }
+    Some((z_eave_in, z_apex_in))
+}
+
+fn gambrel_inner_profile(
+    d_mm: f32,
+    z_eave: f32,
+    z_knee: f32,
+    z_apex: f32,
+    shell_t: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    if d_mm <= 2.0 * shell_t + 3.0 {
+        return None;
+    }
+    let p0 = Vec2::new(0.0, z_eave);
+    let p1 = Vec2::new(0.22 * d_mm, z_knee);
+    let p2 = Vec2::new(0.50 * d_mm, z_apex);
+    let d_low = (p1 - p0).normalize_or_zero();
+    let d_up = (p2 - p1).normalize_or_zero();
+    let in_low = Vec2::new(d_low.y, -d_low.x);
+    let in_up = Vec2::new(d_up.y, -d_up.x);
+    let q0 = p0 + in_low * shell_t;
+    let q1_low = p1 + in_low * shell_t;
+    let q1_up = p1 + in_up * shell_t;
+    let q2 = p2 + in_up * shell_t;
+
+    let denom = d_low.x * d_up.y - d_low.y * d_up.x;
+    let q_knee = if denom.abs() > 1e-4 {
+        let diff = q1_up - q0;
+        let t = (diff.x * d_up.y - diff.y * d_up.x) / denom;
+        q0 + d_low * t
+    } else {
+        0.5 * (q1_low + q1_up)
+    };
+    let z_eave_in = (q0.y + ((shell_t - q0.x) / d_low.x.max(0.08)) * d_low.y).max(0.25);
+    let z_apex_in = q2.y + ((0.50 * d_mm - q2.x) / d_up.x.max(0.08)) * d_up.y;
+    let v_knee_in = q_knee.x;
+    let z_knee_in = q_knee.y;
+
+    if v_knee_in <= shell_t + 0.5
+        || v_knee_in >= 0.50 * d_mm - 0.5
+        || z_knee_in <= z_eave_in + 0.4
+        || z_apex_in <= z_knee_in + 0.4
+    {
+        return None;
+    }
+    Some((v_knee_in, z_eave_in, z_knee_in, z_apex_in))
+}
+
+fn shed_inner_heights(d_mm: f32, z_eave: f32, z_apex: f32, shell_t: f32) -> Option<(f32, f32)> {
+    if d_mm <= 2.0 * shell_t + 2.0 {
+        return None;
+    }
+    let rise = (z_apex - z_eave).max(1.0);
+    let sl = d_mm.hypot(rise);
+    let cos_t = (d_mm / sl).max(0.08);
+    let tan_t = rise / d_mm;
+    let z_low_in = (z_eave + shell_t * tan_t - shell_t / cos_t).max(0.25);
+    let z_high_in = z_eave + (d_mm - shell_t) * tan_t - shell_t / cos_t;
+    if z_high_in <= z_low_in + 0.5 {
+        return None;
+    }
+    Some((z_low_in, z_high_in))
+}
+
+fn compute_roof_inner_loop(
+    outer_corners_ccw: &[Vec2],
+    apex_2d: Vec2,
+    shell_t: f32,
+) -> Option<Vec<Vec2>> {
+    let is_valid_inner = |inner: &[Vec2]| -> bool {
+        if inner.len() < 3 || signed_area(inner) <= 4.0 || loop_self_intersects(inner) {
+            return false;
+        }
+        if !point_in_polygon(apex_2d, inner) || min_dist_to_loop(apex_2d, inner) < 0.8 {
+            return false;
+        }
+        let m = inner.len();
+        let n = outer_corners_ccw.len();
+        for i in 0..m {
+            let p = inner[i];
+            if !point_in_polygon(p, outer_corners_ccw)
+                || min_dist_to_loop(p, outer_corners_ccw) < 0.35
+            {
+                return false;
+            }
+            let q = inner[(i + 1) % m];
+            if (q - p).perp_dot(apex_2d - p) <= 0.1 {
+                return false;
+            }
+            for j in 0..n {
+                if segments_properly_intersect(
+                    p,
+                    q,
+                    outer_corners_ccw[j],
+                    outer_corners_ccw[(j + 1) % n],
+                ) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    let mut offset_pts = offset_closed_loop(outer_corners_ccw, -shell_t, false);
+    untangle_self_intersections(&mut offset_pts);
+    let mut cleaned = clean_consecutive_dups(&offset_pts, true, 0.25);
+    ensure_ccw(&mut cleaned);
+    if is_valid_inner(&cleaned) {
+        return Some(cleaned);
+    }
+
+    let d_min = min_dist_to_loop(apex_2d, outer_corners_ccw);
+    if d_min > shell_t + 1.5 {
+        let s = ((d_min - shell_t) / d_min).clamp(0.25, 0.95);
+        let mut radial: Vec<Vec2> = outer_corners_ccw
+            .iter()
+            .map(|&p| apex_2d + (p - apex_2d) * s)
+            .collect();
+        ensure_ccw(&mut radial);
+        if is_valid_inner(&radial) {
+            return Some(radial);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+struct RoofEdgeWindow {
+    window_idx: usize,
+    u_center: f32,
+    span: f32,
+    sill_mm: f32,
+    height_mm: f32,
+}
+
+#[derive(Clone, Copy)]
+enum RoofSlopeShape {
+    Quad {
+        v_out_max: f32,
+        u_in_0: f32,
+        u_in_1: f32,
+        v_in_max: f32,
+        top_out_l3: Vec3,
+        top_out_r3: Vec3,
+        top_in_l3: Vec3,
+        top_in_r3: Vec3,
+    },
+    Triangle {
+        apex_2d: Vec2,
+        u_apex: f32,
+        v_apex: f32,
+        u_in_0: f32,
+        u_in_1: f32,
+        v_in_0: f32,
+        v_in_1: f32,
+    },
+}
+
+struct DormerGeom {
+    win_idx: usize,
+    u_out_l: f32,
+    u_out_r: f32,
+    u_l: f32,
+    u_r: f32,
+    u_mid: f32,
+    sill_z: f32,
+    head_z: f32,
+    z_de_out: f32,
+    z_dp_out: f32,
+    z_de_in: f32,
+    z_dp_in: f32,
+    v_eave_out: f32,
+    v_peak_out: f32,
+    v_eave_in: f32,
+    v_peak_in: f32,
+}
+
+struct EaveWindowHole {
+    win_idx: usize,
+    u_l: f32,
+    u_r: f32,
+    sill_z: f32,
+    head_z: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_wall_panel_disp(
+    world_xy: Vec2,
+    z_rel: f32,
+    z_top_nominal: f32,
+    min_d: f32,
+    u_mm: f32,
+    wall_hm: Option<&Heightmap>,
+    eff_tex: &TextureConfig,
+    wall_tile_mm: f32,
+    wall_relief_mm: f32,
+    max_inward: f32,
+    door_zones: &[DoorExclusionZone],
+    z_floor_offset: f32,
+) -> f32 {
+    let has_base_hm = wall_hm.is_some() && wall_relief_mm > 0.01;
+    if !has_base_hm && !eff_tex.has_grime_effect(has_base_hm) {
+        return 0.0;
+    }
+    let taper = smoothstep(0.0, 1.2, min_d);
+    if taper <= 0.0 {
+        return 0.0;
+    }
+    let mask = taper * door_suppression_mask(door_zones, world_xy, z_rel + z_floor_offset);
+    if mask <= 0.0 {
+        return 0.0;
+    }
+    let wp = Vec3::new(world_xy.x, world_xy.y, z_rel + z_floor_offset);
+    let frac_world = (z_rel / z_top_nominal.max(1.0)).clamp(0.0, 1.0);
+    let grime = sample_grime_layer(wp, frac_world, eff_tex);
+    let base_disp = match wall_hm {
+        Some(hm) if has_base_hm => {
+            hm.sample_tiled(
+                u_mm / wall_tile_mm + grime.uv_warp.x,
+                (1.0 - z_rel / wall_tile_mm) + grime.uv_warp.y,
+            ) * wall_relief_mm
+                * grime.base_scale
+        }
+        _ => 0.0,
+    };
+    (base_disp + grime.offset_mm).max(-max_inward) * mask
+}
+
+fn eval_roof_panel_disp(
+    u_mm: f32,
+    v_mm: f32,
+    min_d: f32,
+    roof_hm: &Heightmap,
+    roof_tile_mm: f32,
+    roof_relief_mm: f32,
+) -> f32 {
+    if roof_relief_mm <= 0.01 {
+        return 0.0;
+    }
+    let taper = smoothstep(0.0, 1.2, min_d);
+    if taper <= 0.0 {
+        return 0.0;
+    }
+    roof_hm.sample_tiled(u_mm / roof_tile_mm, v_mm / roof_tile_mm) * roof_relief_mm * taper
+}
+
+fn collect_roof_windows_by_edge(
+    obj: &VectorObject,
+    corners_ccw: &[Vec2],
+    sq_mm: f32,
+) -> Vec<Vec<RoofEdgeWindow>> {
+    let nc = corners_ccw.len();
+    let mut by_edge: Vec<Vec<RoofEdgeWindow>> = vec![Vec::new(); nc];
+    if nc < 3 || obj.windows.is_empty() {
+        return by_edge;
+    }
+    let (cl_pts, cl_closed, _) = shape_centerline_points_mm(&obj.kind, sq_mm);
+    if cl_pts.len() < 2 {
+        return by_edge;
+    }
+
+    for (window_idx, win) in obj.windows.iter().enumerate() {
+        let Some((pos, _)) = sample_centerline_at_t(&cl_pts, cl_closed, win.t) else {
+            continue;
+        };
+        let mut best: Option<(f32, usize, f32)> = None;
+        for ei in 0..nc {
+            let a = corners_ccw[ei];
+            let b = corners_ccw[(ei + 1) % nc];
+            let ab = b - a;
+            let len = ab.length();
+            if len < 1.0 {
+                continue;
+            }
+            let dir = ab / len;
+            let u = ((pos - a).dot(dir)).clamp(0.0, len);
+            let proj = a + dir * u;
+            let dist = pos.distance(proj);
+            if best.as_ref().map_or(true, |b| dist < b.0) {
+                best = Some((dist, ei, u));
+            }
+        }
+        if let Some((_, ei, u_center)) = best {
+            by_edge[ei].push(RoofEdgeWindow {
+                window_idx,
+                u_center,
+                span: (win.width_squares * sq_mm).clamp(2.5, 4.0 * sq_mm),
+                sill_mm: win.sill_height_mm.max(1.0),
+                height_mm: win.height_mm.max(2.5),
+            });
+        }
+    }
+
+    for list in &mut by_edge {
+        list.sort_by(|a, b| a.u_center.partial_cmp(&b.u_center).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    by_edge
+}
+
+fn prepare_circle_roof_corners_with_windows(
+    c_mm: Vec2,
+    r_mm: f32,
+    n_wedges: usize,
+    obj: &VectorObject,
+    sq_mm: f32,
+    shell_t: f32,
+) -> Vec<Vec2> {
+    let default_corners = || -> Vec<Vec2> {
+        (0..n_wedges)
+            .map(|k| {
+                let ang = (k as f32) * (std::f32::consts::TAU / n_wedges as f32);
+                c_mm + Vec2::new(ang.cos() * r_mm, ang.sin() * r_mm)
+            })
+            .collect()
+    };
+    if obj.windows.is_empty() || r_mm < 4.0 {
+        return default_corners();
+    }
+    let (cl_pts, cl_closed, _) = shape_centerline_points_mm(&obj.kind, sq_mm);
+    let tau = std::f32::consts::TAU;
+    let mut sectors: Vec<(f32, f32)> = Vec::new();
+    for win in &obj.windows {
+        let Some((pos, _)) = sample_centerline_at_t(&cl_pts, cl_closed, win.t) else {
+            continue;
+        };
+        let delta = pos - c_mm;
+        if delta.length_squared() < 1e-4 {
+            continue;
+        }
+        let mut alpha = delta.y.atan2(delta.x).rem_euclid(tau);
+        let w_span = (win.width_squares * sq_mm).clamp(3.0, r_mm * 1.15);
+        let w_outer = w_span + 2.0 * shell_t.min(w_span * 0.35).max(1.2);
+        let chord_len = (w_outer * 1.9).clamp(w_outer + 6.0, (1.55 * r_mm).max(w_outer + 2.0)).min(1.85 * r_mm);
+        let half_ang = (0.5 * chord_len / r_mm).clamp(0.10, 0.90).asin();
+        if alpha < half_ang {
+            alpha += tau;
+        }
+        sectors.push((alpha - half_ang, alpha + half_ang));
+    }
+    if sectors.is_empty() {
+        return default_corners();
+    }
+    sectors.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut kept_sectors: Vec<(f32, f32)> = Vec::new();
+    for &(s0, s1) in &sectors {
+        let overlaps = kept_sectors.iter().any(|&(k0, k1)| {
+            for shift in [-tau, 0.0, tau] {
+                if s0 + shift < k1 + 0.04 && s1 + shift > k0 - 0.04 {
+                    return true;
+                }
+            }
+            false
+        });
+        if !overlaps {
+            kept_sectors.push((s0, s1));
+        }
+    }
+
+    let mut angles: Vec<f32> = Vec::new();
+    for &(s0, s1) in &kept_sectors {
+        angles.push(s0.rem_euclid(tau));
+        angles.push(s1.rem_euclid(tau));
+    }
+    for k in 0..n_wedges {
+        let ang = (k as f32) * (tau / n_wedges as f32);
+        let inside = kept_sectors.iter().any(|&(s0, s1)| {
+            for shift in [-tau, 0.0, tau] {
+                let a = ang + shift;
+                if a >= s0 - 0.05 && a <= s1 + 0.05 {
+                    return true;
+                }
+            }
+            false
+        });
+        if !inside {
+            angles.push(ang);
+        }
+    }
+    angles.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    angles.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+    if angles.len() < 3 {
+        return default_corners();
+    }
+    let mut pts: Vec<Vec2> = angles
+        .into_iter()
+        .map(|a| c_mm + Vec2::new(a.cos() * r_mm, a.sin() * r_mm))
+        .collect();
+    ensure_ccw(&mut pts);
+    pts
+}
+
+fn prepare_freehand_roof_corners_with_windows(
+    corners_ccw: Vec<Vec2>,
+    apex_2d: Vec2,
+    obj: &VectorObject,
+    sq_mm: f32,
+    shell_t: f32,
+) -> Vec<Vec2> {
+    if obj.windows.is_empty() || corners_ccw.len() < 6 {
+        return corners_ccw;
+    }
+    let (cl_pts, cl_closed, _) = shape_centerline_points_mm(&obj.kind, sq_mm);
+    if cl_pts.len() < 2 {
+        return corners_ccw;
+    }
+
+    let mut cur = corners_ccw;
+    ensure_ccw(&mut cur);
+    for win in &obj.windows {
+        let Some((pos, _)) = sample_centerline_at_t(&cl_pts, cl_closed, win.t) else {
+            continue;
+        };
+        let nc = cur.len();
+        if nc < 5 {
+            break;
+        }
+        let w_span = (win.width_squares * sq_mm).clamp(3.0, 4.0 * sq_mm);
+        let w_outer = w_span + 2.0 * shell_t.min(w_span * 0.35).max(1.2);
+        let target_len = (w_outer * 1.85).max(w_outer + 5.0);
+
+        let mut best_ei = 0usize;
+        let mut best_d = f32::MAX;
+        for ei in 0..nc {
+            let d = dist_point_to_segment(pos, cur[ei], cur[(ei + 1) % nc]);
+            if d < best_d {
+                best_d = d;
+                best_ei = ei;
+            }
+        }
+        let cur_edge_len = cur[best_ei].distance(cur[(best_ei + 1) % nc]);
+        if cur_edge_len >= target_len {
+            continue;
+        }
+
+        let mut i0 = best_ei;
+        let mut i1 = (best_ei + 1) % nc;
+        let max_span = nc.saturating_sub(3);
+        let mut removed = 0usize;
+        while cur[i0].distance(cur[i1]) < target_len && removed + 2 <= max_span {
+            i0 = (i0 + nc - 1) % nc;
+            removed += 1;
+            if cur[i0].distance(cur[i1]) >= target_len || removed + 2 > max_span {
+                break;
+            }
+            i1 = (i1 + 1) % nc;
+            removed += 1;
+        }
+        if removed == 0 {
+            continue;
+        }
+
+        let mut cand = Vec::with_capacity(nc - removed);
+        let mut idx = i1;
+        loop {
+            cand.push(cur[idx]);
+            if idx == i0 {
+                break;
+            }
+            idx = (idx + 1) % nc;
+        }
+        if cand.len() >= 3 && !loop_self_intersects(&cand) {
+            ensure_ccw(&mut cand);
+            let valid_star = signed_area(&cand) > 4.0
+                && point_in_polygon(apex_2d, &cand)
+                && min_dist_to_loop(apex_2d, &cand) >= 1.0
+                && (0..cand.len()).all(|k| {
+                    let a = cand[k];
+                    let b = cand[(k + 1) % cand.len()];
+                    (b - a).perp_dot(apex_2d - a) > 0.2
+                });
+            if valid_star {
+                cur = cand;
+            }
+        }
+    }
+    cur
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_roof_window_reveals_and_trim(
+    out: &mut WallMesh,
+    p_a: Vec2,
+    e_dir: Vec2,
+    e_in: Vec2,
+    v_in: f32,
+    u_l: f32,
+    u_r: f32,
+    sill_z: f32,
+    head_z: f32,
+    z_eave_in_split: Option<f32>,
+    z_top_spandrel_limit: f32,
+    step_mm: f32,
+    obj: &VectorObject,
+    win_idx: usize,
+    scene: &SceneConfig,
+    wall_hm: Option<&Heightmap>,
+    eff_tex: &TextureConfig,
+    door_zones: &[DoorExclusionZone],
+    obj_id: f32,
+    z_floor_offset: f32,
+) {
+    let pt3 = |u: f32, v: f32, z: f32| -> Vec3 {
+        let p = p_a + e_dir * u + e_in * v;
+        Vec3::new(p.x, p.y, z)
+    };
+    let e_dir3 = Vec3::new(e_dir.x, e_dir.y, 0.0);
+
+    // 1. Bottom sill (+Z)
+    let sb00 = Vec2::new(u_l, 0.0);
+    let sb10 = Vec2::new(u_r, 0.0);
+    let sb11 = Vec2::new(u_r, v_in);
+    let sb01 = Vec2::new(u_l, v_in);
+    let sb00_3 = pt3(u_l, 0.0, sill_z);
+    let sb10_3 = pt3(u_r, 0.0, sill_z);
+    let sb11_3 = pt3(u_r, v_in, sill_z);
+    let sb01_3 = pt3(u_l, v_in, sill_z);
+    let sill_edges = [
+        (sb00, sb10, sb00_3, sb10_3, canonical_seam_segs(sb00_3, sb10_3, step_mm)),
+        (sb10, sb11, sb10_3, sb11_3, canonical_seam_segs(sb10_3, sb11_3, step_mm)),
+        (sb11, sb01, sb11_3, sb01_3, canonical_seam_segs(sb11_3, sb01_3, step_mm)),
+        (sb01, sb00, sb01_3, sb00_3, canonical_seam_segs(sb01_3, sb00_3, step_mm)),
+    ];
+    emit_planar_panel_3d(
+        out,
+        &sill_edges,
+        &[],
+        |p| pt3(p.x, p.y, sill_z),
+        Vec3::Z,
+        None,
+        |_, _, _| 0.0,
+        0.0,
+        obj_id,
+    );
+
+    // 2. Top head (-Z)
+    let sh00_3 = pt3(u_l, 0.0, head_z);
+    let sh10_3 = pt3(u_r, 0.0, head_z);
+    let sh11_3 = pt3(u_r, v_in, head_z);
+    let sh01_3 = pt3(u_l, v_in, head_z);
+    let head_edges = [
+        (sb00, sb10, sh00_3, sh10_3, canonical_seam_segs(sh00_3, sh10_3, step_mm)),
+        (sb10, sb11, sh10_3, sh11_3, canonical_seam_segs(sh10_3, sh11_3, step_mm)),
+        (sb11, sb01, sh11_3, sh01_3, canonical_seam_segs(sh11_3, sh01_3, step_mm)),
+        (sb01, sb00, sh01_3, sh00_3, canonical_seam_segs(sh01_3, sh00_3, step_mm)),
+    ];
+    emit_planar_panel_3d(
+        out,
+        &head_edges,
+        &[],
+        |p| pt3(p.x, p.y, head_z),
+        -Vec3::Z,
+        None,
+        |_, _, _| 0.0,
+        0.0,
+        obj_id,
+    );
+
+    // 3. Left (+e_dir) & Right (-e_dir) jambs
+    let has_split = z_eave_in_split.is_some_and(|ze| ze > sill_z + 0.05 && ze < head_z - 0.05);
+    for (u_jamb, n_jamb) in [(u_l, e_dir3), (u_r, -e_dir3)] {
+        let j00 = Vec2::new(0.0, sill_z);
+        let j10 = Vec2::new(v_in, sill_z);
+        let j11 = Vec2::new(v_in, head_z);
+        let j01 = Vec2::new(0.0, head_z);
+        let j00_3 = pt3(u_jamb, 0.0, sill_z);
+        let j10_3 = pt3(u_jamb, v_in, sill_z);
+        let j11_3 = pt3(u_jamb, v_in, head_z);
+        let j01_3 = pt3(u_jamb, 0.0, head_z);
+        let mut jamb_edges = Vec::with_capacity(5);
+        jamb_edges.push((j00, j10, j00_3, j10_3, canonical_seam_segs(j00_3, j10_3, step_mm)));
+        if has_split {
+            let ze = z_eave_in_split.unwrap();
+            let jmid = Vec2::new(v_in, ze);
+            let jmid_3 = pt3(u_jamb, v_in, ze);
+            jamb_edges.push((j10, jmid, j10_3, jmid_3, canonical_seam_segs(j10_3, jmid_3, step_mm)));
+            jamb_edges.push((jmid, j11, jmid_3, j11_3, canonical_seam_segs(jmid_3, j11_3, step_mm)));
+        } else {
+            jamb_edges.push((j10, j11, j10_3, j11_3, canonical_seam_segs(j10_3, j11_3, step_mm)));
+        }
+        jamb_edges.push((j11, j01, j11_3, j01_3, canonical_seam_segs(j11_3, j01_3, step_mm)));
+        jamb_edges.push((j01, j00, j01_3, j00_3, canonical_seam_segs(j01_3, j00_3, step_mm)));
+        emit_planar_panel_3d(
+            out,
+            &jamb_edges,
+            &[],
+            |p| pt3(u_jamb, p.x, p.y),
+            n_jamb,
+            None,
+            |_, _, _| 0.0,
+            0.0,
+            obj_id,
+        );
+    }
+
+    // 4. Optional Arch/Triangular spandrel + window frame trim
+    let win = &obj.windows[win_idx];
+    let left_pos = p_a + e_dir * u_l + e_in * (0.5 * v_in);
+    let right_pos = p_a + e_dir * u_r + e_in * (0.5 * v_in);
+    let style = obj.effective_window_frame(win, scene);
+    let shape = obj.effective_window_shape(win, scene);
+    if shape != WindowShape::Square {
+        emit_window_spandrel(
+            out,
+            left_pos,
+            right_pos,
+            sill_z,
+            head_z,
+            z_top_spandrel_limit,
+            z_top_spandrel_limit,
+            v_in,
+            shape,
+            eff_tex,
+            wall_hm,
+            door_zones,
+            obj_id,
+            z_floor_offset,
+        );
+    }
+    if style != WindowFrameStyle::None {
+        emit_window_frame(
+            out,
+            left_pos,
+            right_pos,
+            sill_z,
+            head_z,
+            v_in,
+            style,
+            shape,
+            win.id,
+            obj_id,
+        );
+    }
+}
+
+fn eval_piecewise_profile_z(profile_uz: &[(f32, Vec3)], u: f32) -> f32 {
+    if profile_uz.is_empty() {
+        return 0.0;
+    }
+    if u <= profile_uz[0].0 {
+        return profile_uz[0].1.z;
+    }
+    for w in profile_uz.windows(2) {
+        if u <= w[1].0 + 1e-4 {
+            let span = (w[1].0 - w[0].0).max(1e-4);
+            let t = ((u - w[0].0) / span).clamp(0.0, 1.0);
+            return w[0].1.z + (w[1].1.z - w[0].1.z) * t;
+        }
+    }
+    profile_uz.last().unwrap().1.z
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_roof_vertical_wall_with_windows(
+    out: &mut WallMesh,
+    p_a: Vec2,
+    e_dir: Vec2,
+    e_in: Vec2,
+    v_in: f32,
+    outer_top: &[(f32, Vec3)],
+    inner_top: &[(f32, Vec3)],
+    edge_windows: &[RoofEdgeWindow],
+    step_mm: f32,
+    scene: &SceneConfig,
+    obj: &VectorObject,
+    wall_hm: Option<&Heightmap>,
+    eff_tex: &TextureConfig,
+    wall_tile_mm: f32,
+    wall_relief_mm: f32,
+    door_zones: &[DoorExclusionZone],
+    obj_id: f32,
+    z_floor_offset: f32,
+    outer_bot_edges: &mut Vec<(Vec2, Vec2, usize)>,
+    inner_bot_edges: &mut Vec<(Vec2, Vec2, usize)>,
+) {
+    if outer_top.len() < 2 || inner_top.len() < 2 {
+        return;
+    }
+    let u_out_0 = outer_top[0].0;
+    let u_out_1 = outer_top.last().unwrap().0;
+    let u_in_0 = inner_top[0].0;
+    let u_in_1 = inner_top.last().unwrap().0;
+    let z_max_top = outer_top.iter().map(|p| p.1.z).fold(1.0_f32, f32::max);
+
+    let pt3_out = |u: f32, z: f32| -> Vec3 {
+        let p = p_a + e_dir * u;
+        Vec3::new(p.x, p.y, z)
+    };
+    let pt3_in = |u: f32, z: f32| -> Vec3 {
+        let p = p_a + e_dir * u + e_in * v_in;
+        Vec3::new(p.x, p.y, z)
+    };
+
+    // Validate non-overlapping windows inside inner wall span
+    let mut holes_cw: Vec<Vec<(Vec2, Vec2, Vec3, Vec3, usize)>> = Vec::new();
+    let mut holes_cw_in: Vec<Vec<(Vec2, Vec2, Vec3, Vec3, usize)>> = Vec::new();
+    let mut valid_wins: Vec<(usize, f32, f32, f32, f32, f32)> = Vec::new();
+    let mut prev_u_r = u_in_0;
+
+    for rw in edge_windows {
+        let u_min_l = (prev_u_r + 0.8).max(u_in_0 + 0.8).max(u_out_0 + 0.8);
+        let u_max_r = (u_in_1 - 0.8).min(u_out_1 - 0.8);
+        if u_max_r - u_min_l < 3.0 {
+            continue;
+        }
+        let span = rw.span.min(u_max_r - u_min_l).max(3.0);
+        let u_c = rw.u_center.clamp(u_min_l + 0.5 * span, u_max_r - 0.5 * span);
+        let u_l = u_c - 0.5 * span;
+        let u_r = u_c + 0.5 * span;
+
+        let z_rim_in = eval_piecewise_profile_z(inner_top, u_l)
+            .min(eval_piecewise_profile_z(inner_top, 0.5 * (u_l + u_r)))
+            .min(eval_piecewise_profile_z(inner_top, u_r));
+        let head_max = z_rim_in - 0.8;
+        if head_max < 3.5 {
+            continue;
+        }
+        let sill_z = rw.sill_mm.min(head_max - 2.5).max(1.0);
+        let head_z = (sill_z + rw.height_mm).clamp(sill_z + 2.5, head_max);
+        prev_u_r = u_r;
+
+        let bl = Vec2::new(u_l, sill_z);
+        let tl = Vec2::new(u_l, head_z);
+        let tr = Vec2::new(u_r, head_z);
+        let br = Vec2::new(u_r, sill_z);
+
+        let build_hole = |is_inner: bool| -> Vec<(Vec2, Vec2, Vec3, Vec3, usize)> {
+            let m = |p: Vec2| if is_inner { pt3_in(p.x, p.y) } else { pt3_out(p.x, p.y) };
+            let (p0, p1, p2, p3) = (m(bl), m(tl), m(tr), m(br));
+            vec![
+                (bl, tl, p0, p1, canonical_seam_segs(p0, p1, step_mm)),
+                (tl, tr, p1, p2, canonical_seam_segs(p1, p2, step_mm)),
+                (tr, br, p2, p3, canonical_seam_segs(p2, p3, step_mm)),
+                (br, bl, p3, p0, canonical_seam_segs(p3, p0, step_mm)),
+            ]
+        };
+        holes_cw.push(build_hole(false));
+        holes_cw_in.push(build_hole(true));
+        valid_wins.push((rw.window_idx, u_l, u_r, sill_z, head_z, z_rim_in));
+    }
+
+    // Build CCW wall loop using the exact shared Vec3 endpoints along top & bottom seams
+    let build_wall_loop = |top: &[(f32, Vec3)]| -> Vec<(Vec2, Vec2, Vec3, Vec3, usize)> {
+        let mut pts = Vec::with_capacity(top.len() + 2);
+        let p_bl = top[0].1;
+        let p_br = top.last().unwrap().1;
+        pts.push((Vec2::new(top[0].0, 0.0), Vec3::new(p_bl.x, p_bl.y, 0.0)));
+        pts.push((Vec2::new(top.last().unwrap().0, 0.0), Vec3::new(p_br.x, p_br.y, 0.0)));
+        for &(u, p3) in top.iter().rev() {
+            pts.push((Vec2::new(u, p3.z), p3));
+        }
+        (0..pts.len())
+            .map(|k| {
+                let (a2, a3) = pts[k];
+                let (b2, b3) = pts[(k + 1) % pts.len()];
+                (a2, b2, a3, b3, canonical_seam_segs(a3, b3, step_mm))
+            })
+            .collect()
+    };
+
+    let outer_loop = build_wall_loop(outer_top);
+    let inner_loop = build_wall_loop(inner_top);
+    let n_out = Vec3::new(e_in.x, e_in.y, 0.0) * -1.0;
+    let n_in = Vec3::new(e_in.x, e_in.y, 0.0);
+    let max_inward = (v_in * 0.22).min(1.25);
+
+    let has_base_hm = wall_hm.is_some() && wall_relief_mm > 0.01;
+    let wall_dense = if has_base_hm || eff_tex.has_grime_effect(has_base_hm) {
+        Some(step_mm)
+    } else {
+        None
+    };
+
+    emit_planar_panel_3d(
+        out,
+        &outer_loop,
+        &holes_cw,
+        |p| pt3_out(p.x, p.y),
+        n_out,
+        wall_dense,
+        |p2, wp, min_d| {
+            eval_wall_panel_disp(
+                Vec2::new(wp.x, wp.y),
+                p2.y,
+                z_max_top,
+                min_d,
+                p2.x,
+                wall_hm,
+                eff_tex,
+                wall_tile_mm,
+                wall_relief_mm,
+                max_inward,
+                door_zones,
+                z_floor_offset,
+            )
+        },
+        0.0,
+        obj_id,
+    );
+    emit_planar_panel_3d(
+        out,
+        &inner_loop,
+        &holes_cw_in,
+        |p| pt3_in(p.x, p.y),
+        n_in,
+        None,
+        |_, _, _| 0.0,
+        0.0,
+        obj_id,
+    );
+
+    let b0_out = Vec2::new(outer_loop[0].2.x, outer_loop[0].2.y);
+    let b1_out = Vec2::new(outer_loop[0].3.x, outer_loop[0].3.y);
+    let b0_in = Vec2::new(inner_loop[0].2.x, inner_loop[0].2.y);
+    let b1_in = Vec2::new(inner_loop[0].3.x, inner_loop[0].3.y);
+    outer_bot_edges.push((b0_out, b1_out, outer_loop[0].4));
+    inner_bot_edges.push((b0_in, b1_in, inner_loop[0].4));
+
+    for (win_idx, u_l, u_r, sill_z, head_z, z_rim_in) in valid_wins {
+        emit_roof_window_reveals_and_trim(
+            out,
+            p_a,
+            e_dir,
+            e_in,
+            v_in,
+            u_l,
+            u_r,
+            sill_z,
+            head_z,
+            None,
+            z_rim_in,
+            step_mm,
+            obj,
+            win_idx,
+            scene,
+            wall_hm,
+            eff_tex,
+            door_zones,
+            obj_id,
+            z_floor_offset,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_sloped_roof_face_with_dormers(
+    out: &mut WallMesh,
+    p_a: Vec2,
+    p_b: Vec2,
+    q_a: Vec2,
+    q_b: Vec2,
+    slope_shape: RoofSlopeShape,
+    z_eave: f32,
+    z_top_out: f32,
+    z_eave_in: f32,
+    z_top_in: f32,
+    edge_windows: &[RoofEdgeWindow],
+    step_mm: f32,
+    scene: &SceneConfig,
+    obj: &VectorObject,
+    wall_hm: Option<&Heightmap>,
+    eff_tex: &TextureConfig,
+    wall_tile_mm: f32,
+    wall_relief_mm: f32,
+    door_zones: &[DoorExclusionZone],
+    roof_hm: &Heightmap,
+    roof_tile_mm: f32,
+    roof_relief_mm: f32,
+    roof_mat_id: f32,
+    obj_id: f32,
+    z_floor_offset: f32,
+    outer_bot_edges: &mut Vec<(Vec2, Vec2, usize)>,
+    inner_bot_edges: &mut Vec<(Vec2, Vec2, usize)>,
+) {
+    let edge_len = p_a.distance(p_b);
+    if edge_len < 1.0 {
+        return;
+    }
+    let e_dir = (p_b - p_a) / edge_len;
+    let e_in = Vec2::new(-e_dir.y, e_dir.x);
+
+    let (v_out_max, u_in_0, u_in_1, v_in_0, v_in_1, v_in_max, is_tri, u_apex, v_apex, quad_corners) =
+        match slope_shape {
+            RoofSlopeShape::Quad {
+                v_out_max,
+                u_in_0,
+                u_in_1,
+                v_in_max,
+                top_out_l3,
+                top_out_r3,
+                top_in_l3,
+                top_in_r3,
+            } => {
+                let vin = (q_a - p_a).dot(e_in);
+                (
+                    v_out_max,
+                    u_in_0,
+                    u_in_1,
+                    vin,
+                    vin,
+                    v_in_max,
+                    false,
+                    0.0,
+                    v_out_max,
+                    Some((Vec2::ZERO, top_out_l3, top_out_r3, top_in_l3, top_in_r3)),
+                )
+            }
+            RoofSlopeShape::Triangle {
+                apex_2d,
+                u_apex,
+                v_apex,
+                u_in_0,
+                u_in_1,
+                v_in_0,
+                v_in_1,
+            } => (
+                v_apex,
+                u_in_0,
+                u_in_1,
+                v_in_0,
+                v_in_1,
+                v_apex,
+                true,
+                u_apex,
+                v_apex,
+                Some((apex_2d, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)),
+            ),
+        };
+
+    let is_parallel_inner = (v_in_0 - v_in_1).abs() <= 0.15;
+    let v_in = 0.5 * (v_in_0 + v_in_1);
+    let slope_tan_out = ((z_top_out - z_eave) / v_out_max.max(0.5)).max(0.04);
+    let slope_tan_in = ((z_top_in - z_eave_in) / (v_in_max - v_in).max(0.5)).max(0.04);
+
+    let pt3_out_uv = |u: f32, v: f32| -> Vec3 {
+        let p = p_a + e_dir * u + e_in * v;
+        Vec3::new(p.x, p.y, z_eave + slope_tan_out * v)
+    };
+    let pt3_in_uv = |u: f32, v: f32| -> Vec3 {
+        let p = p_a + e_dir * u + e_in * v;
+        Vec3::new(p.x, p.y, z_eave_in + slope_tan_in * (v - v_in))
+    };
+    let pt3_out_uz = |u: f32, v: f32, z: f32| -> Vec3 {
+        let p = p_a + e_dir * u + e_in * v;
+        Vec3::new(p.x, p.y, z)
+    };
+
+    // Triangle hip-edge clearance helpers in (u, v) plan coordinates
+    let v_limit_out = |u: f32| -> f32 {
+        if !is_tri {
+            return v_out_max - 0.6;
+        }
+        let mut vm = v_apex - 0.8;
+        if u_apex > 1e-3 {
+            vm = vm.min((u - 0.6) * v_apex / u_apex);
+        }
+        if edge_len - u_apex > 1e-3 {
+            vm = vm.min((edge_len - 0.6 - u) * v_apex / (edge_len - u_apex));
+        }
+        vm
+    };
+    let v_limit_in = |u: f32| -> f32 {
+        if !is_tri {
+            return v_in_max - 0.5;
+        }
+        let dv = (v_apex - v_in).max(0.5);
+        let mut vm = v_apex - 0.6;
+        if u_apex - u_in_0 > 1e-3 {
+            vm = vm.min(v_in + (u - u_in_0 - 0.5) * dv / (u_apex - u_in_0));
+        }
+        if u_in_1 - u_apex > 1e-3 {
+            vm = vm.min(v_in + (u_in_1 - 0.5 - u) * dv / (u_in_1 - u_apex));
+        }
+        vm
+    };
+
+    // Classify windows along this edge into Dormers vs pure eave-wall windows
+    let mut dormers: Vec<DormerGeom> = Vec::new();
+    let mut eave_windows: Vec<EaveWindowHole> = Vec::new();
+
+    if is_parallel_inner && v_in >= 1.0 {
+        let mut prev_u_out_r = 0.0_f32;
+        let mut prev_u_r_any = u_in_0;
+
+        for rw in edge_windows {
+            let t_cheek = v_in.min(rw.span * 0.35).max(1.2);
+            let u_min_l = (0.6 + t_cheek)
+                .max(u_in_0 + 0.6)
+                .max(prev_u_out_r + 0.8 + t_cheek)
+                .max(prev_u_r_any + 0.8);
+            let u_max_r = (edge_len - 0.6 - t_cheek).min(u_in_1 - 0.6);
+            if u_max_r - u_min_l < 3.0 {
+                continue;
+            }
+            let max_avail_span = u_max_r - u_min_l;
+            let mut span = rw.span.min(max_avail_span).max(3.0);
+            let desired_head = rw.sill_mm + rw.height_mm;
+
+            // Pure eave-wall window if entire opening comfortably fits below z_eave_in
+            if desired_head + 0.8 <= z_eave_in {
+                let u_c = rw.u_center.clamp(u_min_l + 0.5 * span, u_max_r - 0.5 * span);
+                let u_l = u_c - 0.5 * span;
+                let u_r = u_c + 0.5 * span;
+                let sill_z = rw.sill_mm.clamp(1.0, (z_eave_in - 3.3).max(1.0));
+                let head_z = desired_head.clamp(sill_z + 2.5, z_eave_in - 0.8);
+                if head_z >= sill_z + 2.5 {
+                    eave_windows.push(EaveWindowHole {
+                        win_idx: rw.window_idx,
+                        u_l,
+                        u_r,
+                        sill_z,
+                        head_z,
+                    });
+                    prev_u_out_r = u_r + 0.2;
+                    prev_u_r_any = u_r;
+                }
+                continue;
+            }
+
+            // Dormer window on sloped roof face: search pitch/span if needed to clear hip/ridge
+            let mut chosen: Option<DormerGeom> = None;
+            'fit_loop: for &pitch in &[0.58_f32, 0.44_f32, 0.32_f32] {
+                for &span_scale in &[1.0_f32, 0.78_f32, 0.58_f32] {
+                    let s_cand = (span * span_scale).max(3.0).min(max_avail_span);
+                    let u_c = rw.u_center.clamp(u_min_l + 0.5 * s_cand, u_max_r - 0.5 * s_cand);
+                    let u_l = u_c - 0.5 * s_cand;
+                    let u_r = u_c + 0.5 * s_cand;
+                    let u_out_l = u_l - t_cheek;
+                    let u_out_r = u_r + t_cheek;
+                    let u_mid = u_c;
+
+                    let cos_phi = (1.0_f32 + pitch * pitch).sqrt().recip();
+                    let sin_phi = pitch * cos_phi;
+                    let dz_cheek = t_cheek * (1.0 - sin_phi) / cos_phi;
+                    let inner_rise = 0.5 * s_cand * pitch;
+                    let outer_rise = (0.5 * s_cand + t_cheek) * pitch;
+
+                    let v_out_eave_max = v_limit_out(u_out_l).min(v_limit_out(u_out_r));
+                    let v_out_mid_max = v_limit_out(u_mid);
+                    let v_in_eave_max = v_limit_in(u_l).min(v_limit_in(u_r));
+                    let v_in_mid_max = v_limit_in(u_mid);
+
+                    if v_out_eave_max <= 0.3
+                        || v_out_mid_max <= 0.5
+                        || v_in_eave_max <= v_in + 0.2
+                        || v_in_mid_max <= v_in + 0.4
+                    {
+                        continue;
+                    }
+
+                    let z_de_in_max = (z_eave + slope_tan_out * v_out_eave_max - dz_cheek)
+                        .min(z_eave + slope_tan_out * v_out_mid_max - dz_cheek - outer_rise)
+                        .min(z_eave_in + slope_tan_in * (v_in_eave_max - v_in))
+                        .min(z_eave_in + slope_tan_in * (v_in_mid_max - v_in) - inner_rise);
+                    let z_de_in_min = (z_eave_in + 1.35).max(z_eave + 0.8 - dz_cheek);
+                    if z_de_in_max < z_de_in_min {
+                        continue;
+                    }
+                    let head_z_max = z_de_in_max - 1.0;
+                    let head_z_min = (z_de_in_min - 1.0).max(z_eave_in + 0.35);
+                    if head_z_max < head_z_min || head_z_max < 3.6 {
+                        continue;
+                    }
+
+                    let mut sill_z = rw.sill_mm.clamp(1.0, (head_z_max - 2.5).max(1.0));
+                    let mut head_z = desired_head.clamp(sill_z + 2.5, head_z_max);
+                    if head_z < head_z_min {
+                        head_z = head_z_min.min(head_z_max);
+                        if head_z - sill_z < 2.5 {
+                            sill_z = (head_z - 2.5).max(1.0);
+                        }
+                    }
+                    if head_z - sill_z < 2.2 {
+                        continue;
+                    }
+                    // Prevent micro-edges (< 0.25 mm) when sill_z lands right on z_eave_in
+                    if (sill_z - z_eave_in).abs() < 0.25 {
+                        if z_eave_in + 0.25 <= head_z - 2.2 {
+                            sill_z = z_eave_in + 0.25;
+                        } else if z_eave_in - 0.25 >= 1.0 {
+                            sill_z = z_eave_in - 0.25;
+                        } else {
+                            continue;
+                        }
+                    }
+
+                    let z_de_in = (head_z + 1.0).max(z_de_in_min);
+                    let z_de_out = z_de_in + dz_cheek;
+                    let z_dp_in = z_de_in + inner_rise;
+                    let z_dp_out = z_de_out + outer_rise;
+                    let v_eave_out = (z_de_out - z_eave) / slope_tan_out;
+                    let v_peak_out = (z_dp_out - z_eave) / slope_tan_out;
+                    let v_eave_in = v_in + (z_de_in - z_eave_in) / slope_tan_in;
+                    let v_peak_in = v_in + (z_dp_in - z_eave_in) / slope_tan_in;
+
+                    chosen = Some(DormerGeom {
+                        win_idx: rw.window_idx,
+                        u_out_l,
+                        u_out_r,
+                        u_l,
+                        u_r,
+                        u_mid,
+                        sill_z,
+                        head_z,
+                        z_de_out,
+                        z_dp_out,
+                        z_de_in,
+                        z_dp_in,
+                        v_eave_out,
+                        v_peak_out,
+                        v_eave_in,
+                        v_peak_in,
+                    });
+                    span = s_cand;
+                    break 'fit_loop;
+                }
+            }
+
+            if let Some(d) = chosen {
+                prev_u_out_r = d.u_out_r;
+                prev_u_r_any = d.u_r;
+                // Drop any eave window that accidentally overlaps this dormer's outer cheeks
+                eave_windows.retain(|ew| ew.u_r + 0.6 <= d.u_out_l || ew.u_l >= d.u_out_r + 0.6);
+                let _ = span;
+                dormers.push(d);
+            }
+        }
+    }
+
+    let max_inward = (v_in.max(1.2) * 0.22).min(1.25);
+    let has_base_hm = wall_hm.is_some() && wall_relief_mm > 0.01;
+    let wall_dense = if has_base_hm || eff_tex.has_grime_effect(has_base_hm) {
+        Some(step_mm)
+    } else {
+        None
+    };
+    let roof_dense = if roof_relief_mm > 0.01 {
+        Some(step_mm)
+    } else {
+        None
+    };
+    let n_out_wall = Vec3::new(e_in.x, e_in.y, 0.0) * -1.0;
+    let n_in_wall = Vec3::new(e_in.x, e_in.y, 0.0);
+    let e_dir3 = Vec3::new(e_dir.x, e_dir.y, 0.0);
+
+    // 1. Eave walls (outer and inner) outside dormers
+    let emit_wall_span = |out: &mut WallMesh,
+                          u0: f32,
+                          u1: f32,
+                          is_inner: bool,
+                          bot_collector: &mut Vec<(Vec2, Vec2, usize)>| {
+        if u1 - u0 < 0.05 {
+            return;
+        }
+        let v_val = if is_inner { v_in } else { 0.0 };
+        let z_top = if is_inner { z_eave_in } else { z_eave };
+        let wall_pt_xy = |u: f32| -> Vec2 {
+            if !is_inner {
+                if u.abs() < 1e-4 {
+                    p_a
+                } else if (u - edge_len).abs() < 1e-4 {
+                    p_b
+                } else {
+                    p_a + e_dir * u
+                }
+            } else if (u - u_in_0).abs() < 1e-4 {
+                q_a
+            } else if (u - u_in_1).abs() < 1e-4 {
+                q_b
+            } else {
+                p_a + e_dir * u + e_in * v_in
+            }
+        };
+        let p2 = [
+            Vec2::new(u0, 0.0),
+            Vec2::new(u1, 0.0),
+            Vec2::new(u1, z_top),
+            Vec2::new(u0, z_top),
+        ];
+        let p3: Vec<Vec3> = p2
+            .iter()
+            .map(|&p| {
+                let xy = wall_pt_xy(p.x);
+                Vec3::new(xy.x, xy.y, p.y)
+            })
+            .collect();
+        let outer_loop: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = (0..4)
+            .map(|k| {
+                let a = p2[k];
+                let b = p2[(k + 1) % 4];
+                (a, b, p3[k], p3[(k + 1) % 4], canonical_seam_segs(p3[k], p3[(k + 1) % 4], step_mm))
+            })
+            .collect();
+        bot_collector.push((
+            wall_pt_xy(u0),
+            wall_pt_xy(u1),
+            outer_loop[0].4,
+        ));
+
+        let mut span_holes: Vec<Vec<(Vec2, Vec2, Vec3, Vec3, usize)>> = Vec::new();
+        for ew in &eave_windows {
+            if ew.u_l > u0 + 0.05 && ew.u_r < u1 - 0.05 {
+                let h2 = [
+                    Vec2::new(ew.u_l, ew.sill_z),
+                    Vec2::new(ew.u_l, ew.head_z),
+                    Vec2::new(ew.u_r, ew.head_z),
+                    Vec2::new(ew.u_r, ew.sill_z),
+                ];
+                let h3: Vec<Vec3> = h2.iter().map(|&p| pt3_out_uz(p.x, v_val, p.y)).collect();
+                span_holes.push(
+                    (0..4)
+                        .map(|k| {
+                            (
+                                h2[k],
+                                h2[(k + 1) % 4],
+                                h3[k],
+                                h3[(k + 1) % 4],
+                                canonical_seam_segs(h3[k], h3[(k + 1) % 4], step_mm),
+                            )
+                        })
+                        .collect(),
+                );
+            }
+        }
+
+        if is_inner {
+            emit_planar_panel_3d(
+                out,
+                &outer_loop,
+                &span_holes,
+                |p| pt3_out_uz(p.x, v_in, p.y),
+                n_in_wall,
+                None,
+                |_, _, _| 0.0,
+                0.0,
+                obj_id,
+            );
+        } else {
+            emit_planar_panel_3d(
+                out,
+                &outer_loop,
+                &span_holes,
+                |p| pt3_out_uz(p.x, 0.0, p.y),
+                n_out_wall,
+                wall_dense,
+                |p2, wp, min_d| {
+                    eval_wall_panel_disp(
+                        Vec2::new(wp.x, wp.y),
+                        p2.y,
+                        z_eave,
+                        min_d,
+                        p2.x,
+                        wall_hm,
+                        eff_tex,
+                        wall_tile_mm,
+                        wall_relief_mm,
+                        max_inward,
+                        door_zones,
+                        z_floor_offset,
+                    )
+                },
+                0.0,
+                obj_id,
+            );
+        }
+    };
+
+    if dormers.is_empty() {
+        emit_wall_span(out, 0.0, edge_len, false, outer_bot_edges);
+        if is_parallel_inner {
+            emit_wall_span(out, u_in_0, u_in_1, true, inner_bot_edges);
+        } else {
+            // Non-parallel fallback inner wall quad using exact endpoints q_a -> q_b
+            let qb0 = Vec2::new(0.0, 0.0);
+            let qb1 = Vec2::new(q_a.distance(q_b), 0.0);
+            let qt1 = Vec2::new(qb1.x, z_eave_in);
+            let qt0 = Vec2::new(0.0, z_eave_in);
+            let qdir = (q_b - q_a).normalize_or(e_dir);
+            let qin = Vec2::new(-qdir.y, qdir.x);
+            let lift_q = |p: Vec2| {
+                let xy = q_a + qdir * p.x;
+                Vec3::new(xy.x, xy.y, p.y)
+            };
+            let qloop: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = [(qb0, qb1), (qb1, qt1), (qt1, qt0), (qt0, qb0)]
+                .into_iter()
+                .map(|(a, b)| {
+                    let a3 = lift_q(a);
+                    let b3 = lift_q(b);
+                    (a, b, a3, b3, canonical_seam_segs(a3, b3, step_mm))
+                })
+                .collect();
+            inner_bot_edges.push((q_a, q_b, qloop[0].4));
+            emit_planar_panel_3d(
+                out,
+                &qloop,
+                &[],
+                lift_q,
+                Vec3::new(qin.x, qin.y, 0.0),
+                None,
+                |_, _, _| 0.0,
+                0.0,
+                obj_id,
+            );
+        }
+    } else {
+        let mut cursor_out = 0.0_f32;
+        for d in &dormers {
+            emit_wall_span(out, cursor_out, d.u_out_l, false, outer_bot_edges);
+            let f0_3 = pt3_out_uz(d.u_out_l, 0.0, 0.0);
+            let f1_3 = pt3_out_uz(d.u_out_r, 0.0, 0.0);
+            outer_bot_edges.push((
+                p_a + e_dir * d.u_out_l,
+                p_a + e_dir * d.u_out_r,
+                canonical_seam_segs(f0_3, f1_3, step_mm),
+            ));
+            cursor_out = d.u_out_r;
+        }
+        emit_wall_span(out, cursor_out, edge_len, false, outer_bot_edges);
+
+        let mut cursor_in = u_in_0;
+        for d in &dormers {
+            emit_wall_span(out, cursor_in, d.u_l, true, inner_bot_edges);
+            let a0_3 = pt3_out_uz(d.u_l, v_in, 0.0);
+            let a1_3 = pt3_out_uz(d.u_r, v_in, 0.0);
+            inner_bot_edges.push((
+                p_a + e_dir * d.u_l + e_in * v_in,
+                p_a + e_dir * d.u_r + e_in * v_in,
+                canonical_seam_segs(a0_3, a1_3, step_mm),
+            ));
+            cursor_in = d.u_r;
+        }
+        emit_wall_span(out, cursor_in, u_in_1, true, inner_bot_edges);
+    }
+
+    for ew in &eave_windows {
+        emit_roof_window_reveals_and_trim(
+            out,
+            p_a,
+            e_dir,
+            e_in,
+            v_in,
+            ew.u_l,
+            ew.u_r,
+            ew.sill_z,
+            ew.head_z,
+            None,
+            z_eave_in,
+            step_mm,
+            obj,
+            ew.win_idx,
+            scene,
+            wall_hm,
+            eff_tex,
+            door_zones,
+            obj_id,
+            z_floor_offset,
+        );
+    }
+
+    // 2. Notched outer main roof face (u, v) using exact shared structural corner Vec3s
+    let (apex_2d, top_out_l3, top_out_r3, top_in_l3, top_in_r3) = quad_corners.unwrap();
+    let mut outer_roof_pts: Vec<(Vec2, Vec3)> = Vec::with_capacity(8 + dormers.len() * 5);
+    outer_roof_pts.push((Vec2::new(0.0, 0.0), Vec3::new(p_a.x, p_a.y, z_eave)));
+    for d in &dormers {
+        for uv in [
+            Vec2::new(d.u_out_l, 0.0),
+            Vec2::new(d.u_out_l, d.v_eave_out),
+            Vec2::new(d.u_mid, d.v_peak_out),
+            Vec2::new(d.u_out_r, d.v_eave_out),
+            Vec2::new(d.u_out_r, 0.0),
+        ] {
+            outer_roof_pts.push((uv, pt3_out_uv(uv.x, uv.y)));
+        }
+    }
+    outer_roof_pts.push((Vec2::new(edge_len, 0.0), Vec3::new(p_b.x, p_b.y, z_eave)));
+    if is_tri {
+        outer_roof_pts.push((
+            Vec2::new(u_apex, v_apex),
+            Vec3::new(apex_2d.x, apex_2d.y, z_top_out),
+        ));
+    } else {
+        outer_roof_pts.push((Vec2::new(edge_len, v_out_max), top_out_r3));
+        outer_roof_pts.push((Vec2::new(0.0, v_out_max), top_out_l3));
+    }
+    let outer_roof_edges: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = (0..outer_roof_pts.len())
+        .map(|k| {
+            let (a, a3) = outer_roof_pts[k];
+            let (b, b3) = outer_roof_pts[(k + 1) % outer_roof_pts.len()];
+            (a, b, a3, b3, canonical_seam_segs(a3, b3, step_mm))
+        })
+        .collect();
+    let tangent_v_out = Vec3::new(e_in.x, e_in.y, slope_tan_out);
+    let n_roof_out = {
+        let v = e_dir3.cross(tangent_v_out).normalize_or(Vec3::Z);
+        if v.z >= 0.0 { v } else { -v }
+    };
+    emit_planar_panel_3d(
+        out,
+        &outer_roof_edges,
+        &[],
+        |p| pt3_out_uv(p.x, p.y),
+        n_roof_out,
+        roof_dense,
+        |p2, _, min_d| {
+            eval_roof_panel_disp(
+                p2.x,
+                p2.y * (1.0 + slope_tan_out * slope_tan_out).sqrt(),
+                min_d,
+                roof_hm,
+                roof_tile_mm,
+                roof_relief_mm,
+            )
+        },
+        roof_mat_id,
+        obj_id,
+    );
+
+    // 3. Notched inner main roof ceiling using exact shared structural corner Vec3s
+    if is_parallel_inner {
+        let mut inner_roof_pts: Vec<(Vec2, Vec3)> = Vec::with_capacity(8 + dormers.len() * 5);
+        inner_roof_pts.push((Vec2::new(u_in_0, v_in), Vec3::new(q_a.x, q_a.y, z_eave_in)));
+        for d in &dormers {
+            for uv in [
+                Vec2::new(d.u_l, v_in),
+                Vec2::new(d.u_l, d.v_eave_in),
+                Vec2::new(d.u_mid, d.v_peak_in),
+                Vec2::new(d.u_r, d.v_eave_in),
+                Vec2::new(d.u_r, v_in),
+            ] {
+                inner_roof_pts.push((uv, pt3_in_uv(uv.x, uv.y)));
+            }
+        }
+        inner_roof_pts.push((Vec2::new(u_in_1, v_in), Vec3::new(q_b.x, q_b.y, z_eave_in)));
+        if is_tri {
+            inner_roof_pts.push((
+                Vec2::new(u_apex, v_apex),
+                Vec3::new(apex_2d.x, apex_2d.y, z_top_in),
+            ));
+        } else {
+            inner_roof_pts.push((Vec2::new(u_in_1, v_in_max), top_in_r3));
+            inner_roof_pts.push((Vec2::new(u_in_0, v_in_max), top_in_l3));
+        }
+        let inner_roof_edges: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = (0..inner_roof_pts.len())
+            .map(|k| {
+                let (a, a3) = inner_roof_pts[k];
+                let (b, b3) = inner_roof_pts[(k + 1) % inner_roof_pts.len()];
+                (a, b, a3, b3, canonical_seam_segs(a3, b3, step_mm))
+            })
+            .collect();
+        let tangent_v_in = Vec3::new(e_in.x, e_in.y, slope_tan_in);
+        let n_in_plane = {
+            let v = e_dir3.cross(tangent_v_in).normalize_or(Vec3::Z);
+            if v.z <= 0.0 { v } else { -v }
+        };
+        emit_planar_panel_3d(
+            out,
+            &inner_roof_edges,
+            &[],
+            |p| pt3_in_uv(p.x, p.y),
+            n_in_plane,
+            None,
+            |_, _, _| 0.0,
+            0.0,
+            obj_id,
+        );
+    } else {
+        // Non-parallel triangle ceiling using exact inner endpoints q_a, q_b
+        let qa_uv = Vec2::new(u_in_0, v_in_0);
+        let qb_uv = Vec2::new(u_in_1, v_in_1);
+        let apex_uv = Vec2::new(u_apex, v_apex);
+        let qa_3 = Vec3::new(q_a.x, q_a.y, z_eave_in);
+        let qb_3 = Vec3::new(q_b.x, q_b.y, z_eave_in);
+        let apx_3 = Vec3::new(apex_2d.x, apex_2d.y, z_top_in);
+        let n_tri = (qb_3 - qa_3).cross(apx_3 - qa_3).normalize_or(-Vec3::Z);
+        let n_in_plane = if n_tri.z <= 0.0 { n_tri } else { -n_tri };
+        let e3 = [
+            (qa_uv, qb_uv, qa_3, qb_3, canonical_seam_segs(qa_3, qb_3, step_mm)),
+            (qb_uv, apex_uv, qb_3, apx_3, canonical_seam_segs(qb_3, apx_3, step_mm)),
+            (apex_uv, qa_uv, apx_3, qa_3, canonical_seam_segs(apx_3, qa_3, step_mm)),
+        ];
+        emit_planar_panel_3d(
+            out,
+            &e3,
+            &[],
+            |p| {
+                // Linear barycentric height in this triangle
+                let xy = p_a + e_dir * p.x + e_in * p.y;
+                let area_all = (qb_uv - qa_uv).perp_dot(apex_uv - qa_uv).max(1e-4);
+                let w_apx = ((qb_uv - qa_uv).perp_dot(p - qa_uv) / area_all).clamp(0.0, 1.0);
+                Vec3::new(xy.x, xy.y, z_eave_in + (z_top_in - z_eave_in) * w_apx)
+            },
+            n_in_plane,
+            None,
+            |_, _, _| 0.0,
+            0.0,
+            obj_id,
+        );
+    }
+
+    // 4. Emit full 3D dormer assemblies (front wall, inner apron+header, cheeks, dormer gable roof & ceiling, reveals & frame)
+    for d in &dormers {
+        // 4a. Outer dormer front pentagon at v = 0 with CW window hole
+        let out_front_pts2 = [
+            Vec2::new(d.u_out_l, 0.0),
+            Vec2::new(d.u_out_r, 0.0),
+            Vec2::new(d.u_out_r, z_eave),
+            Vec2::new(d.u_out_r, d.z_de_out),
+            Vec2::new(d.u_mid, d.z_dp_out),
+            Vec2::new(d.u_out_l, d.z_de_out),
+            Vec2::new(d.u_out_l, z_eave),
+        ];
+        let out_front_edges: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = (0..out_front_pts2.len())
+            .map(|k| {
+                let a = out_front_pts2[k];
+                let b = out_front_pts2[(k + 1) % out_front_pts2.len()];
+                let a3 = pt3_out_uz(a.x, 0.0, a.y);
+                let b3 = pt3_out_uz(b.x, 0.0, b.y);
+                (a, b, a3, b3, canonical_seam_segs(a3, b3, step_mm))
+            })
+            .collect();
+        let hole_pts2 = [
+            Vec2::new(d.u_l, d.sill_z),
+            Vec2::new(d.u_l, d.head_z),
+            Vec2::new(d.u_r, d.head_z),
+            Vec2::new(d.u_r, d.sill_z),
+        ];
+        let hole_edges: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = (0..4)
+            .map(|k| {
+                let a = hole_pts2[k];
+                let b = hole_pts2[(k + 1) % 4];
+                let a3 = pt3_out_uz(a.x, 0.0, a.y);
+                let b3 = pt3_out_uz(b.x, 0.0, b.y);
+                (a, b, a3, b3, canonical_seam_segs(a3, b3, step_mm))
+            })
+            .collect();
+        emit_planar_panel_3d(
+            out,
+            &out_front_edges,
+            &[hole_edges],
+            |p| pt3_out_uz(p.x, 0.0, p.y),
+            n_out_wall,
+            wall_dense,
+            |p2, wp, min_d| {
+                eval_wall_panel_disp(
+                    Vec2::new(wp.x, wp.y),
+                    p2.y,
+                    d.z_dp_out,
+                    min_d,
+                    p2.x,
+                    wall_hm,
+                    eff_tex,
+                    wall_tile_mm,
+                    wall_relief_mm,
+                    max_inward,
+                    door_zones,
+                    z_floor_offset,
+                )
+            },
+            0.0,
+            obj_id,
+        );
+
+        // 4b. Inner dormer apron (0..sill_z) & inner header (head_z..z_dp_in) at v = v_in
+        let mut apron_pts2 = Vec::with_capacity(6);
+        apron_pts2.push(Vec2::new(d.u_l, 0.0));
+        apron_pts2.push(Vec2::new(d.u_r, 0.0));
+        if d.sill_z > z_eave_in + 0.05 {
+            apron_pts2.push(Vec2::new(d.u_r, z_eave_in));
+        }
+        apron_pts2.push(Vec2::new(d.u_r, d.sill_z));
+        apron_pts2.push(Vec2::new(d.u_l, d.sill_z));
+        if d.sill_z > z_eave_in + 0.05 {
+            apron_pts2.push(Vec2::new(d.u_l, z_eave_in));
+        }
+        let apron_edges: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = (0..apron_pts2.len())
+            .map(|k| {
+                let a = apron_pts2[k];
+                let b = apron_pts2[(k + 1) % apron_pts2.len()];
+                let a3 = pt3_out_uz(a.x, v_in, a.y);
+                let b3 = pt3_out_uz(b.x, v_in, b.y);
+                (a, b, a3, b3, canonical_seam_segs(a3, b3, step_mm))
+            })
+            .collect();
+        emit_planar_panel_3d(
+            out,
+            &apron_edges,
+            &[],
+            |p| pt3_out_uz(p.x, v_in, p.y),
+            n_in_wall,
+            None,
+            |_, _, _| 0.0,
+            0.0,
+            obj_id,
+        );
+
+        let hdr_pts2 = [
+            Vec2::new(d.u_l, d.head_z),
+            Vec2::new(d.u_r, d.head_z),
+            Vec2::new(d.u_r, d.z_de_in),
+            Vec2::new(d.u_mid, d.z_dp_in),
+            Vec2::new(d.u_l, d.z_de_in),
+        ];
+        let hdr_edges: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = (0..hdr_pts2.len())
+            .map(|k| {
+                let a = hdr_pts2[k];
+                let b = hdr_pts2[(k + 1) % hdr_pts2.len()];
+                let a3 = pt3_out_uz(a.x, v_in, a.y);
+                let b3 = pt3_out_uz(b.x, v_in, b.y);
+                (a, b, a3, b3, canonical_seam_segs(a3, b3, step_mm))
+            })
+            .collect();
+        emit_planar_panel_3d(
+            out,
+            &hdr_edges,
+            &[],
+            |p| pt3_out_uz(p.x, v_in, p.y),
+            n_in_wall,
+            None,
+            |_, _, _| 0.0,
+            0.0,
+            obj_id,
+        );
+
+        // 4c. Outer side cheeks (-e_dir on left u_out_l, +e_dir on right u_out_r)
+        for (u_chk, n_chk) in [(d.u_out_l, -e_dir3), (d.u_out_r, e_dir3)] {
+            let chk_pts2 = [
+                Vec2::new(0.0, z_eave),
+                Vec2::new(d.v_eave_out, d.z_de_out),
+                Vec2::new(0.0, d.z_de_out),
+            ];
+            let chk_edges: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = (0..3)
+                .map(|k| {
+                    let a = chk_pts2[k];
+                    let b = chk_pts2[(k + 1) % 3];
+                    let a3 = pt3_out_uz(u_chk, a.x, a.y);
+                    let b3 = pt3_out_uz(u_chk, b.x, b.y);
+                    (a, b, a3, b3, canonical_seam_segs(a3, b3, step_mm))
+                })
+                .collect();
+            emit_planar_panel_3d(
+                out,
+                &chk_edges,
+                &[],
+                |p| pt3_out_uz(u_chk, p.x, p.y),
+                n_chk,
+                wall_dense,
+                |p2, wp, min_d| {
+                    eval_wall_panel_disp(
+                        Vec2::new(wp.x, wp.y),
+                        p2.y,
+                        d.z_de_out,
+                        min_d,
+                        p2.x,
+                        wall_hm,
+                        eff_tex,
+                        wall_tile_mm,
+                        wall_relief_mm,
+                        max_inward,
+                        door_zones,
+                        z_floor_offset,
+                    )
+                },
+                0.0,
+                obj_id,
+            );
+        }
+
+        // 4d. Inner side cheeks (+e_dir on left u_l, -e_dir on right u_r)
+        for (u_chk, n_chk) in [(d.u_l, e_dir3), (d.u_r, -e_dir3)] {
+            let mut chk_pts2 = Vec::with_capacity(5);
+            chk_pts2.push(Vec2::new(v_in, z_eave_in));
+            chk_pts2.push(Vec2::new(d.v_eave_in, d.z_de_in));
+            chk_pts2.push(Vec2::new(v_in, d.z_de_in));
+            if d.head_z > z_eave_in + 0.05 && d.head_z < d.z_de_in - 0.05 {
+                chk_pts2.push(Vec2::new(v_in, d.head_z));
+            }
+            if d.sill_z > z_eave_in + 0.05 && d.sill_z < d.head_z - 0.05 {
+                chk_pts2.push(Vec2::new(v_in, d.sill_z));
+            }
+            let chk_edges: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = (0..chk_pts2.len())
+                .map(|k| {
+                    let a = chk_pts2[k];
+                    let b = chk_pts2[(k + 1) % chk_pts2.len()];
+                    let a3 = pt3_out_uz(u_chk, a.x, a.y);
+                    let b3 = pt3_out_uz(u_chk, b.x, b.y);
+                    (a, b, a3, b3, canonical_seam_segs(a3, b3, step_mm))
+                })
+                .collect();
+            emit_planar_panel_3d(
+                out,
+                &chk_edges,
+                &[],
+                |p| pt3_out_uz(u_chk, p.x, p.y),
+                n_chk,
+                None,
+                |_, _, _| 0.0,
+                0.0,
+                obj_id,
+            );
+        }
+
+        // 4e. Dormer outer mini-gable roof (left & right sloped panels)
+        let emit_dormer_slope = |out: &mut WallMesh,
+                                 u0: f32,
+                                 u1: f32,
+                                 v_back0: f32,
+                                 v_back1: f32,
+                                 z0: f32,
+                                 z1: f32,
+                                 v_front: f32,
+                                 want_up: bool,
+                                 dense: Option<f32>,
+                                 mat: f32| {
+            let p0 = pt3_out_uz(u0, v_front, z0);
+            let p1 = pt3_out_uz(u1, v_front, z1);
+            let p2 = pt3_out_uz(u1, v_back1, z1);
+            let p3 = pt3_out_uz(u0, v_back0, z0);
+            let du = u1 - u0;
+            let dz = z1 - z0;
+            let slope_l = du.hypot(dz).max(0.5);
+            let s_from_u = |u: f32| -> f32 { ((u - u0) / du).clamp(0.0, 1.0) * slope_l };
+            let z_from_s = |s: f32| -> f32 { z0 + dz * (s / slope_l) };
+            let e_in3 = Vec3::new(e_in.x, e_in.y, 0.0);
+            let lift_s = |p: Vec2| -> Vec3 {
+                let frac = (p.x / slope_l).clamp(0.0, 1.0);
+                let u = u0 + du * frac;
+                let xy = p_a + e_dir * u + e_in * p.y;
+                Vec3::new(xy.x, xy.y, z_from_s(p.x))
+            };
+            let pts2 = [
+                Vec2::new(0.0, v_front),
+                Vec2::new(slope_l, v_front),
+                Vec2::new(slope_l, v_back1),
+                Vec2::new(0.0, v_back0),
+            ];
+            let pts3 = [p0, p1, p2, p3];
+            let mut n_f = (p1 - p0).cross(e_in3).normalize_or(Vec3::Z);
+            if want_up && n_f.z < 0.0 {
+                n_f = -n_f;
+            } else if !want_up && n_f.z > 0.0 {
+                n_f = -n_f;
+            }
+            let _ = s_from_u;
+            let edges: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = (0..4)
+                .map(|k| {
+                    (
+                        pts2[k],
+                        pts2[(k + 1) % 4],
+                        pts3[k],
+                        pts3[(k + 1) % 4],
+                        canonical_seam_segs(pts3[k], pts3[(k + 1) % 4], step_mm),
+                    )
+                })
+                .collect();
+            emit_planar_panel_3d(
+                out,
+                &edges,
+                &[],
+                lift_s,
+                n_f,
+                dense,
+                |p2, _, min_d| {
+                    if dense.is_some() {
+                        eval_roof_panel_disp(
+                            p2.x,
+                            p2.y - v_front,
+                            min_d,
+                            roof_hm,
+                            roof_tile_mm,
+                            roof_relief_mm,
+                        )
+                    } else {
+                        0.0
+                    }
+                },
+                mat,
+                obj_id,
+            );
+        };
+
+        emit_dormer_slope(
+            out,
+            d.u_out_l,
+            d.u_mid,
+            d.v_eave_out,
+            d.v_peak_out,
+            d.z_de_out,
+            d.z_dp_out,
+            0.0,
+            true,
+            roof_dense,
+            roof_mat_id,
+        );
+        emit_dormer_slope(
+            out,
+            d.u_mid,
+            d.u_out_r,
+            d.v_peak_out,
+            d.v_eave_out,
+            d.z_dp_out,
+            d.z_de_out,
+            0.0,
+            true,
+            roof_dense,
+            roof_mat_id,
+        );
+
+        // 4f. Dormer inner ceiling (left & right sloped panels)
+        emit_dormer_slope(
+            out,
+            d.u_l,
+            d.u_mid,
+            d.v_eave_in,
+            d.v_peak_in,
+            d.z_de_in,
+            d.z_dp_in,
+            v_in,
+            false,
+            None,
+            0.0,
+        );
+        emit_dormer_slope(
+            out,
+            d.u_mid,
+            d.u_r,
+            d.v_peak_in,
+            d.v_eave_in,
+            d.z_dp_in,
+            d.z_de_in,
+            v_in,
+            false,
+            None,
+            0.0,
+        );
+
+        // 4g. Window reveals, arch/triangle spandrel, & trim
+        emit_roof_window_reveals_and_trim(
+            out,
+            p_a,
+            e_dir,
+            e_in,
+            v_in,
+            d.u_l,
+            d.u_r,
+            d.sill_z,
+            d.head_z,
+            Some(z_eave_in),
+            d.z_de_in,
+            step_mm,
+            obj,
+            d.win_idx,
+            scene,
+            wall_hm,
+            eff_tex,
+            door_zones,
+            obj_id,
+            z_floor_offset,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_polygon_roof_with_windows_impl(
+    out: &mut WallMesh,
+    corners: &[Vec2],
+    inner_corners: &[Vec2],
+    apex_2d: Vec2,
+    z_eave: f32,
+    z_apex: f32,
+    z_eave_in: f32,
+    z_apex_in: f32,
+    sq_mm: f32,
+    step_mm: f32,
+    wall_hm: Option<&Heightmap>,
+    eff_tex: &TextureConfig,
+    wall_tile_mm: f32,
+    wall_relief_mm: f32,
+    door_zones: &[DoorExclusionZone],
+    bottom_pin_holes: &[ResolvedPinHole],
+    roof_hm: &Heightmap,
+    roof_tile_mm: f32,
+    roof_relief_mm: f32,
+    roof_mat_id: f32,
+    obj: &VectorObject,
+    scene: &SceneConfig,
+    obj_id: f32,
+    z_floor_offset: f32,
+) {
+    let nc = corners.len();
+    let win_by_edge = collect_roof_windows_by_edge(obj, corners, sq_mm);
+    let mut outer_bot_edges: Vec<(Vec2, Vec2, usize)> = Vec::new();
+    let mut inner_bot_edges: Vec<(Vec2, Vec2, usize)> = Vec::new();
+
+    for i in 0..nc {
+        let p_a = corners[i];
+        let p_b = corners[(i + 1) % nc];
+        let edge_len = p_a.distance(p_b);
+        if edge_len < 1.0 {
+            continue;
+        }
+        let q_a = inner_corners[i];
+        let q_b = inner_corners[(i + 1) % nc];
+        let e_dir = (p_b - p_a) / edge_len;
+        let e_in = Vec2::new(-e_dir.y, e_dir.x);
+        let u_apex = (apex_2d - p_a).dot(e_dir);
+        let v_apex = (apex_2d - p_a).dot(e_in).max(0.5);
+        let u_in_0 = (q_a - p_a).dot(e_dir);
+        let u_in_1 = (q_b - p_a).dot(e_dir);
+        let v_in_0 = (q_a - p_a).dot(e_in);
+        let v_in_1 = (q_b - p_a).dot(e_in);
+
+        emit_sloped_roof_face_with_dormers(
+            out,
+            p_a,
+            p_b,
+            q_a,
+            q_b,
+            RoofSlopeShape::Triangle {
+                apex_2d,
+                u_apex,
+                v_apex,
+                u_in_0,
+                u_in_1,
+                v_in_0,
+                v_in_1,
+            },
+            z_eave,
+            z_apex,
+            z_eave_in,
+            z_apex_in,
+            &win_by_edge[i],
+            step_mm,
+            scene,
+            obj,
+            wall_hm,
+            eff_tex,
+            wall_tile_mm,
+            wall_relief_mm,
+            door_zones,
+            roof_hm,
+            roof_tile_mm,
+            roof_relief_mm,
+            roof_mat_id,
+            obj_id,
+            z_floor_offset,
+            &mut outer_bot_edges,
+            &mut inner_bot_edges,
+        );
+    }
+    emit_hollow_roof_bottom_cap(
+        out,
+        &outer_bot_edges,
+        &inner_bot_edges,
+        bottom_pin_holes,
+        z_eave.min(z_eave_in),
+        obj_id,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_roof_mesh(
     out: &mut WallMesh,
@@ -5478,16 +8171,19 @@ fn append_roof_mesh(
     wall_hm: Option<&Heightmap>,
     eff_tex: &TextureConfig,
     door_zones: &[DoorExclusionZone],
+    bottom_pin_holes: &[ResolvedPinHole],
     roof_hm_cache: &mut HashMap<RoofTexture, Heightmap>,
     z_floor_offset: f32,
 ) {
     let sq_mm = scene.grid.square_size_mm().max(1.0);
-    let wall_t = obj.effective_thickness_mm(scene).max(1.0);
+    let shell_t = obj.roof.wall_thickness_mm.clamp(1.2, 12.0);
+    let wall_t = shell_t;
     let step_mm = eff_tex.mesh_step_mm.clamp(0.3, 4.0);
     let wall_tile_mm = (eff_tex.tile_size_in * 25.4).max(2.0);
     let wall_relief_mm = eff_tex.relief_depth_mm.max(0.0);
     let obj_id = obj.id as f32;
     let obj_seed = (obj.id as u32).wrapping_mul(2_654_435_761);
+    let has_windows = !obj.windows.is_empty();
 
     let z_eave = obj.roof.eave_height_mm.max(0.8);
     let roof_h = obj.roof.roof_height_mm.clamp(2.0, 120.0);
@@ -5513,6 +8209,63 @@ fn append_roof_mesh(
             let c_mm = Vec2::from_array(*center) * sq_mm;
             let r_mm = (radius.abs() * sq_mm).max(2.0);
             let n_wedges = (*segments).clamp(12, 36) as usize;
+
+            if has_windows {
+                let corners = prepare_circle_roof_corners_with_windows(
+                    c_mm, r_mm, n_wedges, obj, sq_mm, shell_t,
+                );
+                let min_run = min_dist_to_loop(c_mm, &corners);
+                let max_run = corners.iter().map(|p| c_mm.distance(*p)).fold(min_run, f32::max);
+                if let (Some(inner_corners), Some((z_eave_in, z_apex_in))) = (
+                    compute_roof_inner_loop(&corners, c_mm, shell_t),
+                    roof_inner_heights_multi_slope(z_eave, roof_h, min_run, max_run, shell_t),
+                ) {
+                    if inner_corners.len() == corners.len() {
+                        emit_polygon_roof_with_windows_impl(
+                            out,
+                            &corners,
+                            &inner_corners,
+                            c_mm,
+                            z_eave,
+                            z_apex,
+                            z_eave_in,
+                            z_apex_in,
+                            sq_mm,
+                            step_mm,
+                            wall_hm,
+                            eff_tex,
+                            wall_tile_mm,
+                            wall_relief_mm,
+                            door_zones,
+                            bottom_pin_holes,
+                            roof_hm,
+                            roof_tile_mm,
+                            roof_relief_mm,
+                            roof_mat_id,
+                            obj,
+                            scene,
+                            obj_id,
+                            z_floor_offset,
+                        );
+                        if obj.roof.stone_struts {
+                            let n_struts = obj.roof.circle_strut_count.clamp(4, 16) as usize;
+                            let apex3 = Vec3::new(c_mm.x, c_mm.y, z_apex);
+                            let mut struts = Vec::with_capacity(n_struts);
+                            for k in 0..n_struts {
+                                let ang = (k as f32) * (std::f32::consts::TAU / n_struts as f32);
+                                let dir2 = Vec2::new(ang.cos(), ang.sin());
+                                let p_rim = c_mm + dir2 * r_mm;
+                                let n_out = Vec3::new(dir2.x * roof_h, dir2.y * roof_h, r_mm).normalize();
+                                struts.push((Vec3::new(p_rim.x, p_rim.y, z_eave), apex3, n_out));
+                            }
+                            emit_stone_strut_blocks(out, &struts, obj.roof.strut_width_mm, obj_seed, obj_id);
+                            emit_apex_capstone(out, c_mm, z_apex, obj.roof.strut_width_mm, obj_id);
+                        }
+                        return;
+                    }
+                }
+            }
+
             let corners: Vec<Vec2> = (0..n_wedges)
                 .map(|k| {
                     let ang = (k as f32) * (std::f32::consts::TAU / n_wedges as f32);
@@ -5526,7 +8279,61 @@ fn append_roof_mesh(
                 .map(|k| (corners[k], corners[(k + 1) % n_wedges], n_base, z_eave, z_eave))
                 .collect();
             let (sl, local_heights) = build_explicit_subdivided_loop(&edges);
-            emit_convex_bottom_cap(out, c_mm, &sl.pts, obj_id);
+
+            let hollow_cfg = roof_inner_heights_multi_slope(z_eave, roof_h, r_mm, r_mm, shell_t);
+            if let Some((z_eave_in, z_apex_in)) = hollow_cfg {
+                let r_in = (r_mm - shell_t).max(0.8);
+                let inner_corners: Vec<Vec2> = (0..n_wedges)
+                    .map(|k| {
+                        let ang = (k as f32) * (std::f32::consts::TAU / n_wedges as f32);
+                        c_mm + Vec2::new(ang.cos() * r_in, ang.sin() * r_in)
+                    })
+                    .collect();
+                let chord_in = inner_corners[0].distance(inner_corners[1]);
+                let n_base_in = ((chord_in / step_mm).ceil() as usize).clamp(1, 16);
+                let inner_edges: Vec<(Vec2, Vec2, usize, f32, f32)> = (0..n_wedges)
+                    .map(|k| (inner_corners[k], inner_corners[(k + 1) % n_wedges], n_base_in, z_eave_in, z_eave_in))
+                    .collect();
+                let (inner_sl, inner_heights) = build_explicit_subdivided_loop(&inner_edges);
+                let outer_bot: Vec<(Vec2, Vec2, usize)> =
+                    edges.iter().map(|&(a, b, n, _, _)| (a, b, n)).collect();
+                let inner_bot: Vec<(Vec2, Vec2, usize)> =
+                    inner_edges.iter().map(|&(a, b, n, _, _)| (a, b, n)).collect();
+                emit_hollow_roof_bottom_cap(
+                    out,
+                    &outer_bot,
+                    &inner_bot,
+                    bottom_pin_holes,
+                    z_eave.min(z_eave_in),
+                    obj_id,
+                );
+                emit_inner_wall_strip_with_heights(out, &inner_sl, &inner_heights, obj_id);
+
+                let slope_in = r_in.hypot(z_apex_in - z_eave_in);
+                let n_rows_in = ((slope_in / step_mm).ceil() as usize).clamp(4, 96);
+                for k in 0..n_wedges {
+                    let k_next = (k + 1) % n_wedges;
+                    emit_triangular_roof_facet(
+                        out,
+                        inner_corners[k_next],
+                        inner_corners[k],
+                        c_mm,
+                        z_eave_in,
+                        z_apex_in,
+                        n_base_in,
+                        n_rows_in,
+                        None,
+                        roof_hm,
+                        roof_tile_mm,
+                        0.0,
+                        0.0,
+                        obj_id,
+                    );
+                }
+            } else {
+                emit_convex_bottom_cap(out, c_mm, &sl.pts, obj_id);
+            }
+
             emit_wall_strip_with_heights(
                 out,
                 &sl,
@@ -5632,11 +8439,13 @@ fn append_roof_mesh(
                 wall_tile_mm,
                 wall_relief_mm,
                 door_zones,
+                bottom_pin_holes,
                 roof_hm,
                 roof_tile_mm,
                 roof_relief_mm,
                 roof_mat_id,
                 obj,
+                scene,
                 obj_seed,
                 obj_id,
                 z_floor_offset,
@@ -5666,11 +8475,13 @@ fn append_roof_mesh(
                 wall_tile_mm,
                 wall_relief_mm,
                 door_zones,
+                bottom_pin_holes,
                 roof_hm,
                 roof_tile_mm,
                 roof_relief_mm,
                 roof_mat_id,
                 obj,
+                scene,
                 obj_seed,
                 obj_id,
                 z_floor_offset,
@@ -5687,9 +8498,89 @@ fn append_roof_mesh(
             let c2 = c1 + e_v * d_mm;
             let c3 = c0 + e_v * d_mm;
             let center = c0 + e_u * (0.5 * w_mm) + e_v * (0.5 * d_mm);
+            let outer_corners = [c0, c1, c2, c3];
+            let can_hollow_rect = w_mm > 2.0 * shell_t + 3.0 && d_mm > 2.0 * shell_t + 3.0;
+            let q0 = c0 + e_u * shell_t + e_v * shell_t;
+            let q1 = c1 - e_u * shell_t + e_v * shell_t;
+            let q2 = c2 - e_u * shell_t - e_v * shell_t;
+            let q3 = c3 + e_u * shell_t - e_v * shell_t;
+            let inner_rect = [q0, q1, q2, q3];
+            let win_by_edge = if has_windows {
+                collect_roof_windows_by_edge(obj, &outer_corners, sq_mm)
+            } else {
+                Vec::new()
+            };
 
             match obj.roof.rect_style {
                 RectRoofStyle::Pyramidal => {
+                    let min_run = 0.5 * w_mm.min(d_mm);
+                    let max_run = 0.5 * w_mm.max(d_mm);
+                    let hollow_heights = if can_hollow_rect {
+                        roof_inner_heights_multi_slope(z_eave, roof_h, min_run, max_run, shell_t)
+                    } else {
+                        None
+                    };
+
+                    if has_windows {
+                        if let Some((z_eave_in, z_apex_in)) = hollow_heights {
+                            emit_polygon_roof_with_windows_impl(
+                                out,
+                                &outer_corners,
+                                &inner_rect,
+                                center,
+                                z_eave,
+                                z_apex,
+                                z_eave_in,
+                                z_apex_in,
+                                sq_mm,
+                                step_mm,
+                                wall_hm,
+                                eff_tex,
+                                wall_tile_mm,
+                                wall_relief_mm,
+                                door_zones,
+                                bottom_pin_holes,
+                                roof_hm,
+                                roof_tile_mm,
+                                roof_relief_mm,
+                                roof_mat_id,
+                                obj,
+                                scene,
+                                obj_id,
+                                z_floor_offset,
+                            );
+                            if obj.roof.stone_struts {
+                                let apex3 = Vec3::new(center.x, center.y, z_apex);
+                                let struts: Vec<(Vec3, Vec3, Vec3)> = outer_corners
+                                    .iter()
+                                    .map(|&p| {
+                                        let out2 = (p - center).normalize_or(Vec2::X);
+                                        (
+                                            Vec3::new(p.x, p.y, z_eave),
+                                            apex3,
+                                            Vec3::new(out2.x, out2.y, 1.0).normalize(),
+                                        )
+                                    })
+                                    .collect();
+                                emit_stone_strut_blocks(
+                                    out,
+                                    &struts,
+                                    obj.roof.strut_width_mm,
+                                    obj_seed,
+                                    obj_id,
+                                );
+                                emit_apex_capstone(
+                                    out,
+                                    center,
+                                    z_apex,
+                                    obj.roof.strut_width_mm,
+                                    obj_id,
+                                );
+                            }
+                            return;
+                        }
+                    }
+
                     let n_u = ((w_mm / step_mm).ceil() as usize).clamp(2, 120);
                     let n_v = ((d_mm / step_mm).ceil() as usize).clamp(2, 120);
                     let max_hip = ((0.5 * w_mm).hypot(0.5 * d_mm)).hypot(roof_h);
@@ -5701,7 +8592,62 @@ fn append_roof_mesh(
                         (c3, c0, n_v, z_eave, z_eave),
                     ];
                     let (sl, local_heights) = build_explicit_subdivided_loop(&edges);
-                    emit_convex_bottom_cap(out, center, &sl.pts, obj_id);
+
+                    if let Some((z_eave_in, z_apex_in)) = hollow_heights {
+                        let w_in = w_mm - 2.0 * shell_t;
+                        let d_in = d_mm - 2.0 * shell_t;
+                        let n_u_in = ((w_in / step_mm).ceil() as usize).clamp(2, 120);
+                        let n_v_in = ((d_in / step_mm).ceil() as usize).clamp(2, 120);
+                        let n_bases_in = [n_u_in, n_v_in, n_u_in, n_v_in];
+                        let n_rows_in = (((0.5 * w_in)
+                            .hypot(0.5 * d_in)
+                            .hypot(z_apex_in - z_eave_in)
+                            / step_mm)
+                            .ceil() as usize)
+                            .clamp(4, 120);
+                        let inner_edges = [
+                            (q0, q1, n_u_in, z_eave_in, z_eave_in),
+                            (q1, q2, n_v_in, z_eave_in, z_eave_in),
+                            (q2, q3, n_u_in, z_eave_in, z_eave_in),
+                            (q3, q0, n_v_in, z_eave_in, z_eave_in),
+                        ];
+                        let (inner_sl, inner_heights) =
+                            build_explicit_subdivided_loop(&inner_edges);
+                        let outer_bot: Vec<(Vec2, Vec2, usize)> =
+                            edges.iter().map(|&(a, b, n, _, _)| (a, b, n)).collect();
+                        let inner_bot: Vec<(Vec2, Vec2, usize)> =
+                            inner_edges.iter().map(|&(a, b, n, _, _)| (a, b, n)).collect();
+                        emit_hollow_roof_bottom_cap(
+                            out,
+                            &outer_bot,
+                            &inner_bot,
+                            bottom_pin_holes,
+                            z_eave.min(z_eave_in),
+                            obj_id,
+                        );
+                        emit_inner_wall_strip_with_heights(out, &inner_sl, &inner_heights, obj_id);
+                        for i in 0..4 {
+                            emit_triangular_roof_facet(
+                                out,
+                                inner_rect[(i + 1) % 4],
+                                inner_rect[i],
+                                center,
+                                z_eave_in,
+                                z_apex_in,
+                                n_bases_in[i],
+                                n_rows_in,
+                                None,
+                                roof_hm,
+                                roof_tile_mm,
+                                0.0,
+                                0.0,
+                                obj_id,
+                            );
+                        }
+                    } else {
+                        emit_convex_bottom_cap(out, center, &sl.pts, obj_id);
+                    }
+
                     emit_wall_strip_with_heights(
                         out,
                         &sl,
@@ -5720,13 +8666,12 @@ fn append_roof_mesh(
                         z_floor_offset,
                     );
 
-                    let corners = [c0, c1, c2, c3];
                     let n_bases = [n_u, n_v, n_u, n_v];
                     for i in 0..4 {
                         emit_triangular_roof_facet(
                             out,
-                            corners[i],
-                            corners[(i + 1) % 4],
+                            outer_corners[i],
+                            outer_corners[(i + 1) % 4],
                             center,
                             z_eave,
                             z_apex,
@@ -5743,7 +8688,7 @@ fn append_roof_mesh(
 
                     if obj.roof.stone_struts {
                         let apex3 = Vec3::new(center.x, center.y, z_apex);
-                        let struts: Vec<(Vec3, Vec3, Vec3)> = corners
+                        let struts: Vec<(Vec3, Vec3, Vec3)> = outer_corners
                             .iter()
                             .map(|&p| {
                                 let out2 = (p - center).normalize_or(Vec2::X);
@@ -5767,6 +8712,189 @@ fn append_roof_mesh(
                 RectRoofStyle::Gable => {
                     let m_w = c0 + e_v * (0.5 * d_mm);
                     let m_e = c1 + e_v * (0.5 * d_mm);
+                    let hollow_heights = if can_hollow_rect {
+                        roof_inner_heights_multi_slope(
+                            z_eave,
+                            roof_h,
+                            0.5 * d_mm,
+                            0.5 * d_mm,
+                            shell_t,
+                        )
+                    } else {
+                        None
+                    };
+
+                    if has_windows {
+                        if let Some((z_eave_in, z_apex_in)) = hollow_heights {
+                            let v_top = 0.5 * d_mm;
+                            let c0_3 = Vec3::new(c0.x, c0.y, z_eave);
+                            let c1_3 = Vec3::new(c1.x, c1.y, z_eave);
+                            let c2_3 = Vec3::new(c2.x, c2.y, z_eave);
+                            let c3_3 = Vec3::new(c3.x, c3.y, z_eave);
+                            let r0_3 = Vec3::new(m_w.x, m_w.y, z_apex);
+                            let r1_3 = Vec3::new(m_e.x, m_e.y, z_apex);
+                            let rm_w = m_w + e_u * shell_t;
+                            let rm_e = m_e - e_u * shell_t;
+                            let q0_3 = Vec3::new(q0.x, q0.y, z_eave_in);
+                            let q1_3 = Vec3::new(q1.x, q1.y, z_eave_in);
+                            let q2_3 = Vec3::new(q2.x, q2.y, z_eave_in);
+                            let q3_3 = Vec3::new(q3.x, q3.y, z_eave_in);
+                            let rm0_3 = Vec3::new(rm_w.x, rm_w.y, z_apex_in);
+                            let rm1_3 = Vec3::new(rm_e.x, rm_e.y, z_apex_in);
+                            let mut outer_bot_edges = Vec::new();
+                            let mut inner_bot_edges = Vec::new();
+
+                            emit_sloped_roof_face_with_dormers(
+                                out,
+                                c0,
+                                c1,
+                                q0,
+                                q1,
+                                RoofSlopeShape::Quad {
+                                    v_out_max: v_top,
+                                    u_in_0: shell_t,
+                                    u_in_1: w_mm - shell_t,
+                                    v_in_max: v_top,
+                                    top_out_l3: r0_3,
+                                    top_out_r3: r1_3,
+                                    top_in_l3: rm0_3,
+                                    top_in_r3: rm1_3,
+                                },
+                                z_eave,
+                                z_apex,
+                                z_eave_in,
+                                z_apex_in,
+                                &win_by_edge[0],
+                                step_mm,
+                                scene,
+                                obj,
+                                wall_hm,
+                                eff_tex,
+                                wall_tile_mm,
+                                wall_relief_mm,
+                                door_zones,
+                                roof_hm,
+                                roof_tile_mm,
+                                roof_relief_mm,
+                                roof_mat_id,
+                                obj_id,
+                                z_floor_offset,
+                                &mut outer_bot_edges,
+                                &mut inner_bot_edges,
+                            );
+                            emit_roof_vertical_wall_with_windows(
+                                out,
+                                c1,
+                                e_v,
+                                -e_u,
+                                shell_t,
+                                &[(0.0, c1_3), (v_top, r1_3), (d_mm, c2_3)],
+                                &[(shell_t, q1_3), (v_top, rm1_3), (d_mm - shell_t, q2_3)],
+                                &win_by_edge[1],
+                                step_mm,
+                                scene,
+                                obj,
+                                wall_hm,
+                                eff_tex,
+                                wall_tile_mm,
+                                wall_relief_mm,
+                                door_zones,
+                                obj_id,
+                                z_floor_offset,
+                                &mut outer_bot_edges,
+                                &mut inner_bot_edges,
+                            );
+                            emit_sloped_roof_face_with_dormers(
+                                out,
+                                c2,
+                                c3,
+                                q2,
+                                q3,
+                                RoofSlopeShape::Quad {
+                                    v_out_max: v_top,
+                                    u_in_0: shell_t,
+                                    u_in_1: w_mm - shell_t,
+                                    v_in_max: v_top,
+                                    top_out_l3: r1_3,
+                                    top_out_r3: r0_3,
+                                    top_in_l3: rm1_3,
+                                    top_in_r3: rm0_3,
+                                },
+                                z_eave,
+                                z_apex,
+                                z_eave_in,
+                                z_apex_in,
+                                &win_by_edge[2],
+                                step_mm,
+                                scene,
+                                obj,
+                                wall_hm,
+                                eff_tex,
+                                wall_tile_mm,
+                                wall_relief_mm,
+                                door_zones,
+                                roof_hm,
+                                roof_tile_mm,
+                                roof_relief_mm,
+                                roof_mat_id,
+                                obj_id,
+                                z_floor_offset,
+                                &mut outer_bot_edges,
+                                &mut inner_bot_edges,
+                            );
+                            emit_roof_vertical_wall_with_windows(
+                                out,
+                                c3,
+                                -e_v,
+                                e_u,
+                                shell_t,
+                                &[(0.0, c3_3), (v_top, r0_3), (d_mm, c0_3)],
+                                &[(shell_t, q3_3), (v_top, rm0_3), (d_mm - shell_t, q0_3)],
+                                &win_by_edge[3],
+                                step_mm,
+                                scene,
+                                obj,
+                                wall_hm,
+                                eff_tex,
+                                wall_tile_mm,
+                                wall_relief_mm,
+                                door_zones,
+                                obj_id,
+                                z_floor_offset,
+                                &mut outer_bot_edges,
+                                &mut inner_bot_edges,
+                            );
+                            emit_hollow_roof_bottom_cap(
+                                out,
+                                &outer_bot_edges,
+                                &inner_bot_edges,
+                                bottom_pin_holes,
+                                z_eave.min(z_eave_in),
+                                obj_id,
+                            );
+
+                            if obj.roof.stone_struts {
+                                let south_n = Vec3::new(-e_v.x, -e_v.y, 1.0).normalize();
+                                let north_n = Vec3::new(e_v.x, e_v.y, 1.0).normalize();
+                                let struts = [
+                                    (r0_3, r1_3, Vec3::Z),
+                                    (c0_3, r0_3, south_n),
+                                    (c3_3, r0_3, north_n),
+                                    (c1_3, r1_3, south_n),
+                                    (c2_3, r1_3, north_n),
+                                ];
+                                emit_stone_strut_blocks(
+                                    out,
+                                    &struts,
+                                    obj.roof.strut_width_mm,
+                                    obj_seed,
+                                    obj_id,
+                                );
+                            }
+                            return;
+                        }
+                    }
+
                     let slope_len = (0.5 * d_mm).hypot(roof_h);
                     let n_u = ((w_mm / step_mm).ceil() as usize).clamp(2, 120);
                     let n_slope = ((slope_len / step_mm).ceil() as usize).clamp(4, 120);
@@ -5780,7 +8908,56 @@ fn append_roof_mesh(
                         (m_w, c0, n_slope, z_apex, z_eave),
                     ];
                     let (sl, local_heights) = build_explicit_subdivided_loop(&edges);
-                    emit_convex_bottom_cap(out, center, &sl.pts, obj_id);
+
+                    if let Some((z_eave_in, z_apex_in)) = hollow_heights {
+                        let rm_w = m_w + e_u * shell_t;
+                        let rm_e = m_e - e_u * shell_t;
+                        let n_u_in = (((w_mm - 2.0 * shell_t) / step_mm).ceil() as usize).clamp(2, 120);
+                        let slope_len_in =
+                            (0.5 * d_mm - shell_t).hypot(z_apex_in - z_eave_in);
+                        let n_slope_in = ((slope_len_in / step_mm).ceil() as usize).clamp(4, 120);
+                        let inner_edges = [
+                            (q0, q1, n_u_in, z_eave_in, z_eave_in),
+                            (q1, rm_e, n_slope_in, z_eave_in, z_apex_in),
+                            (rm_e, q2, n_slope_in, z_apex_in, z_eave_in),
+                            (q2, q3, n_u_in, z_eave_in, z_eave_in),
+                            (q3, rm_w, n_slope_in, z_eave_in, z_apex_in),
+                            (rm_w, q0, n_slope_in, z_apex_in, z_eave_in),
+                        ];
+                        let (inner_sl, inner_heights) =
+                            build_explicit_subdivided_loop(&inner_edges);
+                        let outer_bot: Vec<(Vec2, Vec2, usize)> =
+                            edges.iter().map(|&(a, b, n, _, _)| (a, b, n)).collect();
+                        let inner_bot: Vec<(Vec2, Vec2, usize)> =
+                            inner_edges.iter().map(|&(a, b, n, _, _)| (a, b, n)).collect();
+                        emit_hollow_roof_bottom_cap(
+                            out,
+                            &outer_bot,
+                            &inner_bot,
+                            bottom_pin_holes,
+                            z_eave.min(z_eave_in),
+                            obj_id,
+                        );
+                        emit_inner_wall_strip_with_heights(out, &inner_sl, &inner_heights, obj_id);
+
+                        let q0_3 = Vec3::new(q0.x, q0.y, z_eave_in);
+                        let q1_3 = Vec3::new(q1.x, q1.y, z_eave_in);
+                        let q2_3 = Vec3::new(q2.x, q2.y, z_eave_in);
+                        let q3_3 = Vec3::new(q3.x, q3.y, z_eave_in);
+                        let rm0_3 = Vec3::new(rm_w.x, rm_w.y, z_apex_in);
+                        let rm1_3 = Vec3::new(rm_e.x, rm_e.y, z_apex_in);
+                        emit_roof_quad_facet(
+                            out, q1_3, q0_3, rm0_3, rm1_3, n_u_in, n_slope_in, roof_hm,
+                            roof_tile_mm, 0.0, 0.0, obj_id,
+                        );
+                        emit_roof_quad_facet(
+                            out, q3_3, q2_3, rm1_3, rm0_3, n_u_in, n_slope_in, roof_hm,
+                            roof_tile_mm, 0.0, 0.0, obj_id,
+                        );
+                    } else {
+                        emit_convex_bottom_cap(out, center, &sl.pts, obj_id);
+                    }
+
                     emit_wall_strip_with_heights(
                         out,
                         &sl,
@@ -5842,6 +9019,292 @@ fn append_roof_mesh(
                     let k1_n = c1 + e_v * (0.78 * d_mm);
                     let m_w = c0 + e_v * (0.50 * d_mm);
                     let m_e = c1 + e_v * (0.50 * d_mm);
+                    let hollow_prof = if can_hollow_rect {
+                        gambrel_inner_profile(d_mm, z_eave, z_knee, z_apex, shell_t)
+                    } else {
+                        None
+                    };
+
+                    if has_windows {
+                        if let Some((v_knee_in, z_eave_in, z_knee_in, z_apex_in)) = hollow_prof {
+                            let mut outer_bot_edges = Vec::new();
+                            let mut inner_bot_edges = Vec::new();
+                            let roof_dense = if roof_relief_mm > 0.01 {
+                                Some(step_mm)
+                            } else {
+                                None
+                            };
+                            let c0_3 = Vec3::new(c0.x, c0.y, z_eave);
+                            let c1_3 = Vec3::new(c1.x, c1.y, z_eave);
+                            let c2_3 = Vec3::new(c2.x, c2.y, z_eave);
+                            let c3_3 = Vec3::new(c3.x, c3.y, z_eave);
+                            let ks0_3 = Vec3::new(k0_s.x, k0_s.y, z_knee);
+                            let ks1_3 = Vec3::new(k1_s.x, k1_s.y, z_knee);
+                            let kn0_3 = Vec3::new(k0_n.x, k0_n.y, z_knee);
+                            let kn1_3 = Vec3::new(k1_n.x, k1_n.y, z_knee);
+                            let r0_3 = Vec3::new(m_w.x, m_w.y, z_apex);
+                            let r1_3 = Vec3::new(m_e.x, m_e.y, z_apex);
+                            let ki0_s = c0 + e_u * shell_t + e_v * v_knee_in;
+                            let ki1_s = c1 - e_u * shell_t + e_v * v_knee_in;
+                            let ki0_n = c0 + e_u * shell_t + e_v * (d_mm - v_knee_in);
+                            let ki1_n = c1 - e_u * shell_t + e_v * (d_mm - v_knee_in);
+                            let rm_w = m_w + e_u * shell_t;
+                            let rm_e = m_e - e_u * shell_t;
+                            let qi0_3 = Vec3::new(q0.x, q0.y, z_eave_in);
+                            let qi1_3 = Vec3::new(q1.x, q1.y, z_eave_in);
+                            let qi2_3 = Vec3::new(q2.x, q2.y, z_eave_in);
+                            let qi3_3 = Vec3::new(q3.x, q3.y, z_eave_in);
+                            let kis0_3 = Vec3::new(ki0_s.x, ki0_s.y, z_knee_in);
+                            let kis1_3 = Vec3::new(ki1_s.x, ki1_s.y, z_knee_in);
+                            let kin0_3 = Vec3::new(ki0_n.x, ki0_n.y, z_knee_in);
+                            let kin1_3 = Vec3::new(ki1_n.x, ki1_n.y, z_knee_in);
+                            let rm0_3 = Vec3::new(rm_w.x, rm_w.y, z_apex_in);
+                            let rm1_3 = Vec3::new(rm_e.x, rm_e.y, z_apex_in);
+
+                            emit_sloped_roof_face_with_dormers(
+                                out,
+                                c0,
+                                c1,
+                                q0,
+                                q1,
+                                RoofSlopeShape::Quad {
+                                    v_out_max: 0.22 * d_mm,
+                                    u_in_0: shell_t,
+                                    u_in_1: w_mm - shell_t,
+                                    v_in_max: v_knee_in,
+                                    top_out_l3: ks0_3,
+                                    top_out_r3: ks1_3,
+                                    top_in_l3: kis0_3,
+                                    top_in_r3: kis1_3,
+                                },
+                                z_eave,
+                                z_knee,
+                                z_eave_in,
+                                z_knee_in,
+                                &win_by_edge[0],
+                                step_mm,
+                                scene,
+                                obj,
+                                wall_hm,
+                                eff_tex,
+                                wall_tile_mm,
+                                wall_relief_mm,
+                                door_zones,
+                                roof_hm,
+                                roof_tile_mm,
+                                roof_relief_mm,
+                                roof_mat_id,
+                                obj_id,
+                                z_floor_offset,
+                                &mut outer_bot_edges,
+                                &mut inner_bot_edges,
+                            );
+                            emit_roof_vertical_wall_with_windows(
+                                out,
+                                c1,
+                                e_v,
+                                -e_u,
+                                shell_t,
+                                &[
+                                    (0.0, c1_3),
+                                    (0.22 * d_mm, ks1_3),
+                                    (0.50 * d_mm, r1_3),
+                                    (0.78 * d_mm, kn1_3),
+                                    (d_mm, c2_3),
+                                ],
+                                &[
+                                    (shell_t, qi1_3),
+                                    (v_knee_in, kis1_3),
+                                    (0.50 * d_mm, rm1_3),
+                                    (d_mm - v_knee_in, kin1_3),
+                                    (d_mm - shell_t, qi2_3),
+                                ],
+                                &win_by_edge[1],
+                                step_mm,
+                                scene,
+                                obj,
+                                wall_hm,
+                                eff_tex,
+                                wall_tile_mm,
+                                wall_relief_mm,
+                                door_zones,
+                                obj_id,
+                                z_floor_offset,
+                                &mut outer_bot_edges,
+                                &mut inner_bot_edges,
+                            );
+                            emit_sloped_roof_face_with_dormers(
+                                out,
+                                c2,
+                                c3,
+                                q2,
+                                q3,
+                                RoofSlopeShape::Quad {
+                                    v_out_max: 0.22 * d_mm,
+                                    u_in_0: shell_t,
+                                    u_in_1: w_mm - shell_t,
+                                    v_in_max: v_knee_in,
+                                    top_out_l3: kn1_3,
+                                    top_out_r3: kn0_3,
+                                    top_in_l3: kin1_3,
+                                    top_in_r3: kin0_3,
+                                },
+                                z_eave,
+                                z_knee,
+                                z_eave_in,
+                                z_knee_in,
+                                &win_by_edge[2],
+                                step_mm,
+                                scene,
+                                obj,
+                                wall_hm,
+                                eff_tex,
+                                wall_tile_mm,
+                                wall_relief_mm,
+                                door_zones,
+                                roof_hm,
+                                roof_tile_mm,
+                                roof_relief_mm,
+                                roof_mat_id,
+                                obj_id,
+                                z_floor_offset,
+                                &mut outer_bot_edges,
+                                &mut inner_bot_edges,
+                            );
+                            emit_roof_vertical_wall_with_windows(
+                                out,
+                                c3,
+                                -e_v,
+                                e_u,
+                                shell_t,
+                                &[
+                                    (0.0, c3_3),
+                                    (0.22 * d_mm, kn0_3),
+                                    (0.50 * d_mm, r0_3),
+                                    (0.78 * d_mm, ks0_3),
+                                    (d_mm, c0_3),
+                                ],
+                                &[
+                                    (shell_t, qi3_3),
+                                    (v_knee_in, kin0_3),
+                                    (0.50 * d_mm, rm0_3),
+                                    (d_mm - v_knee_in, kis0_3),
+                                    (d_mm - shell_t, qi0_3),
+                                ],
+                                &win_by_edge[3],
+                                step_mm,
+                                scene,
+                                obj,
+                                wall_hm,
+                                eff_tex,
+                                wall_tile_mm,
+                                wall_relief_mm,
+                                door_zones,
+                                obj_id,
+                                z_floor_offset,
+                                &mut outer_bot_edges,
+                                &mut inner_bot_edges,
+                            );
+                            emit_hollow_roof_bottom_cap(
+                                out,
+                                &outer_bot_edges,
+                                &inner_bot_edges,
+                                bottom_pin_holes,
+                                z_eave.min(z_eave_in),
+                                obj_id,
+                            );
+
+                            // Upper gambrel roof slopes (outer & inner) sharing canonical knee & ridge seams
+                            let emit_upper_quad = |out: &mut WallMesh,
+                                                   p0: Vec3,
+                                                   p1: Vec3,
+                                                   p2: Vec3,
+                                                   p3: Vec3,
+                                                   dense: Option<f32>,
+                                                   mat: f32| {
+                                let u_dir3 = (p1 - p0).normalize_or(Vec3::X);
+                                let v_vec = p3 - p0;
+                                let u_len = p0.distance(p1).max(0.5);
+                                let v_len = v_vec.dot(v_vec.normalize_or(Vec3::Y)).max(0.5);
+                                let v_dir3 = v_vec / v_len;
+                                let lift_q = |p: Vec2| p0 + u_dir3 * p.x + v_dir3 * p.y;
+                                let n_f = (p1 - p0).cross(p3 - p0).normalize_or(Vec3::Z);
+                                let pts2 = [
+                                    Vec2::new(0.0, 0.0),
+                                    Vec2::new(u_len, 0.0),
+                                    Vec2::new(u_len, v_len),
+                                    Vec2::new(0.0, v_len),
+                                ];
+                                let pts3 = [p0, p1, p2, p3];
+                                let edges: Vec<(Vec2, Vec2, Vec3, Vec3, usize)> = (0..4)
+                                    .map(|k| {
+                                        (
+                                            pts2[k],
+                                            pts2[(k + 1) % 4],
+                                            pts3[k],
+                                            pts3[(k + 1) % 4],
+                                            canonical_seam_segs(pts3[k], pts3[(k + 1) % 4], step_mm),
+                                        )
+                                    })
+                                    .collect();
+                                emit_planar_panel_3d(
+                                    out,
+                                    &edges,
+                                    &[],
+                                    lift_q,
+                                    n_f,
+                                    dense,
+                                    |p2, _, min_d| {
+                                        if dense.is_some() {
+                                            eval_roof_panel_disp(
+                                                p2.x,
+                                                p2.y,
+                                                min_d,
+                                                roof_hm,
+                                                roof_tile_mm,
+                                                roof_relief_mm,
+                                            )
+                                        } else {
+                                            0.0
+                                        }
+                                    },
+                                    mat,
+                                    obj_id,
+                                );
+                            };
+
+                            emit_upper_quad(out, ks0_3, ks1_3, r1_3, r0_3, roof_dense, roof_mat_id);
+                            emit_upper_quad(out, kn1_3, kn0_3, r0_3, r1_3, roof_dense, roof_mat_id);
+                            emit_upper_quad(out, kis1_3, kis0_3, rm0_3, rm1_3, None, 0.0);
+                            emit_upper_quad(out, kin0_3, kin1_3, rm1_3, rm0_3, None, 0.0);
+
+                            if obj.roof.stone_struts {
+                                let south_n = Vec3::new(-e_v.x, -e_v.y, 1.0).normalize();
+                                let north_n = Vec3::new(e_v.x, e_v.y, 1.0).normalize();
+                                let struts = [
+                                    (r0_3, r1_3, Vec3::Z),
+                                    (ks0_3, ks1_3, south_n),
+                                    (kn0_3, kn1_3, north_n),
+                                    (c0_3, ks0_3, south_n),
+                                    (ks0_3, r0_3, south_n),
+                                    (c1_3, ks1_3, south_n),
+                                    (ks1_3, r1_3, south_n),
+                                    (c3_3, kn0_3, north_n),
+                                    (kn0_3, r0_3, north_n),
+                                    (c2_3, kn1_3, north_n),
+                                    (kn1_3, r1_3, north_n),
+                                ];
+                                emit_stone_strut_blocks(
+                                    out,
+                                    &struts,
+                                    obj.roof.strut_width_mm,
+                                    obj_seed,
+                                    obj_id,
+                                );
+                            }
+                            return;
+                        }
+                    }
 
                     let low_len = (0.22 * d_mm).hypot(0.66 * roof_h);
                     let up_len = (0.28 * d_mm).hypot(0.34 * roof_h);
@@ -5862,7 +9325,80 @@ fn append_roof_mesh(
                         (k0_s, c0, n_low, z_knee, z_eave),
                     ];
                     let (sl, local_heights) = build_explicit_subdivided_loop(&edges);
-                    emit_convex_bottom_cap(out, center, &sl.pts, obj_id);
+
+                    if let Some((v_knee_in, z_eave_in, z_knee_in, z_apex_in)) = hollow_prof {
+                        let ki0_s = c0 + e_u * shell_t + e_v * v_knee_in;
+                        let ki1_s = c1 - e_u * shell_t + e_v * v_knee_in;
+                        let ki0_n = c0 + e_u * shell_t + e_v * (d_mm - v_knee_in);
+                        let ki1_n = c1 - e_u * shell_t + e_v * (d_mm - v_knee_in);
+                        let rm_w = m_w + e_u * shell_t;
+                        let rm_e = m_e - e_u * shell_t;
+
+                        let n_u_in = (((w_mm - 2.0 * shell_t) / step_mm).ceil() as usize).clamp(2, 120);
+                        let low_in_len = (v_knee_in - shell_t).hypot(z_knee_in - z_eave_in);
+                        let up_in_len = (0.50 * d_mm - v_knee_in).hypot(z_apex_in - z_knee_in);
+                        let n_low_in = ((low_in_len / step_mm).ceil() as usize).clamp(2, 80);
+                        let n_up_in = ((up_in_len / step_mm).ceil() as usize).clamp(2, 80);
+
+                        let inner_edges = [
+                            (q0, q1, n_u_in, z_eave_in, z_eave_in),
+                            (q1, ki1_s, n_low_in, z_eave_in, z_knee_in),
+                            (ki1_s, rm_e, n_up_in, z_knee_in, z_apex_in),
+                            (rm_e, ki1_n, n_up_in, z_apex_in, z_knee_in),
+                            (ki1_n, q2, n_low_in, z_knee_in, z_eave_in),
+                            (q2, q3, n_u_in, z_eave_in, z_eave_in),
+                            (q3, ki0_n, n_low_in, z_eave_in, z_knee_in),
+                            (ki0_n, rm_w, n_up_in, z_knee_in, z_apex_in),
+                            (rm_w, ki0_s, n_up_in, z_apex_in, z_knee_in),
+                            (ki0_s, q0, n_low_in, z_knee_in, z_eave_in),
+                        ];
+                        let (inner_sl, inner_heights) =
+                            build_explicit_subdivided_loop(&inner_edges);
+                        let outer_bot: Vec<(Vec2, Vec2, usize)> =
+                            edges.iter().map(|&(a, b, n, _, _)| (a, b, n)).collect();
+                        let inner_bot: Vec<(Vec2, Vec2, usize)> =
+                            inner_edges.iter().map(|&(a, b, n, _, _)| (a, b, n)).collect();
+                        emit_hollow_roof_bottom_cap(
+                            out,
+                            &outer_bot,
+                            &inner_bot,
+                            bottom_pin_holes,
+                            z_eave.min(z_eave_in),
+                            obj_id,
+                        );
+                        emit_inner_wall_strip_with_heights(out, &inner_sl, &inner_heights, obj_id);
+
+                        let qi0_3 = Vec3::new(q0.x, q0.y, z_eave_in);
+                        let qi1_3 = Vec3::new(q1.x, q1.y, z_eave_in);
+                        let qi2_3 = Vec3::new(q2.x, q2.y, z_eave_in);
+                        let qi3_3 = Vec3::new(q3.x, q3.y, z_eave_in);
+                        let kis0_3 = Vec3::new(ki0_s.x, ki0_s.y, z_knee_in);
+                        let kis1_3 = Vec3::new(ki1_s.x, ki1_s.y, z_knee_in);
+                        let kin0_3 = Vec3::new(ki0_n.x, ki0_n.y, z_knee_in);
+                        let kin1_3 = Vec3::new(ki1_n.x, ki1_n.y, z_knee_in);
+                        let rm0_3 = Vec3::new(rm_w.x, rm_w.y, z_apex_in);
+                        let rm1_3 = Vec3::new(rm_e.x, rm_e.y, z_apex_in);
+
+                        emit_roof_quad_facet(
+                            out, qi1_3, qi0_3, kis0_3, kis1_3, n_u_in, n_low_in, roof_hm,
+                            roof_tile_mm, 0.0, 0.0, obj_id,
+                        );
+                        emit_roof_quad_facet(
+                            out, kis1_3, kis0_3, rm0_3, rm1_3, n_u_in, n_up_in, roof_hm,
+                            roof_tile_mm, 0.0, 0.0, obj_id,
+                        );
+                        emit_roof_quad_facet(
+                            out, qi3_3, qi2_3, kin1_3, kin0_3, n_u_in, n_low_in, roof_hm,
+                            roof_tile_mm, 0.0, 0.0, obj_id,
+                        );
+                        emit_roof_quad_facet(
+                            out, kin0_3, kin1_3, rm1_3, rm0_3, n_u_in, n_up_in, roof_hm,
+                            roof_tile_mm, 0.0, 0.0, obj_id,
+                        );
+                    } else {
+                        emit_convex_bottom_cap(out, center, &sl.pts, obj_id);
+                    }
+
                     emit_wall_strip_with_heights(
                         out,
                         &sl,
@@ -5892,7 +9428,6 @@ fn append_roof_mesh(
                     let r0_3 = Vec3::new(m_w.x, m_w.y, z_apex);
                     let r1_3 = Vec3::new(m_e.x, m_e.y, z_apex);
 
-                    // South lower + South upper
                     emit_roof_quad_facet(
                         out, c0_3, c1_3, ks1_3, ks0_3, n_u, n_low, roof_hm, roof_tile_mm,
                         roof_relief_mm, roof_mat_id, obj_id,
@@ -5901,7 +9436,6 @@ fn append_roof_mesh(
                         out, ks0_3, ks1_3, r1_3, r0_3, n_u, n_up, roof_hm, roof_tile_mm,
                         roof_relief_mm, roof_mat_id, obj_id,
                     );
-                    // North lower + North upper
                     emit_roof_quad_facet(
                         out, c2_3, c3_3, kn0_3, kn1_3, n_u, n_low, roof_hm, roof_tile_mm,
                         roof_relief_mm, roof_mat_id, obj_id,
@@ -5937,6 +9471,158 @@ fn append_roof_mesh(
                     }
                 }
                 RectRoofStyle::Shed => {
+                    let hollow_heights = if can_hollow_rect {
+                        shed_inner_heights(d_mm, z_eave, z_apex, shell_t)
+                    } else {
+                        None
+                    };
+
+                    if has_windows {
+                        if let Some((z_low_in, z_high_in)) = hollow_heights {
+                            let c0_3 = Vec3::new(c0.x, c0.y, z_eave);
+                            let c1_3 = Vec3::new(c1.x, c1.y, z_eave);
+                            let c2_3 = Vec3::new(c2.x, c2.y, z_apex);
+                            let c3_3 = Vec3::new(c3.x, c3.y, z_apex);
+                            let q0_3 = Vec3::new(q0.x, q0.y, z_low_in);
+                            let q1_3 = Vec3::new(q1.x, q1.y, z_low_in);
+                            let q2_3 = Vec3::new(q2.x, q2.y, z_high_in);
+                            let q3_3 = Vec3::new(q3.x, q3.y, z_high_in);
+                            let mut outer_bot_edges = Vec::new();
+                            let mut inner_bot_edges = Vec::new();
+
+                            emit_sloped_roof_face_with_dormers(
+                                out,
+                                c0,
+                                c1,
+                                q0,
+                                q1,
+                                RoofSlopeShape::Quad {
+                                    v_out_max: d_mm,
+                                    u_in_0: shell_t,
+                                    u_in_1: w_mm - shell_t,
+                                    v_in_max: d_mm - shell_t,
+                                    top_out_l3: c3_3,
+                                    top_out_r3: c2_3,
+                                    top_in_l3: q3_3,
+                                    top_in_r3: q2_3,
+                                },
+                                z_eave,
+                                z_apex,
+                                z_low_in,
+                                z_high_in,
+                                &win_by_edge[0],
+                                step_mm,
+                                scene,
+                                obj,
+                                wall_hm,
+                                eff_tex,
+                                wall_tile_mm,
+                                wall_relief_mm,
+                                door_zones,
+                                roof_hm,
+                                roof_tile_mm,
+                                roof_relief_mm,
+                                roof_mat_id,
+                                obj_id,
+                                z_floor_offset,
+                                &mut outer_bot_edges,
+                                &mut inner_bot_edges,
+                            );
+                            emit_roof_vertical_wall_with_windows(
+                                out,
+                                c1,
+                                e_v,
+                                -e_u,
+                                shell_t,
+                                &[(0.0, c1_3), (d_mm, c2_3)],
+                                &[(shell_t, q1_3), (d_mm - shell_t, q2_3)],
+                                &win_by_edge[1],
+                                step_mm,
+                                scene,
+                                obj,
+                                wall_hm,
+                                eff_tex,
+                                wall_tile_mm,
+                                wall_relief_mm,
+                                door_zones,
+                                obj_id,
+                                z_floor_offset,
+                                &mut outer_bot_edges,
+                                &mut inner_bot_edges,
+                            );
+                            emit_roof_vertical_wall_with_windows(
+                                out,
+                                c2,
+                                -e_u,
+                                -e_v,
+                                shell_t,
+                                &[(0.0, c2_3), (w_mm, c3_3)],
+                                &[(shell_t, q2_3), (w_mm - shell_t, q3_3)],
+                                &win_by_edge[2],
+                                step_mm,
+                                scene,
+                                obj,
+                                wall_hm,
+                                eff_tex,
+                                wall_tile_mm,
+                                wall_relief_mm,
+                                door_zones,
+                                obj_id,
+                                z_floor_offset,
+                                &mut outer_bot_edges,
+                                &mut inner_bot_edges,
+                            );
+                            emit_roof_vertical_wall_with_windows(
+                                out,
+                                c3,
+                                -e_v,
+                                e_u,
+                                shell_t,
+                                &[(0.0, c3_3), (d_mm, c0_3)],
+                                &[(shell_t, q3_3), (d_mm - shell_t, q0_3)],
+                                &win_by_edge[3],
+                                step_mm,
+                                scene,
+                                obj,
+                                wall_hm,
+                                eff_tex,
+                                wall_tile_mm,
+                                wall_relief_mm,
+                                door_zones,
+                                obj_id,
+                                z_floor_offset,
+                                &mut outer_bot_edges,
+                                &mut inner_bot_edges,
+                            );
+                            emit_hollow_roof_bottom_cap(
+                                out,
+                                &outer_bot_edges,
+                                &inner_bot_edges,
+                                bottom_pin_holes,
+                                z_eave.min(z_low_in),
+                                obj_id,
+                            );
+
+                            if obj.roof.stone_struts {
+                                let up_slope =
+                                    Vec3::new(-e_v.x * roof_h, -e_v.y * roof_h, d_mm).normalize();
+                                let struts = [
+                                    (c3_3, c2_3, Vec3::Z),
+                                    (c0_3, c3_3, up_slope),
+                                    (c1_3, c2_3, up_slope),
+                                ];
+                                emit_stone_strut_blocks(
+                                    out,
+                                    &struts,
+                                    obj.roof.strut_width_mm,
+                                    obj_seed,
+                                    obj_id,
+                                );
+                            }
+                            return;
+                        }
+                    }
+
                     let slope_len = d_mm.hypot(roof_h);
                     let n_u = ((w_mm / step_mm).ceil() as usize).clamp(2, 120);
                     let n_v = ((slope_len / step_mm).ceil() as usize).clamp(4, 120);
@@ -5948,7 +9634,48 @@ fn append_roof_mesh(
                         (c3, c0, n_v, z_apex, z_eave),
                     ];
                     let (sl, local_heights) = build_explicit_subdivided_loop(&edges);
-                    emit_convex_bottom_cap(out, center, &sl.pts, obj_id);
+
+                    if let Some((z_low_in, z_high_in)) = hollow_heights {
+                        let n_u_in = (((w_mm - 2.0 * shell_t) / step_mm).ceil() as usize).clamp(2, 120);
+                        let n_v_in = (((d_mm - 2.0 * shell_t)
+                            .hypot(z_high_in - z_low_in)
+                            / step_mm)
+                            .ceil() as usize)
+                            .clamp(4, 120);
+                        let inner_edges = [
+                            (q0, q1, n_u_in, z_low_in, z_low_in),
+                            (q1, q2, n_v_in, z_low_in, z_high_in),
+                            (q2, q3, n_u_in, z_high_in, z_high_in),
+                            (q3, q0, n_v_in, z_high_in, z_low_in),
+                        ];
+                        let (inner_sl, inner_heights) =
+                            build_explicit_subdivided_loop(&inner_edges);
+                        let outer_bot: Vec<(Vec2, Vec2, usize)> =
+                            edges.iter().map(|&(a, b, n, _, _)| (a, b, n)).collect();
+                        let inner_bot: Vec<(Vec2, Vec2, usize)> =
+                            inner_edges.iter().map(|&(a, b, n, _, _)| (a, b, n)).collect();
+                        emit_hollow_roof_bottom_cap(
+                            out,
+                            &outer_bot,
+                            &inner_bot,
+                            bottom_pin_holes,
+                            z_eave.min(z_low_in),
+                            obj_id,
+                        );
+                        emit_inner_wall_strip_with_heights(out, &inner_sl, &inner_heights, obj_id);
+
+                        let q0_3 = Vec3::new(q0.x, q0.y, z_low_in);
+                        let q1_3 = Vec3::new(q1.x, q1.y, z_low_in);
+                        let q2_3 = Vec3::new(q2.x, q2.y, z_high_in);
+                        let q3_3 = Vec3::new(q3.x, q3.y, z_high_in);
+                        emit_roof_quad_facet(
+                            out, q1_3, q0_3, q3_3, q2_3, n_u_in, n_v_in, roof_hm, roof_tile_mm,
+                            0.0, 0.0, obj_id,
+                        );
+                    } else {
+                        emit_convex_bottom_cap(out, center, &sl.pts, obj_id);
+                    }
+
                     emit_wall_strip_with_heights(
                         out,
                         &sl,
@@ -6013,11 +9740,13 @@ fn append_roof_mesh(
                 wall_tile_mm,
                 wall_relief_mm,
                 door_zones,
+                bottom_pin_holes,
                 roof_hm,
                 roof_tile_mm,
                 roof_relief_mm,
                 roof_mat_id,
                 obj,
+                scene,
                 obj_seed,
                 obj_id,
                 z_floor_offset,
@@ -6044,11 +9773,13 @@ fn emit_polygon_roof(
     wall_tile_mm: f32,
     wall_relief_mm: f32,
     door_zones: &[DoorExclusionZone],
+    bottom_pin_holes: &[ResolvedPinHole],
     roof_hm: &Heightmap,
     roof_tile_mm: f32,
     roof_relief_mm: f32,
     roof_mat_id: f32,
     obj: &VectorObject,
+    scene: &SceneConfig,
     obj_seed: u32,
     obj_id: f32,
     z_floor_offset: f32,
@@ -6058,6 +9789,85 @@ fn emit_polygon_roof(
     }
     ensure_ccw(corners);
     let apex_2d = explicit_apex_2d.unwrap_or_else(|| compute_polygon_apex_2d(corners));
+    let shell_t = obj.roof.wall_thickness_mm.clamp(1.2, 12.0);
+    let sq_mm = scene.grid.square_size_mm().max(1.0);
+
+    if !obj.windows.is_empty() {
+        if smooth_organic {
+            *corners = prepare_freehand_roof_corners_with_windows(
+                corners.clone(),
+                apex_2d,
+                obj,
+                sq_mm,
+                shell_t,
+            );
+        }
+        let min_run = min_dist_to_loop(apex_2d, corners);
+        let max_run = corners.iter().map(|p| apex_2d.distance(*p)).fold(min_run, f32::max);
+        if let (Some(inner_corners), Some((z_eave_in, z_apex_in))) = (
+            compute_roof_inner_loop(corners, apex_2d, shell_t),
+            roof_inner_heights_multi_slope(z_eave, roof_h, min_run, max_run, shell_t),
+        ) {
+            if inner_corners.len() == corners.len() {
+                emit_polygon_roof_with_windows_impl(
+                    out,
+                    corners,
+                    &inner_corners,
+                    apex_2d,
+                    z_eave,
+                    z_apex,
+                    z_eave_in,
+                    z_apex_in,
+                    sq_mm,
+                    step_mm,
+                    wall_hm,
+                    eff_tex,
+                    wall_tile_mm,
+                    wall_relief_mm,
+                    door_zones,
+                    bottom_pin_holes,
+                    roof_hm,
+                    roof_tile_mm,
+                    roof_relief_mm,
+                    roof_mat_id,
+                    obj,
+                    scene,
+                    obj_id,
+                    z_floor_offset,
+                );
+                if obj.roof.stone_struts {
+                    let apex3 = Vec3::new(apex_2d.x, apex_2d.y, z_apex);
+                    if smooth_organic {
+                        let n_struts = obj.roof.circle_strut_count.clamp(4, 16) as usize;
+                        let rim_pts = sample_closed_loop_evenly(corners, n_struts);
+                        let struts: Vec<(Vec3, Vec3, Vec3)> = rim_pts
+                            .into_iter()
+                            .map(|p| {
+                                let delta = p - apex_2d;
+                                let dist = delta.length().max(0.5);
+                                let dir2 = delta / dist;
+                                let n_out = Vec3::new(dir2.x * roof_h, dir2.y * roof_h, dist).normalize();
+                                (Vec3::new(p.x, p.y, z_eave), apex3, n_out)
+                            })
+                            .collect();
+                        emit_stone_strut_blocks(out, &struts, obj.roof.strut_width_mm, obj_seed, obj_id);
+                    } else {
+                        let struts: Vec<(Vec3, Vec3, Vec3)> = corners
+                            .iter()
+                            .map(|&p| {
+                                let out2 = (p - apex_2d).normalize_or(Vec2::X);
+                                let hint = Vec3::new(out2.x, out2.y, 1.0).normalize();
+                                (Vec3::new(p.x, p.y, z_eave), apex3, hint)
+                            })
+                            .collect();
+                        emit_stone_strut_blocks(out, &struts, obj.roof.strut_width_mm, obj_seed, obj_id);
+                    }
+                    emit_apex_capstone(out, apex_2d, z_apex, obj.roof.strut_width_mm, obj_id);
+                }
+                return;
+            }
+        }
+    }
 
     let nc = corners.len();
     let mut edges = Vec::with_capacity(nc);
@@ -6083,35 +9893,91 @@ fn emit_polygon_roof(
     let n_rows = ((max_slope_len / step_mm).ceil() as usize).clamp(4, 96);
     let (sl, local_heights) = build_explicit_subdivided_loop(&edges);
 
-    // Use Lyon CDT bottom cap so even concave polygons/freehand loops stay watertight
-    let fp = Footprint2D {
-        outer_ccw: corners.clone(),
-        holes_cw: Vec::new(),
-        warning: None,
-    };
-    let loop_range = [(0usize, sl.pts.len())];
-    let sub_arr = [SubdividedLoop {
-        pts: sl.pts.clone(),
-        arc_s: sl.arc_s.clone(),
-        disp_n: sl.disp_n.clone(),
-        subdiv_chains: sl.subdiv_chains.clone(),
-    }];
-    let (bot_verts, bot_tris) = tessellate_footprint_coarse(&fp, &sl.pts, &loop_range, &sub_arr);
-    let bot_base = out.vertices.len() as u32;
-    for &p in &bot_verts {
-        out.vertices.push(MeshVertex {
-            position: [p.x, p.y, 0.0],
-            normal: [0.0, 0.0, -1.0],
-            material_id: 1.0,
-            object_id: obj_id,
-        });
-    }
-    for &[a, b, c] in &bot_tris {
-        out.indices.extend_from_slice(&[
-            bot_base + a as u32,
-            bot_base + c as u32,
-            bot_base + b as u32,
-        ]);
+    let min_run = min_dist_to_loop(apex_2d, corners);
+    let max_run = corners.iter().map(|p| apex_2d.distance(*p)).fold(min_run, f32::max);
+    let inner_opt = compute_roof_inner_loop(corners, apex_2d, shell_t);
+    let heights_opt = roof_inner_heights_multi_slope(z_eave, roof_h, min_run, max_run, shell_t);
+
+    if let (Some(inner_corners), Some((z_eave_in, z_apex_in))) = (inner_opt, heights_opt) {
+        let mc = inner_corners.len();
+        let mut inner_edges = Vec::with_capacity(mc);
+        let mut n_bases_in = Vec::with_capacity(mc);
+        let mut max_slope_in = 2.0_f32;
+        let min_seg = if smooth_organic { 1 } else { 2 };
+        for i in 0..mc {
+            let a = inner_corners[i];
+            let b = inner_corners[(i + 1) % mc];
+            let n_b = ((a.distance(b) / step_mm).ceil() as usize).clamp(min_seg, 96);
+            n_bases_in.push(n_b);
+            inner_edges.push((a, b, n_b, z_eave_in, z_eave_in));
+            max_slope_in = max_slope_in.max(a.distance(apex_2d).hypot(z_apex_in - z_eave_in));
+        }
+        let n_rows_in = ((max_slope_in / step_mm).ceil() as usize).clamp(4, 96);
+        let (inner_sl, inner_heights) = build_explicit_subdivided_loop(&inner_edges);
+        let outer_bot: Vec<(Vec2, Vec2, usize)> =
+            edges.iter().map(|&(a, b, n, _, _)| (a, b, n)).collect();
+        let inner_bot: Vec<(Vec2, Vec2, usize)> =
+            inner_edges.iter().map(|&(a, b, n, _, _)| (a, b, n)).collect();
+        emit_hollow_roof_bottom_cap(
+            out,
+            &outer_bot,
+            &inner_bot,
+            bottom_pin_holes,
+            z_eave.min(z_eave_in),
+            obj_id,
+        );
+        emit_inner_wall_strip_with_heights(out, &inner_sl, &inner_heights, obj_id);
+
+        for i in 0..mc {
+            emit_triangular_roof_facet(
+                out,
+                inner_corners[(i + 1) % mc],
+                inner_corners[i],
+                apex_2d,
+                z_eave_in,
+                z_apex_in,
+                n_bases_in[i],
+                n_rows_in,
+                None,
+                roof_hm,
+                roof_tile_mm,
+                0.0,
+                0.0,
+                obj_id,
+            );
+        }
+    } else {
+        // Fallback solid Lyon CDT bottom cap when loop is too small/narrow to hollow
+        let fp = Footprint2D {
+            outer_ccw: corners.clone(),
+            holes_cw: Vec::new(),
+            warning: None,
+        };
+        let loop_range = [(0usize, sl.pts.len())];
+        let sub_arr = [SubdividedLoop {
+            pts: sl.pts.clone(),
+            arc_s: sl.arc_s.clone(),
+            disp_n: sl.disp_n.clone(),
+            subdiv_chains: sl.subdiv_chains.clone(),
+        }];
+        let (bot_verts, bot_tris) =
+            tessellate_footprint_coarse(&fp, &sl.pts, &loop_range, &sub_arr);
+        let bot_base = out.vertices.len() as u32;
+        for &p in &bot_verts {
+            out.vertices.push(MeshVertex {
+                position: [p.x, p.y, 0.0],
+                normal: [0.0, 0.0, -1.0],
+                material_id: 1.0,
+                object_id: obj_id,
+            });
+        }
+        for &[a, b, c] in &bot_tris {
+            out.indices.extend_from_slice(&[
+                bot_base + a as u32,
+                bot_base + c as u32,
+                bot_base + b as u32,
+            ]);
+        }
     }
 
     emit_wall_strip_with_heights(
@@ -6317,16 +10183,16 @@ fn append_wall_columns(out: &mut WallMesh, obj: &VectorObject, scene: &SceneConf
                 let z8 = (height_mm + 0.8).max(z7 + 0.4);
                 let z9 = z8 + 0.45;
                 vec![
-                    (z0, square_16_2d(center, along, perp, r * 1.15, r * 1.15)),
-                    (z1, square_16_2d(center, along, perp, r * 1.15, r * 1.15)),
+                    (z0, circle_16_2d(center, along, perp, r * 1.15)),
+                    (z1, circle_16_2d(center, along, perp, r * 1.15)),
                     (z2, fluted_circle_16_2d(center, along, perp, r * 1.06, r * 1.06)),
                     (z3, fluted_circle_16_2d(center, along, perp, r * 0.96, r * 0.96)),
                     (z4, fluted_circle_16_2d(center, along, perp, r * 0.92, r * 0.83)),
                     (z5, fluted_circle_16_2d(center, along, perp, r * 0.84, r * 0.76)),
                     (z6, fluted_circle_16_2d(center, along, perp, r * 1.04, r * 1.04)),
-                    (z7, square_16_2d(center, along, perp, r * 1.16, r * 1.16)),
-                    (z8, square_16_2d(center, along, perp, r * 1.16, r * 1.16)),
-                    (z9, square_16_2d(center, along, perp, r * 1.04, r * 1.04)),
+                    (z7, circle_16_2d(center, along, perp, r * 1.16)),
+                    (z8, circle_16_2d(center, along, perp, r * 1.16)),
+                    (z9, circle_16_2d(center, along, perp, r * 1.04)),
                 ]
             }
             (ColumnShape::Cylinder, ColumnMaterial::Wood) => {

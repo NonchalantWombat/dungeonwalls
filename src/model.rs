@@ -55,12 +55,13 @@ pub enum DrawTool {
     Door,
     Window,
     Column,
+    PinHole,
     Stairs,
     Ladder,
 }
 
 impl DrawTool {
-    pub const ALL: [DrawTool; 12] = [
+    pub const ALL: [DrawTool; 13] = [
         DrawTool::Select,
         DrawTool::StraightLine,
         DrawTool::Freehand,
@@ -71,6 +72,7 @@ impl DrawTool {
         DrawTool::Door,
         DrawTool::Window,
         DrawTool::Column,
+        DrawTool::PinHole,
         DrawTool::Stairs,
         DrawTool::Ladder,
     ];
@@ -87,6 +89,7 @@ impl DrawTool {
             DrawTool::Door => "Door",
             DrawTool::Window => "Window",
             DrawTool::Column => "Column",
+            DrawTool::PinHole => "Pin Hole",
             DrawTool::Stairs => "Stairs",
             DrawTool::Ladder => "Ladder",
         }
@@ -104,6 +107,7 @@ impl DrawTool {
             DrawTool::Door => "Click any non-filled wall to add a doorway break; right-click a door to remove it (D)",
             DrawTool::Window => "Click any non-filled wall to add a window cutout; right-click a window to remove it (W)",
             DrawTool::Column => "Click any wall vertex to add a stone or wood accent column; right-click a column to remove it (K)",
+            DrawTool::PinHole => "Click a wall midline to place a 2.5mm × 3mm floor-alignment pin hole (Flat untextured top only); right-click to remove (H)",
             DrawTool::Stairs => "Click on the grid to place 2x1 Stairs connecting up to the next floor; right-click to rotate 90° (S)",
             DrawTool::Ladder => "Click on the grid to place a 1x1 Ladder connecting up to the next floor; right-click to rotate 90° (E)",
         }
@@ -1156,6 +1160,10 @@ fn default_roof_circle_struts() -> u32 {
     8
 }
 
+fn default_roof_wall_thickness_mm() -> f32 {
+    3.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoofConfig {
     #[serde(default)]
@@ -1178,6 +1186,8 @@ pub struct RoofConfig {
     pub strut_width_mm: f32,
     #[serde(default = "default_roof_circle_struts")]
     pub circle_strut_count: u32,
+    #[serde(default = "default_roof_wall_thickness_mm")]
+    pub wall_thickness_mm: f32,
 }
 
 impl Default for RoofConfig {
@@ -1193,6 +1203,7 @@ impl Default for RoofConfig {
             stone_struts: false,
             strut_width_mm: default_roof_strut_width_mm(),
             circle_strut_count: default_roof_circle_struts(),
+            wall_thickness_mm: default_roof_wall_thickness_mm(),
         }
     }
 }
@@ -1266,6 +1277,35 @@ impl WallColumn {
             material,
             size_mm,
             custom_height_mm: None,
+        }
+    }
+}
+
+fn default_pin_hole_diameter_mm() -> f32 {
+    2.5
+}
+
+fn default_pin_hole_depth_mm() -> f32 {
+    3.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WallPinHole {
+    pub id: u64,
+    pub t: f32,
+    #[serde(default = "default_pin_hole_diameter_mm")]
+    pub diameter_mm: f32,
+    #[serde(default = "default_pin_hole_depth_mm")]
+    pub depth_mm: f32,
+}
+
+impl WallPinHole {
+    pub fn new(id: u64, t: f32, diameter_mm: f32, depth_mm: f32) -> Self {
+        Self {
+            id,
+            t: t.clamp(0.0, 1.0),
+            diameter_mm: diameter_mm.clamp(0.8, 12.0),
+            depth_mm: depth_mm.clamp(0.5, 25.0),
         }
     }
 }
@@ -1468,6 +1508,8 @@ pub struct VectorObject {
     #[serde(default)]
     pub columns: Vec<WallColumn>,
     #[serde(default)]
+    pub pin_holes: Vec<WallPinHole>,
+    #[serde(default)]
     pub stairs: StairsConfig,
     #[serde(default)]
     pub ladder: LadderConfig,
@@ -1492,6 +1534,10 @@ impl VectorObject {
 
     pub fn supports_doors(&self) -> bool {
         !self.kind.is_enclosed() || self.fill_mode == FillMode::Hollow
+    }
+
+    pub fn supports_windows(&self) -> bool {
+        self.supports_doors() || self.is_roof()
     }
 
     pub fn supports_floor(&self) -> bool {
@@ -1543,6 +1589,24 @@ impl VectorObject {
 
     pub fn supports_columns(&self) -> bool {
         !self.is_rocks() && !self.is_standalone_floor() && !self.is_connector()
+    }
+
+    pub fn supports_pin_holes(&self) -> bool {
+        !self.kind.is_enclosed() || self.fill_mode == FillMode::Hollow
+    }
+
+    pub fn pin_holes_top_eligible(&self, scene: &SceneConfig) -> bool {
+        if !self.supports_pin_holes() {
+            return false;
+        }
+        if self.effective_top_config(scene).0 != TopStyle::Flat {
+            return false;
+        }
+        let eff_tex = self.effective_texture_config(scene);
+        let has_base_hm = eff_tex.preset != PresetTexture::None && eff_tex.relief_depth_mm > 0.01;
+        let apply_top_tex =
+            eff_tex.texture_top && (has_base_hm || eff_tex.has_grime_effect(has_base_hm));
+        !apply_top_tex
     }
 
     pub fn supports_boolean(&self) -> bool {
@@ -1918,6 +1982,7 @@ impl SceneConfig {
             },
             roof: RoofConfig::default(),
             columns: Vec::new(),
+            pin_holes: Vec::new(),
             stairs: StairsConfig::default(),
             ladder: LadderConfig::default(),
         });

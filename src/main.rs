@@ -93,7 +93,7 @@ mod tests {
         GrimeOverride, LadderConfig, ObjectOverrides, PresetTexture, RectRoofStyle,
         ReferenceImageConfig, RegularPolyInfo, RocksConfig, RoofConfig, RoofTexture, SceneConfig,
         ShapeKind, StairsConfig, SurfaceReliefOverride, TopParamsOverride, TopStyle, VectorObject,
-        ViewMode, WallColumn, WallConfig, WallDoor, WallWindow, WindowFrameStyle,
+        ViewMode, WallColumn, WallConfig, WallDoor, WallPinHole, WallWindow, WindowFrameStyle,
         WindowSettingsOverride, WindowShape,
     };
     use crate::stl::{to_ascii_stl, to_binary_stl};
@@ -211,7 +211,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let freehand = VectorObject {
             id: 2,
@@ -227,7 +227,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         scene.objects.push(straight.clone());
@@ -265,7 +265,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let rect_filled = VectorObject {
             fill_mode: FillMode::Filled,
@@ -305,7 +305,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let fp_tiny = build_shape_footprints(&tiny_circle, &scene.grid, &scene.wall)
             .into_iter()
@@ -338,7 +338,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
                 },
             ),
             (
@@ -357,7 +357,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
                 },
             ),
             (
@@ -375,7 +375,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
                 },
             ),
             (
@@ -393,7 +393,7 @@ mod tests {
                     fill_mode: FillMode::Filled,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
                 },
             ),
             (
@@ -411,7 +411,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
                 },
             ),
             (
@@ -429,7 +429,7 @@ mod tests {
                     fill_mode: FillMode::Filled,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
                 },
             ),
             (
@@ -447,7 +447,7 @@ mod tests {
                     fill_mode: FillMode::Hollow,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
                 },
             ),
             (
@@ -465,7 +465,7 @@ mod tests {
                     fill_mode: FillMode::Filled,
                     custom_height_mm: None,
                     custom_thickness_mm: None,
-                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+                    custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
                 },
             ),
         ];
@@ -533,7 +533,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         let flat = build_single_object_mesh(&scene, &wall, None);
@@ -617,7 +617,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let rect_b = VectorObject {
             id: 2,
@@ -632,7 +632,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let rect_c = VectorObject {
             id: 3,
@@ -647,7 +647,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         // Shared/overlapping edge union: [1..4,1..4] U [3..6,1..4] = [1..6, 1..4] (area 15.0)
@@ -684,7 +684,7 @@ mod tests {
                 fill_mode: fm,
                 custom_height_mm: None,
                 custom_thickness_mm: None,
-                custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+                custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
             };
             let flat = build_single_object_mesh(&SceneConfig::empty(), &obj, None);
             assert_watertight_2_manifold(&flat, &format!("MergedRect_{lbl}_flat"));
@@ -708,7 +708,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let circle = VectorObject {
             id: 2,
@@ -723,7 +723,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         let merged = merge_enclosed_objects(&[&rect, &circle]).expect("rect + circle merge");
@@ -757,7 +757,7 @@ mod tests {
                 fill_mode: fm,
                 custom_height_mm: None,
                 custom_thickness_mm: None,
-                custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+                custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
             };
             let disp = build_single_object_mesh(&scene, &obj, Some(&hm));
             assert_watertight_2_manifold(&disp, &format!("MergedKeepTower_{lbl}_textured"));
@@ -779,7 +779,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let b = VectorObject {
             id: 2,
@@ -794,7 +794,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert!(merge_enclosed_objects(&[&a, &b]).is_err());
     }
@@ -862,7 +862,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let mesh = build_single_object_mesh(&scene, &wall, Some(&hm));
         assert_watertight_2_manifold(&mesh, "default_0_6_mm_wall");
@@ -893,7 +893,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         let mesh = build_single_object_mesh(&scene, &slab, Some(&hm));
@@ -951,7 +951,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Jagged), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: Some(TopStyle::Jagged), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let rect_h = VectorObject {
             id: 2,
@@ -966,7 +966,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Jagged), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: Some(TopStyle::Jagged), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let circle_f = VectorObject {
             id: 3,
@@ -981,7 +981,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Jagged), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: Some(TopStyle::Jagged), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         for (lbl, obj) in [("JaggedLine", &line), ("JaggedRectH", &rect_h), ("JaggedCircleF", &circle_f)] {
@@ -1019,7 +1019,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Domed), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: Some(TopStyle::Domed), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let dome_rect = VectorObject {
             id: 5,
@@ -1034,7 +1034,7 @@ mod tests {
             fill_mode: FillMode::Filled,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Domed), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: Some(TopStyle::Domed), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         for (lbl, obj) in [("DomedCircle", &dome_circle), ("DomedRect", &dome_rect)] {
@@ -1072,7 +1072,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: Some(TopStyle::Domed), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: Some(TopStyle::Domed), overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert_eq!(
             hollow_dome.effective_top_style(&scene.wall),
@@ -1111,7 +1111,7 @@ mod tests {
             doors: Vec::new(),
             windows: Vec::new(),
             floor: None,
-            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         let flat_obj = make_rect(TopStyle::Flat);
@@ -1195,7 +1195,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let l_end = VectorObject {
             id: 2,
@@ -1209,7 +1209,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let l_start = VectorObject {
             id: 3,
@@ -1223,7 +1223,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         let chains = merge_open_lines(&[&l_mid_rev, &l_end, &l_start])
@@ -1252,7 +1252,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let plain = build_single_object_mesh(&scene, &merged_obj, None);
         assert_watertight_2_manifold(&plain, "merged_open_chain_plain");
@@ -1277,7 +1277,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let e2 = VectorObject {
             id: 2,
@@ -1291,7 +1291,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let e3 = VectorObject {
             id: 3,
@@ -1305,7 +1305,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let e4 = VectorObject {
             id: 4,
@@ -1319,7 +1319,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         let chains =
@@ -1346,7 +1346,7 @@ mod tests {
                 fill_mode: fm,
                 custom_height_mm: None,
                 custom_thickness_mm: None,
-                custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+                custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
             };
             let mesh = build_single_object_mesh(&scene, &obj, None);
             assert_watertight_2_manifold(&mesh, &format!("merged_closed_loop_{lbl}"));
@@ -1370,7 +1370,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let fh2 = VectorObject {
             id: 2,
@@ -1386,7 +1386,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let fh_chains = merge_open_lines(&[&fh1, &fh2]).expect("freehand lines should merge");
         assert_eq!(fh_chains.len(), 1);
@@ -1417,7 +1417,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let mixed_chains =
             merge_open_lines(&[&st, &fh1]).expect("mixed straight+freehand lines should merge");
@@ -1432,7 +1432,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let mixed_mesh = build_single_object_mesh(&scene, &mixed_obj, None);
         assert_watertight_2_manifold(&mixed_mesh, "merged_mixed_straight_freehand");
@@ -1450,7 +1450,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let h_right = VectorObject {
             id: 5,
@@ -1464,7 +1464,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let v_up = VectorObject {
             id: 6,
@@ -1478,7 +1478,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let t_chains =
             merge_open_lines(&[&h_left, &v_up, &h_right]).expect("T-junction should pair 2");
@@ -1507,7 +1507,7 @@ mod tests {
             fill_mode: FillMode::Hollow,
             custom_height_mm: None,
             custom_thickness_mm: None,
-            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            custom_top_style: None, overrides: ObjectOverrides::default(), doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert!(merge_open_lines(&[&h_left, &far]).is_err());
     }
@@ -1572,7 +1572,7 @@ mod tests {
             custom_top_style: None,
             overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(101, 0.5, 1.0)],
-            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert!(wall.supports_doors());
 
@@ -1634,7 +1634,7 @@ mod tests {
             custom_top_style: None,
             overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(201, 0.125, 1.0)],
-            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert!(h_rect.supports_doors());
         let h_fps_1 = build_shape_footprints(&h_rect, &scene.grid, &scene.wall);
@@ -1675,7 +1675,7 @@ mod tests {
             custom_top_style: None,
             overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(301, 0.0, 1.0)],
-            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let c_fps = build_shape_footprints(&h_circle, &scene.grid, &scene.wall);
         assert_eq!(
@@ -1702,7 +1702,7 @@ mod tests {
             custom_top_style: None,
             overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(401, 0.5, 1.0)],
-            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert!(!filled_rect.supports_doors());
         let f_fps = build_shape_footprints(&filled_rect, &scene.grid, &scene.wall);
@@ -1818,7 +1818,7 @@ mod tests {
             custom_thickness_mm: None,
             custom_top_style: None,
             overrides: ObjectOverrides::default(),
-            doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         // 2. Compare repeating pattern vs StoneBrick + grime across two tiles (x = 1..2" vs 2..3")
@@ -1917,7 +1917,7 @@ mod tests {
             custom_thickness_mm: None,
             custom_top_style: None,
             overrides: ObjectOverrides::default(),
-            doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            doors: Vec::new(), windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let standalone_mesh = build_single_object_mesh(&standalone_scene, &slab, None);
         assert_watertight_2_manifold(&standalone_mesh, "standalone_grime_no_heightmap");
@@ -1951,7 +1951,7 @@ mod tests {
             custom_top_style: None,
             overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(1, 0.125, 1.0)],
-            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let room_mesh = build_single_object_mesh(&room_scene, &room, Some(&hm));
         assert_watertight_2_manifold(&room_mesh, "hollow_room_door_grime_watertight");
@@ -1997,7 +1997,7 @@ mod tests {
             custom_top_style: None,
             overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(11, 0.5, 1.0)],
-            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let h_rect = VectorObject {
             id: 2,
@@ -2015,7 +2015,7 @@ mod tests {
             custom_top_style: None,
             overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(22, 0.125, 1.0)],
-            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let h_circle = VectorObject {
             id: 3,
@@ -2033,7 +2033,7 @@ mod tests {
             custom_top_style: None,
             overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(33, 0.0, 1.0)],
-            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         let mut base_scene = SceneConfig::empty();
@@ -2126,7 +2126,7 @@ mod tests {
                 custom_frame: Some(DoorFrameStyle::StoneColumns),
                 custom_lintel: Some(true),
             }],
-            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let mut frame_scene = base_scene;
         frame_scene.wall.door_frame_style = DoorFrameStyle::StoneColumns;
@@ -2156,7 +2156,7 @@ mod tests {
             custom_top_style: None,
             overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(71, 0.5, 1.0)],
-            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         let mut scene = SceneConfig::empty();
@@ -2298,7 +2298,7 @@ mod tests {
             overrides: ObjectOverrides::default(),
             doors: Vec::new(),
             windows: vec![WallWindow::new(201, 0.5, 1.0, 18.0, 16.0)],
-            floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         let mut base_scene = SceneConfig::empty();
@@ -2348,7 +2348,7 @@ mod tests {
             overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(301, 0.125, 1.0)],
             windows: vec![WallWindow::new(302, 0.625, 1.0, 18.0, 16.0)],
-            floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let circle_seam_win = VectorObject {
             id: 3,
@@ -2367,7 +2367,7 @@ mod tests {
             overrides: ObjectOverrides::default(),
             doors: Vec::new(),
             windows: vec![WallWindow::new(303, 0.0, 0.75, 16.0, 16.0)],
-            floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         for style in WindowFrameStyle::ALL {
@@ -2457,7 +2457,7 @@ mod tests {
             overrides: ObjectOverrides::default(),
             doors: Vec::new(),
             windows: vec![WallWindow::new(401, 0.5, 1.0, 18.0, 16.0)],
-            floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let m_filled = build_single_object_mesh(&tex_scene, &filled, Some(&hm));
         assert_watertight_2_manifold(&m_filled, "filled_ignores_windows");
@@ -2500,7 +2500,7 @@ mod tests {
             overrides: ObjectOverrides::default(),
             doors: vec![WallDoor::new(101, 0.125, 1.0)],
             windows: vec![WallWindow::new(102, 0.625, 1.0, 18.0, 16.0)],
-            floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert!(room.supports_floor());
 
@@ -2595,7 +2595,7 @@ mod tests {
             doors: Vec::new(),
             windows: Vec::new(),
             floor: Some(FloorConfig::default()),
-            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let circle_mesh = build_single_object_mesh(&base_scene, &floored_circle, None);
         assert_watertight_2_manifold(&circle_mesh, "hollow_circle_with_floor");
@@ -2650,7 +2650,7 @@ mod tests {
             doors: Vec::new(),
             windows: Vec::new(),
             floor: None,
-            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert!(rocks_rect.is_rocks());
         assert!(!rocks_rect.supports_doors());
@@ -2716,7 +2716,7 @@ mod tests {
             doors: Vec::new(),
             windows: Vec::new(),
             floor: None,
-            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert_watertight_2_manifold(
             &build_single_object_mesh(&scene, &rocks_circle, None),
@@ -2742,7 +2742,7 @@ mod tests {
             doors: Vec::new(),
             windows: Vec::new(),
             floor: None,
-            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert_watertight_2_manifold(
             &build_single_object_mesh(&scene, &rocks_freehand, None),
@@ -2767,7 +2767,7 @@ mod tests {
             doors: Vec::new(),
             windows: Vec::new(),
             floor: None,
-            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let mut wall_scene = scene.clone();
         wall_scene.objects = vec![rocks_rect.clone(), bisecting_wall.clone()];
@@ -2817,7 +2817,7 @@ mod tests {
             doors: Vec::new(),
             windows: Vec::new(),
             floor: None,
-            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let mut room_scene = scene.clone();
         room_scene.objects = vec![rocks_circle.clone(), hollow_room.clone()];
@@ -2857,7 +2857,7 @@ mod tests {
             doors: Vec::new(),
             windows: Vec::new(),
             floor: None,
-            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let mut covered_scene = scene;
         covered_scene.objects = vec![rocks_rect, filled_cover];
@@ -2899,7 +2899,7 @@ mod tests {
             doors: Vec::new(),
             windows: vec![WallWindow::new(501, 0.5, 1.0, 18.0, 16.0)],
             floor: None,
-            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let room_door_and_window = VectorObject {
             id: 2,
@@ -2919,7 +2919,7 @@ mod tests {
             doors: vec![WallDoor::new(601, 0.125, 1.0)],
             windows: vec![WallWindow::new(602, 0.625, 1.0, 18.0, 16.0)],
             floor: None,
-            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let circle_seam_win = VectorObject {
             id: 3,
@@ -2939,7 +2939,7 @@ mod tests {
             doors: Vec::new(),
             windows: vec![WallWindow::new(701, 0.0, 0.75, 16.0, 16.0)],
             floor: None,
-            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
@@ -3548,7 +3548,7 @@ mod tests {
                     floor: None,
                     rocks: RocksConfig::default(),
                     roof: RoofConfig::default(),
-                    columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+                    columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
                 };
                 circle_roof.roof.texture = rt;
                 circle_roof.roof.roof_height_mm = 26.0;
@@ -3611,7 +3611,7 @@ mod tests {
                 texture: RoofTexture::Stone,
                 ..RoofConfig::default()
             },
-            columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert_watertight_2_manifold(&build_single_object_mesh(&scene, &reg_poly, Some(&hm)), "hex_roof");
 
@@ -3646,7 +3646,7 @@ mod tests {
                 texture: RoofTexture::Shingles,
                 ..RoofConfig::default()
             },
-            columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert_watertight_2_manifold(
             &build_single_object_mesh(&scene, &concave_poly, Some(&hm)),
@@ -3684,7 +3684,7 @@ mod tests {
                         stone_struts: true,
                         ..RoofConfig::default()
                     },
-                    columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+                    columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
                 };
                 let m = build_single_object_mesh(&scene, &rect_roof, Some(&hm));
                 assert_watertight_2_manifold(
@@ -3763,6 +3763,7 @@ mod tests {
                             custom_height_mm: Some(50.0),
                         },
                     ],
+                    pin_holes: Vec::new(),
                     stairs: StairsConfig::default(),
                     ladder: LadderConfig::default(),
                 };
@@ -3798,10 +3799,40 @@ mod tests {
                     closed: false,
                 };
                 wall.columns = vec![WallColumn::new(102, 1, shape, material, 11.0)];
+                let line_mesh = build_single_object_mesh(&scene, &wall, None);
                 assert_watertight_2_manifold(
-                    &build_single_object_mesh(&scene, &wall, None),
+                    &line_mesh,
                     &format!("line_col_{}_{}", shape.label(), material.label()),
                 );
+                if shape == ColumnShape::Cylinder {
+                    let center = Vec2::new(4.0, 2.0) * scene.grid.square_size_mm();
+                    let col_max_z = line_mesh
+                        .vertices
+                        .iter()
+                        .filter(|v| (v.material_id - expected_mat).abs() < 0.1)
+                        .map(|v| v.position[2])
+                        .fold(0.0_f32, f32::max);
+                    for (ring_name, z_match) in [("bottom", 0.0_f32), ("top", col_max_z)] {
+                        let radii: Vec<f32> = line_mesh
+                            .vertices
+                            .iter()
+                            .filter(|v| {
+                                (v.material_id - expected_mat).abs() < 0.1
+                                    && (v.position[2] - z_match).abs() <= 0.05
+                            })
+                            .map(|v| Vec2::new(v.position[0], v.position[1]).distance(center))
+                            .filter(|&rad| rad > 0.5)
+                            .collect();
+                        assert!(!radii.is_empty(), "Missing {ring_name} ring on cylinder column");
+                        let r_min = radii.iter().copied().fold(f32::MAX, f32::min);
+                        let r_max = radii.iter().copied().fold(0.0_f32, f32::max);
+                        assert!(
+                            r_max - r_min < 0.05,
+                            "Cylinder {} {ring_name} ring should be circular (min={r_min:.3}, max={r_max:.3})",
+                            material.label()
+                        );
+                    }
+                }
             }
         }
     }
@@ -3838,7 +3869,7 @@ mod tests {
             floor: None,
             rocks: RocksConfig::default(),
             roof: RoofConfig::default(),
-            columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert!(!open_fh.supports_roof());
         assert!(!open_fh.is_roof());
@@ -3865,7 +3896,7 @@ mod tests {
             floor: None,
             rocks: RocksConfig::default(),
             roof: RoofConfig::default(),
-            columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         let organic_pts = vec![
@@ -3925,7 +3956,7 @@ mod tests {
                 stone_struts: true,
                 ..RoofConfig::default()
             },
-            columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert!(closed_poly_line.is_roof());
         assert_watertight_2_manifold(
@@ -3999,6 +4030,7 @@ mod tests {
                 WallColumn::new(311, 0, ColumnShape::Square, ColumnMaterial::Stone, 12.0),
                 WallColumn::new(312, 2, ColumnShape::Cylinder, ColumnMaterial::Wood, 11.0),
             ],
+            pin_holes: Vec::new(),
             stairs: StairsConfig::default(),
             ladder: LadderConfig::default(),
         };
@@ -4039,7 +4071,7 @@ mod tests {
             floor: None,
             rocks: RocksConfig::default(),
             roof: RoofConfig::default(),
-            columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert_watertight_2_manifold(&build_single_object_mesh(&scene, &poly_obj, None), "rotated_free_poly");
 
@@ -4094,7 +4126,7 @@ mod tests {
                 stone_struts: true,
                 ..RoofConfig::default()
             },
-            columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert_watertight_2_manifold(
             &build_single_object_mesh(&scene, &fh_obj, Some(&hm)),
@@ -4131,7 +4163,7 @@ mod tests {
             floor: None,
             rocks: RocksConfig::default(),
             roof: RoofConfig::default(),
-            columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
 
         // 1. Subtract concentric inner circle from outer circle -> Torus / Donut with 1 hole
@@ -4162,7 +4194,7 @@ mod tests {
             floor: None,
             rocks: RocksConfig::default(),
             roof: RoofConfig::default(),
-            columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         assert!(!torus_obj.supports_roof());
         assert!(hit_test_object(Vec2::new(5.8, 4.0), &torus_obj, 0.1));
@@ -4220,7 +4252,7 @@ mod tests {
             floor: None,
             rocks: RocksConfig::default(),
             roof: RoofConfig::default(),
-            columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let c_res = boolean_enclosed_objects(&[&torus_obj, &slot], BooleanOp::Subtract)
             .expect("split torus subtract");
@@ -4394,7 +4426,7 @@ mod tests {
             floor: None,
             rocks: RocksConfig::default(),
             roof: RoofConfig::default(),
-            columns: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
+            columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
         let line_flat = build_single_object_mesh(&flat_scene, &line_obj, None);
         assert_watertight_2_manifold(&line_flat, "castellation_line_flat");
@@ -4590,6 +4622,7 @@ mod tests {
             rocks: RocksConfig::default(),
             roof: RoofConfig::default(),
             columns: Vec::new(),
+            pin_holes: Vec::new(),
             stairs: StairsConfig::default(),
             ladder: LadderConfig::default(),
         };
@@ -4813,6 +4846,7 @@ mod tests {
             rocks: RocksConfig::default(),
             roof: RoofConfig::default(),
             columns: Vec::new(),
+            pin_holes: Vec::new(),
             stairs: StairsConfig::default(),
             ladder: LadderConfig::default(),
         };
@@ -4961,6 +4995,649 @@ mod tests {
         assert!(
             !names.iter().any(|n| n.contains("hiddenfloor2obj")),
             "Hidden object should not appear in ZIP: {names:?}"
+        );
+    }
+
+    fn mesh_signed_volume_mm3(mesh: &WallMesh) -> f64 {
+        let mut vol6 = 0.0_f64;
+        for tri in mesh.indices.chunks_exact(3) {
+            let a = glam::Vec3::from_array(mesh.vertices[tri[0] as usize].position).as_dvec3();
+            let b = glam::Vec3::from_array(mesh.vertices[tri[1] as usize].position).as_dvec3();
+            let c = glam::Vec3::from_array(mesh.vertices[tri[2] as usize].position).as_dvec3();
+            vol6 += a.dot(b.cross(c));
+        }
+        vol6 / 6.0
+    }
+
+    fn ray_triangle_hit_count(
+        mesh: &WallMesh,
+        orig: glam::Vec3,
+        dir: glam::Vec3,
+        t_max: f32,
+    ) -> usize {
+        let mut hits = 0usize;
+        for tri in mesh.indices.chunks_exact(3) {
+            let v0 = glam::Vec3::from_array(mesh.vertices[tri[0] as usize].position);
+            let v1 = glam::Vec3::from_array(mesh.vertices[tri[1] as usize].position);
+            let v2 = glam::Vec3::from_array(mesh.vertices[tri[2] as usize].position);
+            let e1 = v1 - v0;
+            let e2 = v2 - v0;
+            let h = dir.cross(e2);
+            let a = e1.dot(h);
+            if a.abs() < 1e-6 {
+                continue;
+            }
+            let f = 1.0 / a;
+            let s = orig - v0;
+            let u = f * s.dot(h);
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let q = s.cross(e1);
+            let v = f * dir.dot(q);
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = f * e2.dot(q);
+            if t > 1e-4 && t < t_max {
+                hits += 1;
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn hollow_roofs_and_dormer_windows_are_watertight_and_open_to_cavity() {
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::StoneBrick;
+        scene.texture.relief_depth_mm = 0.8;
+        scene.texture.mesh_step_mm = 2.0;
+
+        // 1. Legacy RoofConfig JSON without wall_thickness_mm defaults cleanly to 3.0 mm
+        let legacy_cfg: RoofConfig = serde_json::from_str(r#"{"rect_style":"Gable"}"#).unwrap();
+        assert!((legacy_cfg.wall_thickness_mm - 3.0).abs() < 1e-4);
+
+        let base_obj = |id: u64, name: &str, kind: ShapeKind, fill_mode: FillMode| VectorObject {
+            id,
+            name: name.into(),
+            visible: true,
+            floor_level: 0,
+            kind,
+            fill_mode,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            overrides: ObjectOverrides::default(),
+            doors: Vec::new(),
+            windows: Vec::new(),
+            floor: None,
+            rocks: RocksConfig::default(),
+            roof: RoofConfig::default(),
+            columns: Vec::new(),
+            pin_holes: Vec::new(),
+            stairs: StairsConfig::default(),
+            ladder: LadderConfig::default(),
+        };
+
+        // supports_windows vs supports_doors behavior across FillModes
+        let roof_flag = base_obj(
+            1,
+            "Roof",
+            ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [5.0, 4.0],
+                rotation_rad: 0.0,
+            },
+            FillMode::Roof,
+        );
+        assert!(roof_flag.supports_windows());
+        assert!(!roof_flag.supports_doors());
+        let filled_flag = base_obj(
+            2,
+            "Filled",
+            ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [5.0, 4.0],
+                rotation_rad: 0.0,
+            },
+            FillMode::Filled,
+        );
+        assert!(!filled_flag.supports_windows());
+
+        // 2. Hollow filament volume savings across all roof shapes & styles
+        // 4x3" rectangle = 101.6 x 76.2 mm; eave = 4 mm, roof_h = 24 mm -> analytical solid Gable = 101.6 * 76.2 * (4 + 12) = 123,870 mm3
+        let mut gable_thin = roof_flag.clone();
+        gable_thin.roof.rect_style = RectRoofStyle::Gable;
+        gable_thin.roof.eave_height_mm = 4.0;
+        gable_thin.roof.roof_height_mm = 24.0;
+        gable_thin.roof.wall_thickness_mm = 2.0;
+        gable_thin.roof.relief_depth_mm = 0.0;
+        let m_gable_thin = build_single_object_mesh(&scene, &gable_thin, None);
+        assert_watertight_2_manifold(&m_gable_thin, "hollow_gable_2mm");
+        let v_thin = mesh_signed_volume_mm3(&m_gable_thin);
+
+        let mut gable_thick = gable_thin.clone();
+        gable_thick.roof.wall_thickness_mm = 5.0;
+        let m_gable_thick = build_single_object_mesh(&scene, &gable_thick, None);
+        assert_watertight_2_manifold(&m_gable_thick, "hollow_gable_5mm");
+        let v_thick = mesh_signed_volume_mm3(&m_gable_thick);
+
+        let solid_gable_vol = 101.6_f64 * 76.2 * (4.0 + 12.0);
+        assert!(
+            v_thin > 5_000.0 && v_thin < solid_gable_vol * 0.45,
+            "2mm hollow gable volume ({v_thin:.0}) should be < 45% of solid ({solid_gable_vol:.0})"
+        );
+        assert!(
+            v_thick < solid_gable_vol * 0.65 && v_thin < v_thick,
+            "5mm hollow gable volume ({v_thick:.0}) should exceed 2mm ({v_thin:.0}) while beating solid"
+        );
+
+        for style in RectRoofStyle::ALL {
+            let mut r = roof_flag.clone();
+            r.roof.rect_style = style;
+            r.roof.roof_height_mm = 24.0;
+            r.roof.eave_height_mm = 4.0;
+            r.roof.wall_thickness_mm = 3.0;
+            let m = build_single_object_mesh(&scene, &r, Some(&hm));
+            assert_watertight_2_manifold(&m, &format!("hollow_rect_{}", style.label()));
+            let vol = mesh_signed_volume_mm3(&m);
+            assert!(vol > 10_000.0 && vol < solid_gable_vol * 0.70);
+        }
+
+        // 3. Dormers on Rectangle (Pyramidal, Gable, Gambrel, Shed) + Gable/Shed vertical walls
+        for style in RectRoofStyle::ALL {
+            for &shape in &WindowShape::ALL {
+                let mut r = roof_flag.clone();
+                r.roof.rect_style = style;
+                r.roof.eave_height_mm = 3.5;
+                r.roof.roof_height_mm = 26.0;
+                r.roof.wall_thickness_mm = 3.0;
+                r.roof.stone_struts = style == RectRoofStyle::Pyramidal;
+                // Rectangle CCW t: 0.0..~0.285 bottom (south sloped face), ~0.285..0.50 east gable/side
+                r.windows = vec![
+                    WallWindow {
+                        id: 501,
+                        t: 0.14,
+                        width_squares: 0.75,
+                        height_mm: 10.0,
+                        sill_height_mm: 7.5,
+                        custom_frame: Some(if shape == WindowShape::Square {
+                            WindowFrameStyle::WoodenMullions
+                        } else {
+                            WindowFrameStyle::StoneFrame
+                        }),
+                        custom_shape: Some(shape),
+                    },
+                    WallWindow {
+                        id: 502,
+                        t: 0.39,
+                        width_squares: 0.60,
+                        height_mm: 9.0,
+                        sill_height_mm: 5.0,
+                        custom_frame: Some(WindowFrameStyle::WoodenFrame),
+                        custom_shape: Some(shape),
+                    },
+                ];
+                let m = build_single_object_mesh(&scene, &r, Some(&hm));
+                assert_watertight_2_manifold(
+                    &m,
+                    &format!("dormer_{}_{}", style.label(), shape.short_label()),
+                );
+            }
+        }
+
+        // 4. Perimeter alignment & open-to-cavity raycast verification (Gable + Pyramidal dormers)
+        for style in [RectRoofStyle::Gable, RectRoofStyle::Pyramidal] {
+            let mut plain_scene = SceneConfig::empty();
+            plain_scene.texture.preset = PresetTexture::None;
+            plain_scene.texture.relief_depth_mm = 0.0;
+            let mut r = roof_flag.clone();
+            r.roof.rect_style = style;
+            r.roof.eave_height_mm = 3.5;
+            r.roof.roof_height_mm = 26.0;
+            r.roof.wall_thickness_mm = 3.0;
+            r.roof.relief_depth_mm = 0.0;
+            r.windows = vec![WallWindow {
+                id: 601,
+                t: 0.142, // Center of south face ([1..5] at y=1.0 -> u_mid=50.8 -> world (76.2, 25.4))
+                width_squares: 0.75,
+                height_mm: 10.0,
+                sill_height_mm: 7.5,
+                custom_frame: Some(WindowFrameStyle::None),
+                custom_shape: Some(WindowShape::Square),
+            }];
+            let m = build_single_object_mesh(&plain_scene, &r, None);
+            assert_watertight_2_manifold(&m, &format!("dormer_raycast_{}", style.label()));
+
+            // Outer boundary alignment: no vertex may overhang outside 2D [1..5] x [1..4] inches ([25.4..127] x [25.4..101.6] mm)
+            for v in &m.vertices {
+                assert!(
+                    v.position[0] >= 25.35
+                        && v.position[0] <= 127.05
+                        && v.position[1] >= 25.35
+                        && v.position[1] <= 101.65,
+                    "Dormer vertex {:?} overhung outside 2D perimeter bounds on {}",
+                    v.position,
+                    style.label()
+                );
+            }
+
+            // Unobstructed ray straight through dormer opening into hollow cavity
+            let mid_x = 76.2_f32;
+            let start_y = 15.0_f32; // outside south perimeter (y = 25.4)
+            let cavity_y = 63.5_f32; // dead center of 1..4" hollow roof cavity
+            let travel = cavity_y - start_y;
+            let hits_open = ray_triangle_hit_count(
+                &m,
+                glam::Vec3::new(mid_x, start_y, 12.5),
+                glam::Vec3::Y,
+                travel,
+            );
+            assert_eq!(
+                hits_open,
+                0,
+                "Ray through dormer opening on {} should enter hollow interior unobstructed, got {hits_open} hits",
+                style.label()
+            );
+
+            // Solid wall below sill hits both outer & inner faces (2 hits)
+            let hits_apron = ray_triangle_hit_count(
+                &m,
+                glam::Vec3::new(mid_x, start_y, 3.0),
+                glam::Vec3::Y,
+                travel,
+            );
+            assert!(
+                hits_apron >= 2,
+                "Ray below dormer sill on {} should hit outer & inner apron wall (>= 2 hits), got {hits_apron}",
+                style.label()
+            );
+
+            // Dormer header/roof above window hits >= 2 triangles
+            let hits_header = ray_triangle_hit_count(
+                &m,
+                glam::Vec3::new(mid_x, start_y, 19.0),
+                glam::Vec3::Y,
+                travel,
+            );
+            assert!(
+                hits_header >= 2,
+                "Ray through dormer header/roof on {} should hit >= 2 triangles, got {hits_header}",
+                style.label()
+            );
+        }
+
+        // 5. Dormer windows on Circle, Regular Hexagon, Concave L-Poly, & Closed Freehand
+        let mut circle_dormer = base_obj(
+            10,
+            "TowerDormer",
+            ShapeKind::Circle {
+                center: [4.0, 4.0],
+                radius: 1.5,
+                segments: 24,
+            },
+            FillMode::Roof,
+        );
+        circle_dormer.roof.roof_height_mm = 26.0;
+        circle_dormer.roof.eave_height_mm = 3.5;
+        circle_dormer.roof.stone_struts = true;
+        circle_dormer.windows = vec![
+            WallWindow::new(701, 0.0, 0.5, 8.0, 6.5),
+            WallWindow::new(702, 0.5, 0.5, 8.0, 6.5),
+        ];
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&scene, &circle_dormer, Some(&hm)),
+            "circle_roof_two_dormers",
+        );
+
+        let mut hex_dormer = base_obj(
+            11,
+            "HexDormer",
+            ShapeKind::Polygon {
+                points: Vec::new(),
+                holes: Vec::new(),
+                regular_info: Some(RegularPolyInfo {
+                    center: [4.0, 4.0],
+                    radius: 1.5,
+                    sides: 6,
+                    rotation_rad: 0.0,
+                }),
+            },
+            FillMode::Roof,
+        );
+        hex_dormer.roof.roof_height_mm = 26.0;
+        hex_dormer.roof.eave_height_mm = 3.5;
+        hex_dormer.windows = vec![WallWindow::new(703, 0.08, 0.5, 8.0, 6.5)];
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&scene, &hex_dormer, Some(&hm)),
+            "hex_roof_dormer",
+        );
+
+        let mut fh_dormer = base_obj(
+            12,
+            "FreehandDormer",
+            ShapeKind::FreehandSquiggle {
+                points: vec![
+                    [1.2, 2.0],
+                    [2.2, 1.2],
+                    [3.8, 1.4],
+                    [4.8, 2.3],
+                    [4.5, 3.8],
+                    [3.2, 3.3],
+                    [2.0, 4.1],
+                    [1.0, 3.2],
+                ],
+                closed: true,
+                smooth_passes: 2,
+                snap_points: false,
+            },
+            FillMode::Roof,
+        );
+        fh_dormer.roof.roof_height_mm = 26.0;
+        fh_dormer.roof.eave_height_mm = 3.5;
+        fh_dormer.windows = vec![WallWindow::new(704, 0.15, 0.5, 8.0, 6.5)];
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&scene, &fh_dormer, Some(&hm)),
+            "freehand_roof_dormer",
+        );
+    }
+
+    fn ray_first_hit_t(mesh: &WallMesh, orig: glam::Vec3, dir: glam::Vec3) -> Option<f32> {
+        let mut best: Option<f32> = None;
+        for tri in mesh.indices.chunks_exact(3) {
+            let v0 = glam::Vec3::from_array(mesh.vertices[tri[0] as usize].position);
+            let v1 = glam::Vec3::from_array(mesh.vertices[tri[1] as usize].position);
+            let v2 = glam::Vec3::from_array(mesh.vertices[tri[2] as usize].position);
+            let e1 = v1 - v0;
+            let e2 = v2 - v0;
+            let h = dir.cross(e2);
+            let a = e1.dot(h);
+            if a.abs() < 1e-6 {
+                continue;
+            }
+            let f = 1.0 / a;
+            let s = orig - v0;
+            let u = f * s.dot(h);
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let q = s.cross(e1);
+            let v = f * dir.dot(q);
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = f * e2.dot(q);
+            if t > 1e-4 && best.map_or(true, |b| t < b) {
+                best = Some(t);
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn alignment_pin_holes_bridge_floors_watertight_and_suppress_non_flat_tops() {
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+
+        // 1. Legacy VectorObject JSON without pin_holes deserializes cleanly
+        let mut scene = SceneConfig::empty();
+        scene.floors.enabled = true;
+        scene.floors.count = 2;
+        scene.wall.height_mm = 25.4;
+        scene.wall.thickness_mm = 6.35;
+        scene.wall.top_style = TopStyle::Flat;
+        scene.texture.preset = PresetTexture::StoneBrick;
+        scene.texture.texture_top = false;
+
+        let legacy_json = r#"{
+            "id": 99,
+            "name": "Legacy",
+            "visible": true,
+            "kind": { "StraightPolyline": { "points": [[1.0, 1.0], [3.0, 1.0]], "closed": false } },
+            "fill_mode": "Hollow",
+            "custom_height_mm": null,
+            "custom_thickness_mm": null
+        }"#;
+        let legacy_obj: VectorObject = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy_obj.pin_holes.is_empty());
+
+        let make_wall = |id: u64, name: &str, floor_level: u32, min: [f32; 2], max: [f32; 2]| {
+            VectorObject {
+                id,
+                name: name.into(),
+                visible: true,
+                floor_level,
+                kind: ShapeKind::Rectangle {
+                    min,
+                    max,
+                    rotation_rad: 0.0,
+                },
+                fill_mode: FillMode::Hollow,
+                custom_height_mm: None,
+                custom_thickness_mm: None,
+                custom_top_style: None,
+                overrides: ObjectOverrides::default(),
+                doors: Vec::new(),
+                windows: Vec::new(),
+                floor: None,
+                rocks: RocksConfig::default(),
+                roof: RoofConfig::default(),
+                columns: Vec::new(),
+                pin_holes: Vec::new(),
+                stairs: StairsConfig::default(),
+                ladder: LadderConfig::default(),
+            }
+        };
+
+        // 2. Stacked 2-floor walls with two 2.5mm x 3.0mm filament alignment pin holes on Floor 0
+        // Perimeter of [1..5, 1..4] is 14 sq:
+        // t = 2/14 -> (3.0, 1.0) sq = (76.2, 25.4) mm (south midline)
+        // t = 5.5/14 -> (5.0, 2.5) sq = (127.0, 63.5) mm (east midline)
+        let mut f0_wall = make_wall(1, "F0_Wall", 0, [1.0, 1.0], [5.0, 4.0]);
+        f0_wall.pin_holes = vec![
+            WallPinHole::new(501, 2.0 / 14.0, 2.5, 3.0),
+            WallPinHole::new(502, 5.5 / 14.0, 2.5, 3.0),
+        ];
+        let f1_wall = make_wall(2, "F1_Wall", 1, [1.0, 1.0], [5.0, 4.0]);
+        let f1_offset = make_wall(3, "F1_Offset", 1, [6.0, 1.0], [7.5, 3.5]);
+
+        scene.objects = vec![f0_wall.clone(), f1_wall.clone(), f1_offset.clone()];
+        let pin_a = glam::Vec2::new(76.2, 25.4);
+        let pin_b = glam::Vec2::new(127.0, 63.5);
+        let solid_ref = glam::Vec2::new(82.0, 25.4);
+        let wall_h = scene.wall.height_mm;
+
+        let f0_mesh = build_floor_mesh(&scene, 0, Some(&hm), true);
+        let f1_mesh = build_floor_mesh(&scene, 1, Some(&hm), true);
+        let f1_single = build_single_object_mesh(&scene, &f1_wall, Some(&hm));
+        let full_mesh = build_scene_mesh(&scene, Some(&hm));
+
+        assert_watertight_2_manifold(&f0_mesh, "pin_holes_floor0");
+        assert_watertight_2_manifold(&f1_mesh, "pin_holes_floor1");
+        assert_watertight_2_manifold(&f1_single, "pin_holes_floor1_single");
+        assert_watertight_2_manifold(&full_mesh, "pin_holes_full_scene");
+
+        for &pin_xy in &[pin_a, pin_b] {
+            // Downward ray from above Floor 0 top passes into 3.0mm blind cavity
+            let hit_top_t = ray_first_hit_t(
+                &f0_mesh,
+                glam::Vec3::new(pin_xy.x, pin_xy.y, wall_h + 10.0),
+                -glam::Vec3::Z,
+            )
+            .expect("top pin ray hit");
+            let hit_top_z = (wall_h + 10.0) - hit_top_t;
+            assert!(
+                (hit_top_z - (wall_h - 3.0)).abs() < 0.08,
+                "Expected Floor 0 blind plug at Z={:.2}, got {:.2}",
+                wall_h - 3.0,
+                hit_top_z
+            );
+
+            // Upward ray from below Floor 1 Z=0 passes into matching 3.0mm underside blind cavity
+            let hit_bot_t = ray_first_hit_t(
+                &f1_mesh,
+                glam::Vec3::new(pin_xy.x, pin_xy.y, -5.0),
+                glam::Vec3::Z,
+            )
+            .expect("underside pin ray hit");
+            let hit_bot_z = -5.0 + hit_bot_t;
+            assert!(
+                (hit_bot_z - 3.0).abs() < 0.08,
+                "Expected Floor 1 underside plug at Z=3.00, got {:.2}",
+                hit_bot_z
+            );
+
+            // Single-object export of Floor 1 piece also has the matching underside hole
+            let floor1_z = scene.floor_base_z_mm(1);
+            let single_hit_t = ray_first_hit_t(
+                &f1_single,
+                glam::Vec3::new(pin_xy.x, pin_xy.y, floor1_z - 5.0),
+                glam::Vec3::Z,
+            )
+            .expect("single floor 1 underside hit");
+            let single_hit_z = (floor1_z - 5.0) + single_hit_t - floor1_z;
+            assert!(
+                (single_hit_z - 3.0).abs() < 0.08,
+                "Single-object Floor 1 underside plug should sit at +3.0 mm, got {:.2}",
+                single_hit_z
+            );
+        }
+
+        // Solid top & solid underside nearby remain un-punched
+        let solid_top_z = (wall_h + 10.0)
+            - ray_first_hit_t(
+                &f0_mesh,
+                glam::Vec3::new(solid_ref.x, solid_ref.y, wall_h + 10.0),
+                -glam::Vec3::Z,
+            )
+            .unwrap();
+        assert!((solid_top_z - wall_h).abs() < 0.08);
+        let solid_bot_z = -5.0
+            + ray_first_hit_t(
+                &f1_mesh,
+                glam::Vec3::new(solid_ref.x, solid_ref.y, -5.0),
+                glam::Vec3::Z,
+            )
+            .unwrap();
+        assert!(solid_bot_z.abs() < 0.08);
+
+        // Non-overlapping Floor 1 wall receives no underside hole
+        let off_mesh = build_single_object_mesh(&scene, &f1_offset, Some(&hm));
+        let floor1_z = scene.floor_base_z_mm(1);
+        let off_bot_z = (floor1_z - 5.0)
+            + ray_first_hit_t(
+                &off_mesh,
+                glam::Vec3::new(6.75 * 25.4, 25.4, floor1_z - 5.0),
+                glam::Vec3::Z,
+            )
+            .unwrap()
+            - floor1_z;
+        assert!(off_bot_z.abs() < 0.08);
+
+        // 3. Suppression: non-flat top styles AND top textures suppress BOTH Floor 0 top and Floor 1 underside holes
+        for top_style in [TopStyle::Jagged, TopStyle::Castellation] {
+            let mut suppressed = scene.clone();
+            suppressed.objects[0].custom_top_style = Some(top_style);
+            let m0 = build_floor_mesh(&suppressed, 0, Some(&hm), true);
+            let m1 = build_floor_mesh(&suppressed, 1, Some(&hm), true);
+            assert_watertight_2_manifold(&m0, &format!("suppressed_{:?}_f0", top_style));
+            assert_watertight_2_manifold(&m1, &format!("suppressed_{:?}_f1", top_style));
+            let b_z = -5.0
+                + ray_first_hit_t(&m1, glam::Vec3::new(pin_a.x, pin_a.y, -5.0), glam::Vec3::Z)
+                    .unwrap();
+            assert!(
+                b_z.abs() < 0.08,
+                "{:?} on Floor 0 must suppress Floor 1 underside hole, got Z={:.2}",
+                top_style,
+                b_z
+            );
+        }
+
+        // Filled + Domed also suppresses pin holes
+        let mut domed_sup = scene.clone();
+        domed_sup.objects[0].fill_mode = FillMode::Filled;
+        domed_sup.objects[0].custom_top_style = Some(TopStyle::Domed);
+        assert!(!domed_sup.objects[0].pin_holes_top_eligible(&domed_sup));
+        let m1_domed = build_floor_mesh(&domed_sup, 1, Some(&hm), true);
+        assert_watertight_2_manifold(&m1_domed, "suppressed_domed_f1");
+        let domed_bot_z = -5.0
+            + ray_first_hit_t(
+                &m1_domed,
+                glam::Vec3::new(pin_a.x, pin_a.y, -5.0),
+                glam::Vec3::Z,
+            )
+            .unwrap();
+        assert!(domed_bot_z.abs() < 0.08);
+
+        // Top texture relief active -> suppressed
+        let mut tex_sup = scene.clone();
+        tex_sup.texture.texture_top = true;
+        let m0_tex = build_floor_mesh(&tex_sup, 0, Some(&hm), true);
+        let m1_tex = build_floor_mesh(&tex_sup, 1, Some(&hm), true);
+        assert_watertight_2_manifold(&m0_tex, "suppressed_tex_top_f0");
+        assert_watertight_2_manifold(&m1_tex, "suppressed_tex_top_f1");
+        let tex_bot_z = -5.0
+            + ray_first_hit_t(
+                &m1_tex,
+                glam::Vec3::new(pin_a.x, pin_a.y, -5.0),
+                glam::Vec3::Z,
+            )
+            .unwrap();
+        assert!(
+            tex_bot_z.abs() < 0.08,
+            "texture_top with relief must suppress pin holes, got Z={:.2}",
+            tex_bot_z
+        );
+
+        // Top texture enabled with grime (no preset heightmap) -> also suppressed
+        let mut grime_sup = scene.clone();
+        grime_sup.texture.preset = PresetTexture::None;
+        grime_sup.texture.texture_top = true;
+        grime_sup.texture.grime_enabled = true;
+        grime_sup.texture.grime_depth_mm = 0.7;
+        assert!(!grime_sup.objects[0].pin_holes_top_eligible(&grime_sup));
+        let m1_grime = build_floor_mesh(&grime_sup, 1, None, true);
+        assert_watertight_2_manifold(&m1_grime, "suppressed_grime_top_f1");
+        let grime_bot_z = -5.0
+            + ray_first_hit_t(
+                &m1_grime,
+                glam::Vec3::new(pin_a.x, pin_a.y, -5.0),
+                glam::Vec3::Z,
+            )
+            .unwrap();
+        assert!(grime_bot_z.abs() < 0.08);
+
+        // 4. Overhanging Floor 1 Hollow Roof enclosing pin_a gets a watertight matching underside hole
+        // when the solid eave rim is tall enough to contain the 3.0 mm cavity cleanly
+        let mut roof_scene = SceneConfig::empty();
+        roof_scene.floors.enabled = true;
+        roof_scene.floors.count = 2;
+        roof_scene.wall.height_mm = 25.4;
+        roof_scene.wall.top_style = TopStyle::Flat;
+        roof_scene.texture.preset = PresetTexture::None;
+        let mut roof_obj = make_wall(4, "F1_Roof", 1, [0.85, 0.85], [5.15, 4.15]);
+        roof_obj.fill_mode = FillMode::Roof;
+        roof_obj.roof.wall_thickness_mm = 10.0;
+        roof_obj.roof.eave_height_mm = 12.0;
+        roof_obj.roof.roof_height_mm = 20.0;
+        roof_scene.objects = vec![f0_wall, roof_obj];
+
+        let rf1 = build_floor_mesh(&roof_scene, 1, None, true);
+        assert_watertight_2_manifold(&rf1, "pin_hole_overhanging_hollow_roof");
+        let rf_bot_z = -5.0
+            + ray_first_hit_t(
+                &rf1,
+                glam::Vec3::new(pin_a.x, pin_a.y, -5.0),
+                glam::Vec3::Z,
+            )
+            .expect("hollow roof underside pin hit");
+        assert!(
+            (rf_bot_z - 3.0).abs() < 0.08,
+            "Hollow roof over Floor 0 pin should have matching 3.0mm underside recess, got Z={:.2}",
+            rf_bot_z
         );
     }
 }

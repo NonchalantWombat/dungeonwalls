@@ -1890,7 +1890,7 @@ fn append_rounded_join(
 }
 
 /// Offsets a CCW closed loop by `offset_mm` (+ = outward, - = inward).
-fn offset_closed_loop(pts_ccw: &[Vec2], offset_mm: f32, rounded_outer: bool) -> Vec<Vec2> {
+pub fn offset_closed_loop(pts_ccw: &[Vec2], offset_mm: f32, rounded_outer: bool) -> Vec<Vec2> {
     let n = pts_ccw.len();
     if n < 3 {
         return pts_ccw.to_vec();
@@ -1956,7 +1956,7 @@ fn orient_2d(a: Vec2, b: Vec2, c: Vec2) -> f32 {
     (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
 }
 
-fn segments_properly_intersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+pub fn segments_properly_intersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
     let o1 = orient_2d(a, b, c);
     let o2 = orient_2d(a, b, d);
     let o3 = orient_2d(c, d, a);
@@ -1964,7 +1964,7 @@ fn segments_properly_intersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
     (o1 * o2 < -1e-6) && (o3 * o4 < -1e-6)
 }
 
-fn min_dist_to_loop(p: Vec2, poly: &[Vec2]) -> f32 {
+pub fn min_dist_to_loop(p: Vec2, poly: &[Vec2]) -> f32 {
     let n = poly.len();
     let mut best = f32::MAX;
     for i in 0..n {

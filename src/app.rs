@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 
 use crate::canvas_2d::{
-    Canvas2DAction, Canvas2DState, ColumnToolParams, ConnectorToolParams, WindowToolParams,
+    Canvas2DAction, Canvas2DState, ColumnToolParams, ConnectorToolParams, PinHoleToolParams,
+    WindowToolParams,
 };
 use crate::export_zip::{build_scene_zip, sanitize_filename, StlFormat};
 use crate::geometry_2d::{
@@ -53,6 +54,8 @@ pub struct DungeonWallsApp {
     column_shape: ColumnShape,
     column_material: ColumnMaterial,
     column_size_mm: f32,
+    pin_hole_diameter_mm: f32,
+    pin_hole_depth_mm: f32,
     connector_facing_quadrant: u8,
     stairs_material: ConnectorMaterial,
     ladder_material: ConnectorMaterial,
@@ -142,6 +145,8 @@ impl DungeonWallsApp {
             column_shape: ColumnShape::Cylinder,
             column_material: ColumnMaterial::Stone,
             column_size_mm: 12.0,
+            pin_hole_diameter_mm: 2.5,
+            pin_hole_depth_mm: 3.0,
             connector_facing_quadrant: 0,
             stairs_material: ConnectorMaterial::Stone,
             ladder_material: ConnectorMaterial::Wood,
@@ -301,6 +306,9 @@ impl DungeonWallsApp {
             for c in &mut copy.columns {
                 c.id = self.scene.alloc_id();
             }
+            for p in &mut copy.pin_holes {
+                p.id = self.scene.alloc_id();
+            }
             copy.floor_level = target_floor;
             copy.visible = true;
             if !copy.name.ends_with(" Copy") {
@@ -397,6 +405,7 @@ impl DungeonWallsApp {
                         rocks: donor_rocks.clone(),
                         roof: donor_roof.clone(),
                         columns: Vec::new(),
+                        pin_holes: Vec::new(),
                         stairs: StairsConfig::default(),
                         ladder: LadderConfig::default(),
                     });
@@ -513,6 +522,7 @@ impl DungeonWallsApp {
                             rocks: RocksConfig::default(),
                             roof: RoofConfig::default(),
                             columns: Vec::new(),
+                            pin_holes: Vec::new(),
                             stairs: StairsConfig::default(),
                             ladder: LadderConfig::default(),
                         });
@@ -923,6 +933,9 @@ impl DungeonWallsApp {
                 } else if i.key_pressed(egui::Key::K) {
                     self.active_tool = DrawTool::Column;
                     self.canvas_2d.cancel_draft();
+                } else if i.key_pressed(egui::Key::H) {
+                    self.active_tool = DrawTool::PinHole;
+                    self.canvas_2d.cancel_draft();
                 } else if i.key_pressed(egui::Key::S) {
                     self.active_tool = DrawTool::Stairs;
                     self.canvas_2d.cancel_draft();
@@ -971,6 +984,10 @@ impl DungeonWallsApp {
                 shape: self.column_shape,
                 material: self.column_material,
                 size_mm: self.column_size_mm,
+            },
+            PinHoleToolParams {
+                diameter_mm: self.pin_hole_diameter_mm,
+                depth_mm: self.pin_hole_depth_mm,
             },
             ConnectorToolParams {
                 facing_quadrant: self.connector_facing_quadrant,
@@ -1413,6 +1430,27 @@ impl eframe::App for DungeonWallsApp {
                                     .speed(0.5)
                                     .suffix(" mm"),
                             );
+                        }
+                        if self.active_tool == DrawTool::PinHole {
+                            ui.separator();
+                            ui.label("Dia:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.pin_hole_diameter_mm)
+                                    .range(1.0..=8.0)
+                                    .speed(0.1)
+                                    .fixed_decimals(1)
+                                    .suffix(" mm"),
+                            )
+                            .on_hover_text("Pin hole diameter (2.5 mm fits 1.75 mm filament dowels)");
+                            ui.label("Depth:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.pin_hole_depth_mm)
+                                    .range(1.0..=15.0)
+                                    .speed(0.2)
+                                    .fixed_decimals(1)
+                                    .suffix(" mm"),
+                            )
+                            .on_hover_text("Blind hole depth into top wall and matching underside above");
                         }
                         if self.active_tool == DrawTool::Stairs || self.active_tool == DrawTool::Ladder {
                             ui.separator();
@@ -3135,6 +3173,9 @@ impl eframe::App for DungeonWallsApp {
                         for c in &mut copy.columns {
                             c.id = self.scene.alloc_id();
                         }
+                        for p in &mut copy.pin_holes {
+                            p.id = self.scene.alloc_id();
+                        }
                         copy.name = format!("{} Copy", copy.name);
                         let delta = glam::Vec2::splat(0.5);
                         crate::geometry_2d::translate_object(&mut copy, delta);
@@ -3184,6 +3225,7 @@ impl eframe::App for DungeonWallsApp {
                 let connector_target_h = self
                     .scene
                     .connector_target_height_mm(&self.scene.objects[idx]);
+                let pin_top_eligible = self.scene.objects[idx].pin_holes_top_eligible(&self.scene);
 
                 egui::ScrollArea::vertical()
                     .id_salt("inspector_scroll")
@@ -3801,6 +3843,24 @@ impl eframe::App for DungeonWallsApp {
                                                         .range(0.25..=4.0)
                                                         .speed(0.05)
                                                         .suffix("\""),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.end_row();
+                                                ui.label("Wall T:");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(
+                                                            &mut obj.roof.wall_thickness_mm,
+                                                        )
+                                                        .range(1.2..=12.0)
+                                                        .speed(0.1)
+                                                        .suffix(" mm"),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Inward wall & roof shell thickness (hollows out the roof to save 3D printing filament)",
                                                     )
                                                     .changed()
                                                 {
@@ -4909,7 +4969,7 @@ impl eframe::App for DungeonWallsApp {
                             );
                         }
 
-                        if obj.supports_doors() {
+                        if obj.supports_windows() {
                             let win_accent = egui::Color32::from_rgb(110, 212, 248);
                             let win_border = blend_rgb(list_pal.list_stroke, win_accent, 0.35);
                             let wins_badge = if global_ov.windows {
@@ -5004,6 +5064,11 @@ impl eframe::App for DungeonWallsApp {
                                         }
                                     }
 
+                                    if obj.is_roof() {
+                                        ui.small(
+                                            "Dormer windows align with the 2D perimeter and open into the hollow roof interior.",
+                                        );
+                                    }
                                     if obj.windows.is_empty() {
                                         ui.small(
                                             "Use the Window tool (W) and click a wall in 2D to add a window cutout.",
@@ -5231,7 +5296,7 @@ impl eframe::App for DungeonWallsApp {
                         } else if !obj.windows.is_empty() {
                             ui.add_space(6.0);
                             ui.small(
-                                "Windows are disabled on Filled shapes; switch to Hollow to re-enable.",
+                                "Windows are disabled on Filled shapes; switch to Hollow or Roof to re-enable.",
                             );
                         }
 
@@ -5388,6 +5453,149 @@ impl eframe::App for DungeonWallsApp {
                                         }
                                         if let Some(ci) = del_col_idx {
                                             obj.columns.remove(ci);
+                                            obj_changed = true;
+                                        }
+                                    }
+                                },
+                            );
+                        }
+
+                        if obj.supports_pin_holes() {
+                            let pin_accent = egui::Color32::from_rgb(72, 212, 224);
+                            let pin_warn = egui::Color32::from_rgb(232, 168, 72);
+                            let pin_border = blend_rgb(
+                                list_pal.list_stroke,
+                                if pin_top_eligible { pin_accent } else { pin_warn },
+                                0.34,
+                            );
+                            let pins_badge = if !obj.pin_holes.is_empty() {
+                                if pin_top_eligible {
+                                    Some(("Active", pin_accent))
+                                } else {
+                                    Some(("Suppressed", pin_warn))
+                                }
+                            } else {
+                                None
+                            };
+                            let obj_id_pins = obj.id;
+                            submenu_card(
+                                ui,
+                                ("obj_pin_holes_menu", obj_id_pins),
+                                &format!("Alignment Pins ({})", obj.pin_holes.len()),
+                                pins_badge,
+                                !obj.pin_holes.is_empty(),
+                                &list_pal,
+                                |ui| {
+                                    if !pin_top_eligible {
+                                        ui.colored_label(
+                                            pin_warn,
+                                            "Suppressed: requires Flat top style with Texture Top disabled.",
+                                        );
+                                    }
+                                    if obj.pin_holes.is_empty() {
+                                        ui.small(
+                                            "Use the Pin Hole tool (H) to place 2.5mm × 3mm filament alignment holes along wall midlines.",
+                                        );
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.small("Right-click a pin in 2D to remove it.");
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("Clear All").clicked() {
+                                                        obj.pin_holes.clear();
+                                                        obj_changed = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        let mut del_pin_idx: Option<usize> = None;
+                                        for (pi, pin) in obj.pin_holes.iter_mut().enumerate() {
+                                            egui::Frame::none()
+                                                .fill(list_pal.list_bg)
+                                                .stroke(egui::Stroke::new(1.0_f32, pin_border))
+                                                .rounding(egui::Rounding::same(5.0))
+                                                .inner_margin(egui::Margin::symmetric(7.0, 5.0))
+                                                .outer_margin(egui::Margin::symmetric(0.0, 2.5))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.colored_label(
+                                                            if pin_top_eligible {
+                                                                pin_accent
+                                                            } else {
+                                                                pin_warn
+                                                            },
+                                                            "◎",
+                                                        );
+                                                        ui.strong(format!("Pin #{}", pi + 1));
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if ui
+                                                                    .small_button("×")
+                                                                    .on_hover_text("Remove pin hole")
+                                                                    .clicked()
+                                                                {
+                                                                    del_pin_idx = Some(pi);
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Dia:");
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(
+                                                                    &mut pin.diameter_mm,
+                                                                )
+                                                                .range(0.8..=12.0)
+                                                                .speed(0.1)
+                                                                .fixed_decimals(1)
+                                                                .suffix(" mm"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            obj_changed = true;
+                                                        }
+                                                        ui.label("Depth:");
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(
+                                                                    &mut pin.depth_mm,
+                                                                )
+                                                                .range(0.5..=25.0)
+                                                                .speed(0.2)
+                                                                .fixed_decimals(1)
+                                                                .suffix(" mm"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            obj_changed = true;
+                                                        }
+                                                    });
+                                                    ui.horizontal(|ui| {
+                                                        let mut pct = pin.t * 100.0;
+                                                        ui.label("Pos:");
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut pct)
+                                                                    .range(0.0..=100.0)
+                                                                    .speed(0.5)
+                                                                    .fixed_decimals(1)
+                                                                    .suffix("%"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            pin.t = (pct * 0.01).clamp(0.0, 1.0);
+                                                            obj_changed = true;
+                                                        }
+                                                    });
+                                                });
+                                        }
+                                        if let Some(pi) = del_pin_idx {
+                                            obj.pin_holes.remove(pi);
                                             obj_changed = true;
                                         }
                                     }

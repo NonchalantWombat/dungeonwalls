@@ -7,7 +7,7 @@ use lyon_tessellation::{
 };
 
 use crate::geometry_2d::{
-    build_floor_footprint_mm, build_shape_footprints_with_thickness,
+    build_floor_footprints_for_scene_mm, build_shape_footprints_with_thickness,
     collect_wall_priority_footprints, compute_polygon_apex_2d, compute_rock_placements, ensure_ccw,
     hit_test_object, object_bounds_grid, object_column_vertices_grid,
     project_point_onto_centerline, rdp_simplify, rect_corners_grid, rect_roof_frame_mm,
@@ -16,9 +16,10 @@ use crate::geometry_2d::{
     snap_polygon_angle, snap_scalar, split_centerline_by_openings, translate_object,
 };
 use crate::model::{
-    ColumnMaterial, ColumnShape, DoorFrameStyle, DrawTool, FillMode, FloorTexture, PolygonToolMode,
-    PresetTexture, RectRoofStyle, RegularPolyInfo, RoofTexture, SceneConfig, ShapeKind,
-    VectorObject, WallColumn, WallDoor, WallWindow, WindowFrameStyle, WindowShape,
+    ColumnMaterial, ColumnShape, ConnectorMaterial, DoorFrameStyle, DrawTool, FillMode,
+    FloorConfig, FloorTexture, PolygonToolMode, PresetTexture, RectRoofStyle, RegularPolyInfo,
+    RoofTexture, SceneConfig, ShapeKind, VectorObject, WallColumn, WallDoor, WallWindow,
+    WindowFrameStyle, WindowShape,
 };
 use crate::theme::UiTheme;
 
@@ -36,10 +37,18 @@ pub struct ColumnToolParams {
     pub size_mm: f32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectorToolParams {
+    pub facing_quadrant: u8,
+    pub stairs_material: ConnectorMaterial,
+    pub ladder_material: ConnectorMaterial,
+}
+
 #[derive(Debug, Clone)]
 pub enum Canvas2DAction {
     None,
     SelectionChanged,
+    RotateConnectorFacing,
     Status(String),
     SceneModified { status: Option<String> },
 }
@@ -96,7 +105,7 @@ enum ActiveDraft {
     None,
     Polyline { points: Vec<Vec2>, is_polygon: bool },
     Freehand { points: Vec<Vec2> },
-    Rectangle { start: Vec2, current: Vec2 },
+    Rectangle { start: Vec2, current: Vec2, is_floor: bool },
     Circle { center: Vec2, radius: f32 },
     RegularPolygon { center: Vec2, radius: f32, rotation_rad: f32, sides: u32 },
 }
@@ -140,6 +149,10 @@ impl Canvas2DState {
         self.drag_op = None;
     }
 
+    pub fn has_active_draft(&self) -> bool {
+        !matches!(self.draft, ActiveDraft::None) || self.drag_op.is_some()
+    }
+
     fn grid_to_screen(&self, p: Vec2, rect: Rect) -> Pos2 {
         let c = rect.center();
         Pos2::new(
@@ -166,6 +179,7 @@ impl Canvas2DState {
         door_width_squares: f32,
         window_params: WindowToolParams,
         column_params: ColumnToolParams,
+        connector_params: ConnectorToolParams,
         ui_theme: UiTheme,
         selected_ids: &mut Vec<u64>,
         ref_tex: Option<(&egui::TextureHandle, u32, u32)>,
@@ -204,18 +218,9 @@ impl Canvas2DState {
         }
 
         // Keyboard shortcuts during active draft
-        if !ui.ctx().wants_keyboard_input() {
-            let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            if esc_pressed && !matches!(self.draft, ActiveDraft::None) {
-                self.draft = ActiveDraft::None;
-                action = Canvas2DAction::SceneModified {
-                    status: Some("Cancelled drawing.".into()),
-                };
-            } else if enter_pressed {
-                if let Some(a) = self.commit_polyline_draft(scene, selected_ids, undo_snapshot_cb) {
-                    action = a;
-                }
+        if !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if let Some(a) = self.commit_polyline_draft(scene, selected_ids, undo_snapshot_cb) {
+                action = a;
             }
         }
 
@@ -304,6 +309,20 @@ impl Canvas2DState {
                     let a = self.handle_rectangle_tool(
                         &response,
                         w_snap,
+                        false,
+                        scene,
+                        selected_ids,
+                        undo_snapshot_cb,
+                    );
+                    if !matches!(a, Canvas2DAction::None) {
+                        action = a;
+                    }
+                }
+                DrawTool::Floor => {
+                    let a = self.handle_rectangle_tool(
+                        &response,
+                        w_snap,
+                        true,
                         scene,
                         selected_ids,
                         undo_snapshot_cb,
@@ -369,6 +388,20 @@ impl Canvas2DState {
                         action = a;
                     }
                 }
+                DrawTool::Stairs | DrawTool::Ladder => {
+                    let a = self.handle_connector_tool(
+                        &response,
+                        w_raw,
+                        tool == DrawTool::Stairs,
+                        connector_params,
+                        scene,
+                        selected_ids,
+                        undo_snapshot_cb,
+                    );
+                    if !matches!(a, Canvas2DAction::None) {
+                        action = a;
+                    }
+                }
             }
         }
 
@@ -385,6 +418,7 @@ impl Canvas2DState {
             door_width_squares,
             window_params.width_squares,
             column_params,
+            connector_params,
             pointer_pos,
             world_snapped,
             world_raw,
@@ -1166,6 +1200,7 @@ impl Canvas2DState {
         &mut self,
         response: &egui::Response,
         w_snap: Vec2,
+        is_floor: bool,
         scene: &mut SceneConfig,
         selected_ids: &mut Vec<u64>,
         undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
@@ -1174,6 +1209,7 @@ impl Canvas2DState {
             self.draft = ActiveDraft::Rectangle {
                 start: w_snap,
                 current: w_snap,
+                is_floor,
             };
         } else if response.dragged_by(egui::PointerButton::Primary) {
             if let ActiveDraft::Rectangle { current, .. } = &mut self.draft {
@@ -1181,27 +1217,124 @@ impl Canvas2DState {
             }
         } else if response.drag_stopped() {
             let draft = std::mem::replace(&mut self.draft, ActiveDraft::None);
-            if let ActiveDraft::Rectangle { start, current } = draft {
+            if let ActiveDraft::Rectangle {
+                start,
+                current,
+                is_floor: floor_flag,
+            } = draft
+            {
                 let min = [start.x.min(current.x), start.y.min(current.y)];
                 let max = [start.x.max(current.x), start.y.max(current.y)];
                 if (max[0] - min[0]) >= 0.2 && (max[1] - min[1]) >= 0.2 {
                     undo_snapshot_cb(scene);
                     let n = scene.objects.len() + 1;
+                    let (name, fill_mode) = if floor_flag {
+                        (format!("Floor {n}"), FillMode::Floor)
+                    } else {
+                        (format!("Room {n}"), FillMode::Hollow)
+                    };
                     let id = scene.add_object(
-                        format!("Room {n}"),
+                        name,
                         ShapeKind::Rectangle {
                             min,
                             max,
                             rotation_rad: 0.0,
                         },
-                        crate::model::FillMode::Hollow,
+                        fill_mode,
                     );
+                    if floor_flag {
+                        if let Some(o) = scene.objects.iter_mut().find(|o| o.id == id) {
+                            o.floor = Some(FloorConfig::default());
+                        }
+                    }
                     *selected_ids = vec![id];
                     return Canvas2DAction::SceneModified {
-                        status: Some("Added Rectangle.".into()),
+                        status: Some(if floor_flag {
+                            "Added standalone Floor element.".into()
+                        } else {
+                            "Added Rectangle.".into()
+                        }),
                     };
                 }
             }
+        }
+        Canvas2DAction::None
+    }
+
+    fn connector_placement_rect(
+        w_raw: Vec2,
+        is_stairs: bool,
+        facing_quadrant: u8,
+        snap_increment: f32,
+    ) -> ([f32; 2], [f32; 2], f32) {
+        let q = facing_quadrant % 4;
+        let rot = (q as f32) * std::f32::consts::FRAC_PI_2;
+        let (uw, uh) = if is_stairs { (2.0_f32, 1.0_f32) } else { (1.0_f32, 1.0_f32) };
+        let eff_half = if q % 2 == 0 {
+            Vec2::new(uw * 0.5, uh * 0.5)
+        } else {
+            Vec2::new(uh * 0.5, uw * 0.5)
+        };
+        let corner = snap_point(w_raw - eff_half, snap_increment);
+        let center = corner + eff_half;
+        (
+            [center.x - uw * 0.5, center.y - uh * 0.5],
+            [center.x + uw * 0.5, center.y + uh * 0.5],
+            rot,
+        )
+    }
+
+    fn handle_connector_tool(
+        &mut self,
+        response: &egui::Response,
+        w_raw: Vec2,
+        is_stairs: bool,
+        params: ConnectorToolParams,
+        scene: &mut SceneConfig,
+        selected_ids: &mut Vec<u64>,
+        undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
+    ) -> Canvas2DAction {
+        if response.clicked_by(egui::PointerButton::Secondary) {
+            return Canvas2DAction::RotateConnectorFacing;
+        }
+        if response.clicked_by(egui::PointerButton::Primary) {
+            let (min, max, rotation_rad) = Self::connector_placement_rect(
+                w_raw,
+                is_stairs,
+                params.facing_quadrant,
+                scene.grid.snap_increment,
+            );
+            undo_snapshot_cb(scene);
+            let n = scene.objects.len() + 1;
+            let (name, fill_mode) = if is_stairs {
+                (format!("Stairs {n}"), FillMode::Stairs)
+            } else {
+                (format!("Ladder {n}"), FillMode::Ladder)
+            };
+            let id = scene.add_object(
+                name,
+                ShapeKind::Rectangle {
+                    min,
+                    max,
+                    rotation_rad,
+                },
+                fill_mode,
+            );
+            if let Some(o) = scene.objects.iter_mut().find(|o| o.id == id) {
+                if is_stairs {
+                    o.stairs.material = params.stairs_material;
+                } else {
+                    o.ladder.material = params.ladder_material;
+                }
+            }
+            *selected_ids = vec![id];
+            return Canvas2DAction::SceneModified {
+                status: Some(if is_stairs {
+                    "Placed 2x1 Stairs connecting up to next floor.".into()
+                } else {
+                    "Placed 1x1 Ladder connecting up to next floor.".into()
+                }),
+            };
         }
         Canvas2DAction::None
     }
@@ -1779,8 +1912,8 @@ impl Canvas2DState {
                 }
                 let reaches_up = scene.object_reaches_floor(obj, active_floor);
 
-                if let Some(floor_fp) = build_floor_footprint_mm(obj, &scene.grid) {
-                    let floor_col = match obj.floor.as_ref().map(|f| f.texture) {
+                for floor_fp in build_floor_footprints_for_scene_mm(obj, scene) {
+                    let floor_col = match obj.effective_floor_config().map(|f| f.texture) {
                         Some(FloorTexture::WoodPlanks) => {
                             scale_alpha(Color32::from_rgba_unmultiplied(150, 108, 66, 96), alpha)
                         }
@@ -1793,6 +1926,46 @@ impl Canvas2DState {
                         &floor_fp.holes_cw,
                         sq_mm,
                         floor_col,
+                    );
+                    if obj.is_standalone_floor() {
+                        let fl_stroke = Stroke::new(
+                            1.1_f32,
+                            scale_alpha(Color32::from_rgb(170, 182, 198), alpha),
+                        );
+                        let outer_s: Vec<Pos2> = floor_fp
+                            .outer_ccw
+                            .iter()
+                            .map(|p| self.grid_to_screen(*p / sq_mm, rect))
+                            .collect();
+                        painter.add(egui::Shape::closed_line(outer_s, fl_stroke));
+                        for h in &floor_fp.holes_cw {
+                            let hole_s: Vec<Pos2> = h
+                                .iter()
+                                .map(|p| self.grid_to_screen(*p / sq_mm, rect))
+                                .collect();
+                            painter.add(egui::Shape::closed_line(hole_s, fl_stroke));
+                        }
+                    }
+                }
+
+                if obj.is_connector() {
+                    self.draw_connector_2d_kind(
+                        painter,
+                        rect,
+                        &obj.kind,
+                        obj.is_stairs(),
+                        if obj.is_stairs() {
+                            obj.stairs.step_count
+                        } else {
+                            obj.ladder.rung_count
+                        },
+                        if obj.is_stairs() {
+                            obj.stairs.material
+                        } else {
+                            obj.ladder.material
+                        },
+                        false,
+                        alpha,
                     );
                 }
 
@@ -1928,13 +2101,21 @@ impl Canvas2DState {
             }
             let is_sel = selected_ids.contains(&obj.id);
 
-            // 0. Draw subtle floor fill under Hollow shapes with a Floor Component
-            if let Some(floor_fp) = build_floor_footprint_mm(obj, &scene.grid) {
-                let floor_col = match obj.floor.as_ref().map(|f| f.texture) {
-                    Some(FloorTexture::WoodPlanks) => {
-                        Color32::from_rgba_unmultiplied(150, 108, 66, 52)
-                    }
-                    _ => Color32::from_rgba_unmultiplied(155, 165, 180, 44),
+            // 0. Draw subtle floor fill under Hollow shapes with a Floor Component or standalone Floor shapes
+            for floor_fp in build_floor_footprints_for_scene_mm(obj, scene) {
+                let floor_col = match obj.effective_floor_config().map(|f| f.texture) {
+                    Some(FloorTexture::WoodPlanks) => Color32::from_rgba_unmultiplied(
+                        150,
+                        108,
+                        66,
+                        if obj.is_standalone_floor() { 78 } else { 52 },
+                    ),
+                    _ => Color32::from_rgba_unmultiplied(
+                        155,
+                        165,
+                        180,
+                        if obj.is_standalone_floor() { 68 } else { 44 },
+                    ),
                 };
                 self.paint_footprint_fill(
                     painter,
@@ -1943,6 +2124,53 @@ impl Canvas2DState {
                     &floor_fp.holes_cw,
                     sq_mm,
                     floor_col,
+                );
+                if obj.is_standalone_floor() || !floor_fp.holes_cw.is_empty() {
+                    let fl_col = if is_sel {
+                        pal.wall_outline_selected
+                    } else {
+                        Color32::from_rgb(168, 184, 206)
+                    };
+                    let fl_stroke = Stroke::new(1.3_f32, fl_col);
+                    if obj.is_standalone_floor() {
+                        let outer_s: Vec<Pos2> = floor_fp
+                            .outer_ccw
+                            .iter()
+                            .map(|p| self.grid_to_screen(*p / sq_mm, rect))
+                            .collect();
+                        painter.add(egui::Shape::closed_line(outer_s, fl_stroke));
+                    }
+                    for h in &floor_fp.holes_cw {
+                        let hole_s: Vec<Pos2> = h
+                            .iter()
+                            .map(|p| self.grid_to_screen(*p / sq_mm, rect))
+                            .collect();
+                        painter.add(egui::Shape::closed_line(
+                            hole_s,
+                            Stroke::new(1.5_f32, Color32::from_rgb(235, 168, 92)),
+                        ));
+                    }
+                }
+            }
+
+            if obj.is_connector() {
+                self.draw_connector_2d_kind(
+                    painter,
+                    rect,
+                    &obj.kind,
+                    obj.is_stairs(),
+                    if obj.is_stairs() {
+                        obj.stairs.step_count
+                    } else {
+                        obj.ladder.rung_count
+                    },
+                    if obj.is_stairs() {
+                        obj.stairs.material
+                    } else {
+                        obj.ladder.material
+                    },
+                    is_sel,
+                    1.0,
                 );
             }
 
@@ -2199,22 +2427,30 @@ impl Canvas2DState {
                     "ROCKS"
                 } else if obj.is_roof() {
                     "ROOF"
+                } else if obj.is_standalone_floor() {
+                    "FLOOR"
+                } else if obj.is_stairs() {
+                    ""
+                } else if obj.is_ladder() {
+                    ""
                 } else if obj.supports_floor() && obj.floor.is_some() {
                     "H · Floor"
                 } else {
                     obj.fill_mode.badge()
                 };
-                painter.text(
-                    c_pos,
-                    Align2::CENTER_CENTER,
-                    badge,
-                    FontId::proportional(11.0),
-                    if is_sel {
-                        Color32::from_rgb(245, 214, 112)
-                    } else {
-                        pal.badge_unselected
-                    },
-                );
+                if !badge.is_empty() {
+                    painter.text(
+                        c_pos,
+                        Align2::CENTER_CENTER,
+                        badge,
+                        FontId::proportional(11.0),
+                        if is_sel {
+                            Color32::from_rgb(245, 214, 112)
+                        } else {
+                            pal.badge_unselected
+                        },
+                    );
+                }
             }
 
             // 4. Draw draggable handles on single selected object
@@ -2601,6 +2837,7 @@ impl Canvas2DState {
         door_width_squares: f32,
         window_width_squares: f32,
         column_params: ColumnToolParams,
+        connector_params: ConnectorToolParams,
         pointer_pos: Option<Pos2>,
         world_snapped: Option<Vec2>,
         world_raw: Option<Vec2>,
@@ -2651,14 +2888,27 @@ impl Canvas2DState {
                     ));
                 }
             }
-            ActiveDraft::Rectangle { start, current } => {
+            ActiveDraft::Rectangle {
+                start,
+                current,
+                is_floor,
+            } => {
                 let a = self.grid_to_screen(*start, rect);
                 let b = self.grid_to_screen(*current, rect);
                 let r = Rect::from_two_pos(a, b);
-                painter.rect(r, 0.0, pal.draft_fill, draft_stroke);
+                let fill = if *is_floor {
+                    Color32::from_rgba_unmultiplied(165, 175, 195, 72)
+                } else {
+                    pal.draft_fill
+                };
+                painter.rect(r, 0.0, fill, draft_stroke);
                 let w = (current.x - start.x).abs() * sq_in;
                 let h = (current.y - start.y).abs() * sq_in;
-                measure_label = Some(format!("{w:.2}\" × {h:.2}\""));
+                measure_label = Some(if *is_floor {
+                    format!("Floor {w:.2}\" × {h:.2}\"")
+                } else {
+                    format!("{w:.2}\" × {h:.2}\"")
+                });
             }
             ActiveDraft::Circle { center, radius } => {
                 let c = self.grid_to_screen(*center, rect);
@@ -2792,6 +3042,43 @@ impl Canvas2DState {
                     ));
                 }
             }
+        } else if tool == DrawTool::Stairs || tool == DrawTool::Ladder {
+            if let Some(w_raw) = world_raw {
+                let is_stairs = tool == DrawTool::Stairs;
+                let (min, max, rotation_rad) = Self::connector_placement_rect(
+                    w_raw,
+                    is_stairs,
+                    connector_params.facing_quadrant,
+                    scene.grid.snap_increment,
+                );
+                let ghost_kind = ShapeKind::Rectangle {
+                    min,
+                    max,
+                    rotation_rad,
+                };
+                let (count, mat) = if is_stairs {
+                    (8, connector_params.stairs_material)
+                } else {
+                    (7, connector_params.ladder_material)
+                };
+                self.draw_connector_2d_kind(
+                    painter,
+                    rect,
+                    &ghost_kind,
+                    is_stairs,
+                    count,
+                    mat,
+                    true,
+                    0.75,
+                );
+                let center = Vec2::new(0.5 * (min[0] + max[0]), 0.5 * (min[1] + max[1]));
+                cursor_snapped = Some(center);
+                measure_label = Some(if is_stairs {
+                    format!("Stairs 2x1 ({}) — R-click rotate", mat.label())
+                } else {
+                    format!("Ladder 1x1 ({}) — R-click rotate", mat.label())
+                });
+            }
         }
 
         // Snap crosshair reticle
@@ -2829,6 +3116,101 @@ impl Canvas2DState {
                 FontId::proportional(11.5),
                 Color32::from_rgb(245, 214, 112),
             );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_connector_2d_kind(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        kind: &ShapeKind,
+        is_stairs: bool,
+        count: u32,
+        material: ConnectorMaterial,
+        is_sel: bool,
+        alpha: f32,
+    ) {
+        let ShapeKind::Rectangle {
+            min,
+            max,
+            rotation_rad,
+        } = kind
+        else {
+            return;
+        };
+        let (origin, e_u, e_v, width_u, depth_v) =
+            rect_roof_frame_mm(*min, *max, *rotation_rad, 0, 1.0);
+        let corners_scr: Vec<Pos2> = [
+            origin,
+            origin + e_u * width_u,
+            origin + e_u * width_u + e_v * depth_v,
+            origin + e_v * depth_v,
+        ]
+        .into_iter()
+        .map(|p| self.grid_to_screen(p, rect))
+        .collect();
+
+        let (base_fill, line_rgb) = match material {
+            ConnectorMaterial::Wood => (
+                Color32::from_rgba_unmultiplied(156, 108, 68, 128),
+                Color32::from_rgb(232, 192, 140),
+            ),
+            ConnectorMaterial::Iron => (
+                Color32::from_rgba_unmultiplied(64, 72, 84, 148),
+                Color32::from_rgb(178, 194, 214),
+            ),
+            ConnectorMaterial::Stone => (
+                Color32::from_rgba_unmultiplied(136, 140, 146, 132),
+                Color32::from_rgb(220, 224, 232),
+            ),
+        };
+        let stroke_col = if is_sel {
+            scale_alpha(Color32::from_rgb(245, 214, 112), alpha)
+        } else {
+            scale_alpha(line_rgb, alpha)
+        };
+        painter.add(egui::Shape::convex_polygon(
+            corners_scr,
+            scale_alpha(base_fill, alpha),
+            Stroke::new(if is_sel { 1.8_f32 } else { 1.3_f32 }, stroke_col),
+        ));
+
+        let g2s = |u: f32, v: f32| self.grid_to_screen(origin + e_u * u + e_v * v, rect);
+        if is_stairs {
+            let steps = count.clamp(3, 24) as usize;
+            let tread_stroke = Stroke::new(1.1_f32, scale_alpha(line_rgb, alpha * 0.85));
+            for k in 1..steps {
+                let u = width_u * (k as f32 / steps as f32);
+                painter.line_segment([g2s(u, 0.0), g2s(u, depth_v)], tread_stroke);
+            }
+            // Directional "UP" arrow pointing toward upper landing (+e_u)
+            let vm = depth_v * 0.5;
+            let tail = g2s(width_u * 0.18, vm);
+            let tip = g2s(width_u * 0.84, vm);
+            let arm_w = (depth_v * 0.24).clamp(0.12, 0.35);
+            let head_u = width_u * 0.64;
+            let arrow_stroke = Stroke::new(1.8_f32, stroke_col);
+            painter.line_segment([tail, tip], arrow_stroke);
+            painter.line_segment([g2s(head_u, vm - arm_w), tip], arrow_stroke);
+            painter.line_segment([g2s(head_u, vm + arm_w), tip], arrow_stroke);
+        } else {
+            let rungs = count.clamp(2, 20) as usize;
+            let rail_col = Stroke::new(2.0_f32, stroke_col);
+            let v_l = depth_v * 0.24;
+            let v_r = depth_v * 0.76;
+            let u0 = width_u * 0.14;
+            let u1 = width_u * 0.86;
+            painter.line_segment([g2s(u0, v_l), g2s(u1, v_l)], rail_col);
+            painter.line_segment([g2s(u0, v_r), g2s(u1, v_r)], rail_col);
+            let rung_stroke = Stroke::new(1.4_f32, scale_alpha(line_rgb, alpha * 0.9));
+            for k in 1..=rungs {
+                let u = u0 + (u1 - u0) * (k as f32 / (rungs + 1) as f32);
+                painter.line_segment([g2s(u, v_l), g2s(u, v_r)], rung_stroke);
+            }
+            let tip = g2s(u1 + 0.08, depth_v * 0.5);
+            let base = g2s(u1 - 0.10, depth_v * 0.5);
+            painter.line_segment([base, tip], Stroke::new(1.6_f32, stroke_col));
         }
     }
 

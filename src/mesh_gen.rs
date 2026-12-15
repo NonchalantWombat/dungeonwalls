@@ -8,12 +8,13 @@ use lyon_tessellation::{
 };
 
 use crate::geometry_2d::{
-    build_floor_footprint_mm, build_shape_footprints_with_thickness,
-    build_window_spans_with_thickness, clean_consecutive_dups, collect_wall_priority_footprints,
-    compute_door_jambs_mm, compute_polygon_apex_2d, compute_rock_placements,
-    dist_point_to_segment, ensure_ccw, object_column_vertices_mm, point_in_polygon,
-    rect_roof_frame_mm, sample_closed_loop_evenly, shape_centerline_points_mm, signed_area,
-    untangle_self_intersections, Footprint2D, RockPlacement,
+    build_castellation_footprints_mm, build_floor_footprints_for_scene_mm,
+    build_shape_footprints_with_thickness, build_window_spans_with_thickness,
+    clean_consecutive_dups, collect_wall_priority_footprints, compute_door_jambs_mm,
+    compute_polygon_apex_2d, compute_rock_placements, dist_point_to_segment, ensure_ccw,
+    object_column_vertices_mm, point_in_polygon, rect_roof_frame_mm, sample_closed_loop_evenly,
+    shape_centerline_points_mm, signed_area, untangle_self_intersections, Footprint2D,
+    RockPlacement,
 };
 use crate::heightmap::Heightmap;
 use crate::model::{
@@ -180,6 +181,36 @@ fn append_object_mesh(
         return;
     }
 
+    if obj.is_standalone_floor() {
+        append_floor_mesh(out, obj, scene, floor_hm_cache);
+        if z_floor_offset > 0.0 {
+            for v in &mut out.vertices[start_vert..] {
+                v.position[2] += z_floor_offset;
+            }
+        }
+        return;
+    }
+
+    if obj.is_stairs() {
+        append_stairs_mesh(out, obj, scene);
+        if z_floor_offset > 0.0 {
+            for v in &mut out.vertices[start_vert..] {
+                v.position[2] += z_floor_offset;
+            }
+        }
+        return;
+    }
+
+    if obj.is_ladder() {
+        append_ladder_mesh(out, obj, scene);
+        if z_floor_offset > 0.0 {
+            for v in &mut out.vertices[start_vert..] {
+                v.position[2] += z_floor_offset;
+            }
+        }
+        return;
+    }
+
     let wall_full_h = obj.effective_height_mm(scene).max(1.0);
     let wall_t = obj.effective_thickness_mm(scene).max(0.5);
     let top_cfg = obj.effective_top_config(scene);
@@ -206,6 +237,12 @@ fn append_object_mesh(
         return;
     }
 
+    let wall_body_top_cfg = if top_cfg.0 == TopStyle::Castellation {
+        (TopStyle::Flat, top_cfg.1, top_cfg.2, top_cfg.3, top_cfg.4)
+    } else {
+        top_cfg
+    };
+
     let footprints = build_shape_footprints_with_thickness(obj, &scene.grid, wall_t);
     for fp in &footprints {
         append_footprint_mesh(
@@ -213,14 +250,14 @@ fn append_object_mesh(
             fp,
             obj,
             wall_t,
-            top_cfg,
+            wall_body_top_cfg,
             &eff_tex,
             eff_hm,
             door_zones,
             0.0,
             wall_full_h,
             wall_full_h,
-            top_cfg.0,
+            wall_body_top_cfg.0,
             eff_tex.texture_top,
             z_floor_offset,
         );
@@ -233,10 +270,35 @@ fn append_object_mesh(
         scene,
         eff_hm,
         &eff_tex,
-        top_cfg,
+        wall_body_top_cfg,
         door_zones,
         z_floor_offset,
     );
+    if top_cfg.0 == TopStyle::Castellation {
+        let (cast_h, cast_tooth, cast_gap) = obj.effective_castellation_params(scene);
+        let merlon_fps =
+            build_castellation_footprints_mm(obj, &scene.grid, wall_t, cast_tooth, cast_gap);
+        let z_merlon_base = (wall_full_h - 0.35).max(0.4);
+        let z_merlon_top = wall_full_h + cast_h.clamp(1.0, 40.0);
+        for mfp in &merlon_fps {
+            append_footprint_mesh(
+                out,
+                mfp,
+                obj,
+                wall_t,
+                (TopStyle::Flat, 0.0, 1.0, 0.0, 0.5),
+                &eff_tex,
+                eff_hm,
+                door_zones,
+                z_merlon_base,
+                z_merlon_top,
+                z_merlon_top,
+                TopStyle::Flat,
+                eff_tex.texture_top,
+                z_floor_offset,
+            );
+        }
+    }
     append_floor_mesh(out, obj, scene, floor_hm_cache);
     append_wall_columns(out, obj, scene);
 
@@ -571,7 +633,7 @@ fn effective_rim_height(
             (base_height_mm + jagged_height_offset(p.x, p.y, jagged_amp_mm, jagged_freq, seed))
                 .max(2.0)
         }
-        TopStyle::Flat | TopStyle::Domed => base_height_mm,
+        TopStyle::Flat | TopStyle::Domed | TopStyle::Castellation => base_height_mm,
     }
 }
 
@@ -937,7 +999,7 @@ fn emit_caps(
     // Compute base top Z elevation per vertex according to TopStyle
     let mut z_shape = vec![z_top_clamped; top_verts.len()];
     match top_style {
-        TopStyle::Flat => {}
+        TopStyle::Flat | TopStyle::Castellation => {}
         TopStyle::Jagged => {
             for (vi, &p) in top_verts.iter().enumerate() {
                 z_shape[vi] = effective_rim_height(
@@ -3406,15 +3468,13 @@ fn append_floor_mesh(
     scene: &SceneConfig,
     floor_hm_cache: &mut HashMap<PresetTexture, Heightmap>,
 ) {
-    if !obj.supports_floor() {
+    let Some(floor) = obj.effective_floor_config() else {
+        return;
+    };
+    let fps = build_floor_footprints_for_scene_mm(obj, scene);
+    if fps.is_empty() {
         return;
     }
-    let Some(floor) = &obj.floor else {
-        return;
-    };
-    let Some(fp) = build_floor_footprint_mm(obj, &scene.grid) else {
-        return;
-    };
 
     let floor_h = floor.thickness_mm.clamp(1.2, 20.0);
     let square_mm = scene.grid.square_size_mm().max(2.0);
@@ -3428,6 +3488,37 @@ fn append_floor_mesh(
     let needs_grid = has_tex || floor.show_grid;
     let step_mm = scene.texture.mesh_step_mm.clamp(0.45, 2.5);
 
+    for fp in &fps {
+        append_single_floor_footprint_mesh(
+            out,
+            fp,
+            &floor,
+            floor_h,
+            square_mm,
+            obj_id,
+            mat_id,
+            has_tex,
+            needs_grid,
+            step_mm,
+            floor_hm_cache,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_single_floor_footprint_mesh(
+    out: &mut WallMesh,
+    fp: &Footprint2D,
+    floor: &crate::model::FloorConfig,
+    floor_h: f32,
+    square_mm: f32,
+    obj_id: f32,
+    mat_id: f32,
+    has_tex: bool,
+    needs_grid: bool,
+    step_mm: f32,
+    floor_hm_cache: &mut HashMap<PresetTexture, Heightmap>,
+) {
     let mut sub_loops: Vec<SubdividedLoop> = Vec::with_capacity(1 + fp.holes_cw.len());
     sub_loops.push(subdivide_loop(&fp.outer_ccw, needs_grid, step_mm));
     if sub_loops[0].pts.len() < 3 {
@@ -3450,7 +3541,7 @@ fn append_floor_mesh(
 
     // 1. Bottom Cap (flat on Z = 0.0)
     let (bot_verts, bot_tris) =
-        tessellate_footprint_coarse(&fp, &all_pts, &loop_ranges, &sub_loops);
+        tessellate_footprint_coarse(fp, &all_pts, &loop_ranges, &sub_loops);
     let bot_base = out.vertices.len() as u32;
     for &p in &bot_verts {
         out.vertices.push(MeshVertex {
@@ -3529,7 +3620,7 @@ fn append_floor_mesh(
 
     let boundary_count = all_pts.len();
     let (top_verts, top_tris) = build_uniform_top_triangulation(
-        &fp,
+        fp,
         &all_pts,
         &loop_ranges,
         &sub_loops,
@@ -3586,7 +3677,7 @@ fn append_floor_mesh(
 
     for vi in boundary_count..top_verts.len() {
         let p = top_verts[vi];
-        let edge_taper = smoothstep(0.0, 1.0, min_dist_to_fp(p, &fp));
+        let edge_taper = smoothstep(0.0, 1.0, min_dist_to_fp(p, fp));
         if edge_taper <= 0.0 {
             continue;
         }
@@ -3632,6 +3723,789 @@ fn append_floor_mesh(
             material_id: mat_id,
             object_id: obj_id,
         });
+    }
+}
+
+fn emit_quad_p(
+    out: &mut WallMesh,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    p3: Vec3,
+    n_hint: Vec3,
+    mat_id: f32,
+    obj_id: f32,
+) {
+    let computed = (p1 - p0).cross(p2 - p0);
+    let n = if computed.length_squared() > 1e-8 {
+        computed.normalize()
+    } else {
+        n_hint.normalize_or(Vec3::Z)
+    };
+    let n3 = n.to_array();
+    let b = out.vertices.len() as u32;
+    for p in [p0, p1, p2, p3] {
+        out.vertices.push(MeshVertex {
+            position: p.to_array(),
+            normal: n3,
+            material_id: mat_id,
+            object_id: obj_id,
+        });
+    }
+    out.indices
+        .extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+}
+
+fn emit_tri_p(
+    out: &mut WallMesh,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    n_hint: Vec3,
+    mat_id: f32,
+    obj_id: f32,
+) {
+    let computed = (p1 - p0).cross(p2 - p0);
+    let n = if computed.length_squared() > 1e-8 {
+        computed.normalize()
+    } else {
+        n_hint.normalize_or(Vec3::Z)
+    };
+    let n3 = n.to_array();
+    let b = out.vertices.len() as u32;
+    for p in [p0, p1, p2] {
+        out.vertices.push(MeshVertex {
+            position: p.to_array(),
+            normal: n3,
+            material_id: mat_id,
+            object_id: obj_id,
+        });
+    }
+    out.indices.extend_from_slice(&[b, b + 1, b + 2]);
+}
+
+fn emit_vertical_strip_zipper(
+    out: &mut WallMesh,
+    p_left: &[Vec3],
+    p_right: &[Vec3],
+    n_hint: Vec3,
+    flip_winding: bool,
+    mat_id: f32,
+    obj_id: f32,
+) {
+    let nl = p_left.len();
+    let nr = p_right.len();
+    if nl < 2 || nr < 2 {
+        return;
+    }
+    let mut il = 0usize;
+    let mut ir = 0usize;
+    let mut emit = |a: Vec3, b: Vec3, c: Vec3| {
+        if flip_winding {
+            emit_tri_p(out, a, c, b, n_hint, mat_id, obj_id);
+        } else {
+            emit_tri_p(out, a, b, c, n_hint, mat_id, obj_id);
+        }
+    };
+    while il + 1 < nl || ir + 1 < nr {
+        let a = p_left[il];
+        let b = p_right[ir];
+        if il + 1 == nl {
+            emit(a, b, p_right[ir + 1]);
+            ir += 1;
+        } else if ir + 1 == nr || p_left[il + 1].z <= p_right[ir + 1].z {
+            emit(a, b, p_left[il + 1]);
+            il += 1;
+        } else {
+            emit(a, b, p_right[ir + 1]);
+            ir += 1;
+        }
+    }
+}
+
+fn connector_frame_mm(obj: &VectorObject, sq_mm: f32) -> Option<(Vec2, Vec2, Vec2, f32, f32)> {
+    match &obj.kind {
+        ShapeKind::Rectangle {
+            min,
+            max,
+            rotation_rad,
+        } => Some(rect_roof_frame_mm(*min, *max, *rotation_rad, 0, sq_mm)),
+        _ => {
+            let (bmin, bmax) = obj.kind.grid_aabb_approx()?;
+            Some((
+                Vec2::new(bmin[0] * sq_mm, bmin[1] * sq_mm),
+                Vec2::X,
+                Vec2::Y,
+                ((bmax[0] - bmin[0]) * sq_mm).max(2.0),
+                ((bmax[1] - bmin[1]) * sq_mm).max(2.0),
+            ))
+        }
+    }
+}
+
+fn append_stairs_mesh(out: &mut WallMesh, obj: &VectorObject, scene: &SceneConfig) {
+    let sq_mm = scene.grid.square_size_mm().max(1.0);
+    let Some((origin, e_u, e_v, width_u, depth_v)) = connector_frame_mm(obj, sq_mm) else {
+        return;
+    };
+    let total_h = scene.connector_target_height_mm(obj).max(4.0);
+    let max_steps_for_h = (total_h / 0.8).floor().max(3.0) as usize;
+    let steps = (obj.stairs.step_count.clamp(3, 24) as usize).min(max_steps_for_h);
+    let mat_id = obj.stairs.material.material_id();
+    let obj_id = obj.id as f32;
+
+    let pt3 = |u: f32, v: f32, z: f32| -> Vec3 {
+        let p2 = origin + e_u * u + e_v * v;
+        Vec3::new(p2.x, p2.y, z)
+    };
+    let e_u3 = Vec3::new(e_u.x, e_u.y, 0.0);
+    let e_v3 = Vec3::new(e_v.x, e_v.y, 0.0);
+    let step_h = total_h / steps as f32;
+
+    if obj.stairs.solid_base && (!obj.stairs.side_rails || depth_v <= 6.0) {
+        // Single conformal watertight stepped solid across v in [0, depth_v]
+        for k in 0..steps {
+            let u0 = width_u * (k as f32 / steps as f32);
+            let u1 = width_u * ((k + 1) as f32 / steps as f32);
+            let z0 = total_h * (k as f32 / steps as f32);
+            let z1 = total_h * ((k + 1) as f32 / steps as f32);
+
+            emit_quad_p(
+                out,
+                pt3(u0, 0.0, 0.0),
+                pt3(u0, depth_v, 0.0),
+                pt3(u1, depth_v, 0.0),
+                pt3(u1, 0.0, 0.0),
+                -Vec3::Z,
+                mat_id,
+                obj_id,
+            );
+            emit_quad_p(
+                out,
+                pt3(u0, 0.0, z1),
+                pt3(u1, 0.0, z1),
+                pt3(u1, depth_v, z1),
+                pt3(u0, depth_v, z1),
+                Vec3::Z,
+                mat_id,
+                obj_id,
+            );
+            emit_quad_p(
+                out,
+                pt3(u0, depth_v, z0),
+                pt3(u0, 0.0, z0),
+                pt3(u0, 0.0, z1),
+                pt3(u0, depth_v, z1),
+                -e_u3,
+                mat_id,
+                obj_id,
+            );
+
+            if k == 0 {
+                emit_quad_p(
+                    out,
+                    pt3(u0, 0.0, 0.0),
+                    pt3(u1, 0.0, 0.0),
+                    pt3(u1, 0.0, z1),
+                    pt3(u0, 0.0, z1),
+                    -e_v3,
+                    mat_id,
+                    obj_id,
+                );
+                emit_quad_p(
+                    out,
+                    pt3(u0, depth_v, 0.0),
+                    pt3(u0, depth_v, z1),
+                    pt3(u1, depth_v, z1),
+                    pt3(u1, depth_v, 0.0),
+                    e_v3,
+                    mat_id,
+                    obj_id,
+                );
+            } else {
+                let kl = pt3(u0, 0.0, z0);
+                let al = pt3(u0, 0.0, 0.0);
+                let bl = pt3(u1, 0.0, 0.0);
+                let cl = pt3(u1, 0.0, z1);
+                let dl = pt3(u0, 0.0, z1);
+                emit_tri_p(out, kl, al, bl, -e_v3, mat_id, obj_id);
+                emit_tri_p(out, kl, bl, cl, -e_v3, mat_id, obj_id);
+                emit_tri_p(out, kl, cl, dl, -e_v3, mat_id, obj_id);
+
+                let kr = pt3(u0, depth_v, z0);
+                let ar = pt3(u0, depth_v, 0.0);
+                let br = pt3(u1, depth_v, 0.0);
+                let cr = pt3(u1, depth_v, z1);
+                let dr = pt3(u0, depth_v, z1);
+                emit_tri_p(out, kr, br, ar, e_v3, mat_id, obj_id);
+                emit_tri_p(out, kr, cr, br, e_v3, mat_id, obj_id);
+                emit_tri_p(out, kr, dr, cr, e_v3, mat_id, obj_id);
+            }
+        }
+        emit_quad_p(
+            out,
+            pt3(width_u, 0.0, 0.0),
+            pt3(width_u, depth_v, 0.0),
+            pt3(width_u, depth_v, total_h),
+            pt3(width_u, 0.0, total_h),
+            e_u3,
+            mat_id,
+            obj_id,
+        );
+        return;
+    }
+
+    if obj.stairs.solid_base {
+        // Single unified conformal stepped masonry block WITH integrated side rails
+        let rail_w = (depth_v * 0.11).clamp(1.6, (depth_v * 0.25).min(3.8));
+        let rail_h = (total_h * 0.14).clamp(step_h + 1.0, (step_h + 7.5).max(8.5));
+        let vl = rail_w;
+        let vr = depth_v - rail_w;
+
+        for k in 0..steps {
+            let u0 = width_u * (k as f32 / steps as f32);
+            let u1 = width_u * ((k + 1) as f32 / steps as f32);
+            let z0 = total_h * (k as f32 / steps as f32);
+            let z1 = total_h * ((k + 1) as f32 / steps as f32);
+            let r0 = z0 + rail_h;
+            let r1 = z1 + rail_h;
+
+            // Bottom quads across all 3 bands [0..vl], [vl..vr], [vr..depth_v]
+            for (va, vb) in [(0.0, vl), (vl, vr), (vr, depth_v)] {
+                emit_quad_p(
+                    out,
+                    pt3(u0, va, 0.0),
+                    pt3(u0, vb, 0.0),
+                    pt3(u1, vb, 0.0),
+                    pt3(u1, va, 0.0),
+                    -Vec3::Z,
+                    mat_id,
+                    obj_id,
+                );
+            }
+
+            // Outer left & right rail walls
+            emit_quad_p(
+                out,
+                pt3(u0, 0.0, 0.0),
+                pt3(u1, 0.0, 0.0),
+                pt3(u1, 0.0, r1),
+                pt3(u0, 0.0, r0),
+                -e_v3,
+                mat_id,
+                obj_id,
+            );
+            emit_quad_p(
+                out,
+                pt3(u0, depth_v, 0.0),
+                pt3(u0, depth_v, r0),
+                pt3(u1, depth_v, r1),
+                pt3(u1, depth_v, 0.0),
+                e_v3,
+                mat_id,
+                obj_id,
+            );
+
+            // Sloped rail top faces
+            emit_quad_p(
+                out,
+                pt3(u0, 0.0, r0),
+                pt3(u1, 0.0, r1),
+                pt3(u1, vl, r1),
+                pt3(u0, vl, r0),
+                Vec3::Z,
+                mat_id,
+                obj_id,
+            );
+            emit_quad_p(
+                out,
+                pt3(u0, vr, r0),
+                pt3(u1, vr, r1),
+                pt3(u1, depth_v, r1),
+                pt3(u0, depth_v, r0),
+                Vec3::Z,
+                mat_id,
+                obj_id,
+            );
+
+            // Center tread & front riser
+            emit_quad_p(
+                out,
+                pt3(u0, vl, z1),
+                pt3(u1, vl, z1),
+                pt3(u1, vr, z1),
+                pt3(u0, vr, z1),
+                Vec3::Z,
+                mat_id,
+                obj_id,
+            );
+            emit_quad_p(
+                out,
+                pt3(u0, vr, z0),
+                pt3(u0, vl, z0),
+                pt3(u0, vl, z1),
+                pt3(u0, vr, z1),
+                -e_u3,
+                mat_id,
+                obj_id,
+            );
+
+            // Exposed inner rail walls above tread z1, conformal with next step's riser edge
+            let right_zs: Vec<f32> = if k + 1 < steps {
+                vec![z1, total_h * ((k + 2) as f32 / steps as f32), r1]
+            } else {
+                vec![z1, r1]
+            };
+            let pl_l = vec![pt3(u0, vl, z1), pt3(u0, vl, r0)];
+            let pr_l: Vec<Vec3> = right_zs.iter().map(|&z| pt3(u1, vl, z)).collect();
+            emit_vertical_strip_zipper(out, &pl_l, &pr_l, e_v3, true, mat_id, obj_id);
+
+            let pl_r = vec![pt3(u0, vr, z1), pt3(u0, vr, r0)];
+            let pr_r: Vec<Vec3> = right_zs.iter().map(|&z| pt3(u1, vr, z)).collect();
+            emit_vertical_strip_zipper(out, &pl_r, &pr_r, -e_v3, false, mat_id, obj_id);
+        }
+
+        // Front endcaps for left & right rails at u = 0
+        let z1 = total_h / steps as f32;
+        emit_vertical_strip_zipper(
+            out,
+            &[pt3(0.0, 0.0, 0.0), pt3(0.0, 0.0, rail_h)],
+            &[pt3(0.0, vl, 0.0), pt3(0.0, vl, z1), pt3(0.0, vl, rail_h)],
+            -e_u3,
+            true,
+            mat_id,
+            obj_id,
+        );
+        emit_vertical_strip_zipper(
+            out,
+            &[pt3(0.0, vr, 0.0), pt3(0.0, vr, z1), pt3(0.0, vr, rail_h)],
+            &[pt3(0.0, depth_v, 0.0), pt3(0.0, depth_v, rail_h)],
+            -e_u3,
+            true,
+            mat_id,
+            obj_id,
+        );
+
+        // Back wall at u = width_u
+        emit_quad_p(
+            out,
+            pt3(width_u, vl, 0.0),
+            pt3(width_u, vr, 0.0),
+            pt3(width_u, vr, total_h),
+            pt3(width_u, vl, total_h),
+            e_u3,
+            mat_id,
+            obj_id,
+        );
+        let r_back = total_h + rail_h;
+        emit_vertical_strip_zipper(
+            out,
+            &[pt3(width_u, 0.0, 0.0), pt3(width_u, 0.0, r_back)],
+            &[
+                pt3(width_u, vl, 0.0),
+                pt3(width_u, vl, total_h),
+                pt3(width_u, vl, r_back),
+            ],
+            e_u3,
+            false,
+            mat_id,
+            obj_id,
+        );
+        emit_vertical_strip_zipper(
+            out,
+            &[
+                pt3(width_u, vr, 0.0),
+                pt3(width_u, vr, total_h),
+                pt3(width_u, vr, r_back),
+            ],
+            &[pt3(width_u, depth_v, 0.0), pt3(width_u, depth_v, r_back)],
+            e_u3,
+            false,
+            mat_id,
+            obj_id,
+        );
+        return;
+    }
+
+    // Open-underside stairs: single conformal shell fusing side stringers (+ optional rails) with open treads
+    let stringer_w = (depth_v * 0.16).clamp(1.8, (depth_v * 0.28).max(2.0));
+    let vl = stringer_w;
+    let vr = depth_v - stringer_w;
+    let tread_thick = (step_h * 0.60).min((step_h - 0.18).max(0.25)).max(0.25);
+    let top_extra = if obj.stairs.side_rails && depth_v > 6.0 {
+        (total_h * 0.14).clamp(step_h + 1.0, (step_h + 7.5).max(8.5))
+    } else {
+        step_h + 0.6
+    };
+
+    let mut t_bot = Vec::with_capacity(steps);
+    let mut t_top = Vec::with_capacity(steps);
+    for k in 0..steps {
+        let zt = total_h * ((k + 1) as f32 / steps as f32);
+        let zb = (zt - tread_thick).max(0.18);
+        t_top.push(zt);
+        t_bot.push(zb);
+    }
+
+    let mut zb = Vec::with_capacity(steps + 1);
+    let mut zt = Vec::with_capacity(steps + 1);
+    for j in 0..=steps {
+        let z_j = total_h * (j as f32 / steps as f32);
+        let mut z_low = (z_j - tread_thick - 1.5).max(0.0);
+        if j > 0 {
+            z_low = z_low.min((t_bot[j - 1] - 0.14).max(0.0));
+        }
+        if j < steps {
+            z_low = z_low.min((t_bot[j] - 0.14).max(0.0));
+        }
+        zb.push(z_low);
+        zt.push(z_j + top_extra);
+    }
+
+    for k in 0..steps {
+        let u0 = width_u * (k as f32 / steps as f32);
+        let u1 = width_u * ((k + 1) as f32 / steps as f32);
+
+        // Tread exposed 4 faces across center [vl..vr] (left/right ends fused directly to stringers)
+        emit_quad_p(
+            out,
+            pt3(u0, vl, t_bot[k]),
+            pt3(u0, vr, t_bot[k]),
+            pt3(u1, vr, t_bot[k]),
+            pt3(u1, vl, t_bot[k]),
+            -Vec3::Z,
+            mat_id,
+            obj_id,
+        );
+        emit_quad_p(
+            out,
+            pt3(u0, vl, t_top[k]),
+            pt3(u1, vl, t_top[k]),
+            pt3(u1, vr, t_top[k]),
+            pt3(u0, vr, t_top[k]),
+            Vec3::Z,
+            mat_id,
+            obj_id,
+        );
+        emit_quad_p(
+            out,
+            pt3(u0, vr, t_bot[k]),
+            pt3(u0, vl, t_bot[k]),
+            pt3(u0, vl, t_top[k]),
+            pt3(u0, vr, t_top[k]),
+            -e_u3,
+            mat_id,
+            obj_id,
+        );
+        emit_quad_p(
+            out,
+            pt3(u1, vl, t_bot[k]),
+            pt3(u1, vr, t_bot[k]),
+            pt3(u1, vr, t_top[k]),
+            pt3(u1, vl, t_top[k]),
+            e_u3,
+            mat_id,
+            obj_id,
+        );
+
+        // Left & right stringer outer walls, bottoms, and tops
+        emit_quad_p(
+            out,
+            pt3(u0, 0.0, zb[k]),
+            pt3(u1, 0.0, zb[k + 1]),
+            pt3(u1, 0.0, zt[k + 1]),
+            pt3(u0, 0.0, zt[k]),
+            -e_v3,
+            mat_id,
+            obj_id,
+        );
+        emit_quad_p(
+            out,
+            pt3(u0, depth_v, zb[k]),
+            pt3(u0, depth_v, zt[k]),
+            pt3(u1, depth_v, zt[k + 1]),
+            pt3(u1, depth_v, zb[k + 1]),
+            e_v3,
+            mat_id,
+            obj_id,
+        );
+        emit_quad_p(
+            out,
+            pt3(u0, 0.0, zb[k]),
+            pt3(u0, vl, zb[k]),
+            pt3(u1, vl, zb[k + 1]),
+            pt3(u1, 0.0, zb[k + 1]),
+            -Vec3::Z,
+            mat_id,
+            obj_id,
+        );
+        emit_quad_p(
+            out,
+            pt3(u0, vr, zb[k]),
+            pt3(u0, depth_v, zb[k]),
+            pt3(u1, depth_v, zb[k + 1]),
+            pt3(u1, vr, zb[k + 1]),
+            -Vec3::Z,
+            mat_id,
+            obj_id,
+        );
+        emit_quad_p(
+            out,
+            pt3(u0, 0.0, zt[k]),
+            pt3(u1, 0.0, zt[k + 1]),
+            pt3(u1, vl, zt[k + 1]),
+            pt3(u0, vl, zt[k]),
+            Vec3::Z,
+            mat_id,
+            obj_id,
+        );
+        emit_quad_p(
+            out,
+            pt3(u0, vr, zt[k]),
+            pt3(u1, vr, zt[k + 1]),
+            pt3(u1, depth_v, zt[k + 1]),
+            pt3(u0, depth_v, zt[k]),
+            Vec3::Z,
+            mat_id,
+            obj_id,
+        );
+
+        // Exposed stringer inner walls below & above tread k, omitting the tread attachment footprint
+        let mut low_left = vec![zb[k]];
+        if k > 0 {
+            low_left.push(t_bot[k - 1]);
+            low_left.push(t_top[k - 1]);
+        }
+        low_left.push(t_bot[k]);
+        let low_right = vec![zb[k + 1], t_bot[k]];
+
+        let up_left = vec![t_top[k], zt[k]];
+        let mut up_right = vec![t_top[k]];
+        if k + 1 < steps {
+            up_right.push(t_bot[k + 1]);
+            up_right.push(t_top[k + 1]);
+        }
+        up_right.push(zt[k + 1]);
+
+        for &(v_inner, norm, flip) in &[(vl, e_v3, true), (vr, -e_v3, false)] {
+            let ll: Vec<Vec3> = low_left.iter().map(|&z| pt3(u0, v_inner, z)).collect();
+            let lr: Vec<Vec3> = low_right.iter().map(|&z| pt3(u1, v_inner, z)).collect();
+            emit_vertical_strip_zipper(out, &ll, &lr, norm, flip, mat_id, obj_id);
+
+            let ul: Vec<Vec3> = up_left.iter().map(|&z| pt3(u0, v_inner, z)).collect();
+            let ur: Vec<Vec3> = up_right.iter().map(|&z| pt3(u1, v_inner, z)).collect();
+            emit_vertical_strip_zipper(out, &ul, &ur, norm, flip, mat_id, obj_id);
+        }
+    }
+
+    // Stringer front (u = 0) and back (u = width_u) endcaps conformal with tread ends
+    emit_vertical_strip_zipper(
+        out,
+        &[pt3(0.0, 0.0, zb[0]), pt3(0.0, 0.0, zt[0])],
+        &[
+            pt3(0.0, vl, zb[0]),
+            pt3(0.0, vl, t_bot[0]),
+            pt3(0.0, vl, t_top[0]),
+            pt3(0.0, vl, zt[0]),
+        ],
+        -e_u3,
+        true,
+        mat_id,
+        obj_id,
+    );
+    emit_vertical_strip_zipper(
+        out,
+        &[
+            pt3(0.0, vr, zb[0]),
+            pt3(0.0, vr, t_bot[0]),
+            pt3(0.0, vr, t_top[0]),
+            pt3(0.0, vr, zt[0]),
+        ],
+        &[pt3(0.0, depth_v, zb[0]), pt3(0.0, depth_v, zt[0])],
+        -e_u3,
+        true,
+        mat_id,
+        obj_id,
+    );
+
+    emit_vertical_strip_zipper(
+        out,
+        &[pt3(width_u, 0.0, zb[steps]), pt3(width_u, 0.0, zt[steps])],
+        &[
+            pt3(width_u, vl, zb[steps]),
+            pt3(width_u, vl, t_bot[steps - 1]),
+            pt3(width_u, vl, t_top[steps - 1]),
+            pt3(width_u, vl, zt[steps]),
+        ],
+        e_u3,
+        false,
+        mat_id,
+        obj_id,
+    );
+    emit_vertical_strip_zipper(
+        out,
+        &[
+            pt3(width_u, vr, zb[steps]),
+            pt3(width_u, vr, t_bot[steps - 1]),
+            pt3(width_u, vr, t_top[steps - 1]),
+            pt3(width_u, vr, zt[steps]),
+        ],
+        &[
+            pt3(width_u, depth_v, zb[steps]),
+            pt3(width_u, depth_v, zt[steps]),
+        ],
+        e_u3,
+        false,
+        mat_id,
+        obj_id,
+    );
+}
+
+fn append_ladder_mesh(out: &mut WallMesh, obj: &VectorObject, scene: &SceneConfig) {
+    let sq_mm = scene.grid.square_size_mm().max(1.0);
+    let Some((origin, e_u, e_v, width_u, depth_v)) = connector_frame_mm(obj, sq_mm) else {
+        return;
+    };
+    let total_h = scene.connector_target_height_mm(obj).max(4.0);
+    let rail_t = obj
+        .ladder
+        .rail_thickness_mm
+        .clamp(1.6, (width_u * 0.35).min(8.0));
+    let rungs = obj.ladder.rung_count.clamp(2, 20) as usize;
+    let mat_id = obj.ladder.material.material_id();
+    let obj_id = obj.id as f32;
+
+    let pt3 = |u: f32, v: f32, z: f32| -> Vec3 {
+        let p2 = origin + e_u * u + e_v * v;
+        Vec3::new(p2.x, p2.y, z)
+    };
+    let e_u3 = Vec3::new(e_u.x, e_u.y, 0.0);
+    let e_v3 = Vec3::new(e_v.x, e_v.y, 0.0);
+
+    let rail_top_z = total_h + 2.5;
+    let max_shift = (width_u - rail_t - 1.5).max(0.0);
+    let lean_tan = obj.ladder.lean_angle_deg.clamp(0.0, 25.0).to_radians().tan();
+    let shift = (rail_top_z * lean_tan).min(max_shift);
+    let u_bot = 0.5 * (width_u - shift);
+    let hr = rail_t * 0.5;
+    let h_rung = (hr * 0.72).clamp(0.45, (hr - 0.12).max(0.45));
+
+    let max_ladder_w = (depth_v - 1.2).max(rail_t * 2.6);
+    let ladder_w = (depth_v * 0.64).clamp(rail_t * 2.6, max_ladder_w);
+    let v_left0 = 0.5 * (depth_v - ladder_w);
+    let v_left1 = v_left0 + rail_t;
+    let v_right1 = v_left0 + ladder_w;
+    let v_right0 = v_right1 - rail_t;
+
+    // Single conformal sheared-grid boundary extraction fusing rails + rungs with zero internal faces
+    let du_coords = [-hr, -h_rung, h_rung, hr];
+    let v_coords = [v_left0, v_left1, v_right0, v_right1];
+    let rung_step_z = total_h / (rungs + 1) as f32;
+    let rung_half_z = (hr * 0.72).clamp(0.35, (rung_step_z * 0.36).max(0.35));
+
+    let mut z_coords = Vec::with_capacity(2 * rungs + 2);
+    z_coords.push(0.0_f32);
+    for r in 1..=rungs {
+        let z_mid = rung_step_z * r as f32;
+        z_coords.push((z_mid - rung_half_z).max(0.12));
+        z_coords.push((z_mid + rung_half_z).min(rail_top_z - 0.12));
+    }
+    z_coords.push(rail_top_z);
+
+    let nz = z_coords.len() - 1;
+    let is_solid = |iu: usize, iv: usize, iz: usize| -> bool {
+        if iv == 0 || iv == 2 {
+            true
+        } else {
+            iu == 1 && (iz % 2 == 1)
+        }
+    };
+    let lp = |iu: usize, iv: usize, iz: usize| -> Vec3 {
+        let z = z_coords[iz];
+        let u = u_bot + shift * (z / rail_top_z) + du_coords[iu];
+        pt3(u, v_coords[iv], z)
+    };
+
+    for iu in 0..3 {
+        for iv in 0..3 {
+            for iz in 0..nz {
+                if !is_solid(iu, iv, iz) {
+                    continue;
+                }
+                if iu == 0 || !is_solid(iu - 1, iv, iz) {
+                    emit_quad_p(
+                        out,
+                        lp(iu, iv + 1, iz),
+                        lp(iu, iv, iz),
+                        lp(iu, iv, iz + 1),
+                        lp(iu, iv + 1, iz + 1),
+                        -e_u3,
+                        mat_id,
+                        obj_id,
+                    );
+                }
+                if iu == 2 || !is_solid(iu + 1, iv, iz) {
+                    emit_quad_p(
+                        out,
+                        lp(iu + 1, iv, iz),
+                        lp(iu + 1, iv + 1, iz),
+                        lp(iu + 1, iv + 1, iz + 1),
+                        lp(iu + 1, iv, iz + 1),
+                        e_u3,
+                        mat_id,
+                        obj_id,
+                    );
+                }
+                if iv == 0 || !is_solid(iu, iv - 1, iz) {
+                    emit_quad_p(
+                        out,
+                        lp(iu, iv, iz),
+                        lp(iu + 1, iv, iz),
+                        lp(iu + 1, iv, iz + 1),
+                        lp(iu, iv, iz + 1),
+                        -e_v3,
+                        mat_id,
+                        obj_id,
+                    );
+                }
+                if iv == 2 || !is_solid(iu, iv + 1, iz) {
+                    emit_quad_p(
+                        out,
+                        lp(iu + 1, iv + 1, iz),
+                        lp(iu, iv + 1, iz),
+                        lp(iu, iv + 1, iz + 1),
+                        lp(iu + 1, iv + 1, iz + 1),
+                        e_v3,
+                        mat_id,
+                        obj_id,
+                    );
+                }
+                if iz == 0 || !is_solid(iu, iv, iz - 1) {
+                    emit_quad_p(
+                        out,
+                        lp(iu, iv, iz),
+                        lp(iu, iv + 1, iz),
+                        lp(iu + 1, iv + 1, iz),
+                        lp(iu + 1, iv, iz),
+                        -Vec3::Z,
+                        mat_id,
+                        obj_id,
+                    );
+                }
+                if iz + 1 == nz || !is_solid(iu, iv, iz + 1) {
+                    emit_quad_p(
+                        out,
+                        lp(iu, iv, iz + 1),
+                        lp(iu + 1, iv, iz + 1),
+                        lp(iu + 1, iv + 1, iz + 1),
+                        lp(iu, iv + 1, iz + 1),
+                        Vec3::Z,
+                        mat_id,
+                        obj_id,
+                    );
+                }
+            }
+        }
     }
 }
 

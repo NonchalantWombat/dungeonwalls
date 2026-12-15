@@ -51,22 +51,28 @@ pub enum DrawTool {
     Rectangle,
     Circle,
     Polygon,
+    Floor,
     Door,
     Window,
     Column,
+    Stairs,
+    Ladder,
 }
 
 impl DrawTool {
-    pub const ALL: [DrawTool; 9] = [
+    pub const ALL: [DrawTool; 12] = [
         DrawTool::Select,
         DrawTool::StraightLine,
         DrawTool::Freehand,
         DrawTool::Rectangle,
         DrawTool::Circle,
         DrawTool::Polygon,
+        DrawTool::Floor,
         DrawTool::Door,
         DrawTool::Window,
         DrawTool::Column,
+        DrawTool::Stairs,
+        DrawTool::Ladder,
     ];
 
     pub fn label(self) -> &'static str {
@@ -77,9 +83,12 @@ impl DrawTool {
             DrawTool::Rectangle => "Rectangle",
             DrawTool::Circle => "Circle",
             DrawTool::Polygon => "Polygon",
+            DrawTool::Floor => "Floor",
             DrawTool::Door => "Door",
             DrawTool::Window => "Window",
             DrawTool::Column => "Column",
+            DrawTool::Stairs => "Stairs",
+            DrawTool::Ladder => "Ladder",
         }
     }
 
@@ -91,9 +100,12 @@ impl DrawTool {
             DrawTool::Rectangle => "Press and drag corner-to-corner to draw a rectangle (R)",
             DrawTool::Circle => "Press center and drag radius to draw a circle (C)",
             DrawTool::Polygon => "Click vertices (or drag regular polygon) to draw an enclosed polygon (P)",
+            DrawTool::Floor => "Press and drag to draw a standalone Floor slab; resize, rotate, or Subtract shapes to cut holes (B)",
             DrawTool::Door => "Click any non-filled wall to add a doorway break; right-click a door to remove it (D)",
             DrawTool::Window => "Click any non-filled wall to add a window cutout; right-click a window to remove it (W)",
             DrawTool::Column => "Click any wall vertex to add a stone or wood accent column; right-click a column to remove it (K)",
+            DrawTool::Stairs => "Click on the grid to place 2x1 Stairs connecting up to the next floor; right-click to rotate 90° (S)",
+            DrawTool::Ladder => "Click on the grid to place a 1x1 Ladder connecting up to the next floor; right-click to rotate 90° (E)",
         }
     }
 }
@@ -114,8 +126,11 @@ impl Default for PolygonToolMode {
 pub enum FillMode {
     Hollow,
     Filled,
+    Floor,
     Rocks,
     Roof,
+    Stairs,
+    Ladder,
 }
 
 impl FillMode {
@@ -123,8 +138,11 @@ impl FillMode {
         match self {
             FillMode::Hollow => "Hollow",
             FillMode::Filled => "Filled",
+            FillMode::Floor => "Floor",
             FillMode::Rocks => "Rocks",
             FillMode::Roof => "Roof",
+            FillMode::Stairs => "Stairs",
+            FillMode::Ladder => "Ladder",
         }
     }
 
@@ -132,8 +150,11 @@ impl FillMode {
         match self {
             FillMode::Hollow => "H",
             FillMode::Filled => "F",
+            FillMode::Floor => "Fl",
             FillMode::Rocks => "R",
             FillMode::Roof => "Rf",
+            FillMode::Stairs => "St",
+            FillMode::Ladder => "Ld",
         }
     }
 }
@@ -300,16 +321,23 @@ pub enum TopStyle {
     #[default]
     Flat,
     Jagged,
+    Castellation,
     Domed,
 }
 
 impl TopStyle {
-    pub const ALL: [TopStyle; 3] = [TopStyle::Flat, TopStyle::Jagged, TopStyle::Domed];
+    pub const ALL: [TopStyle; 4] = [
+        TopStyle::Flat,
+        TopStyle::Jagged,
+        TopStyle::Castellation,
+        TopStyle::Domed,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             TopStyle::Flat => "Flat",
             TopStyle::Jagged => "Jagged",
+            TopStyle::Castellation => "Castellation",
             TopStyle::Domed => "Domed",
         }
     }
@@ -447,6 +475,15 @@ fn default_jagged_amp() -> f32 {
 fn default_jagged_freq() -> f32 {
     1.0
 }
+fn default_castellation_height() -> f32 {
+    7.0
+}
+fn default_castellation_tooth() -> f32 {
+    8.0
+}
+fn default_castellation_gap() -> f32 {
+    6.0
+}
 fn default_dome_height() -> f32 {
     15.0
 }
@@ -464,6 +501,12 @@ pub struct WallConfig {
     pub jagged_amplitude_mm: f32,
     #[serde(default = "default_jagged_freq")]
     pub jagged_frequency: f32,
+    #[serde(default = "default_castellation_height")]
+    pub castellation_height_mm: f32,
+    #[serde(default = "default_castellation_tooth")]
+    pub castellation_tooth_mm: f32,
+    #[serde(default = "default_castellation_gap")]
+    pub castellation_gap_mm: f32,
     #[serde(default = "default_dome_height")]
     pub dome_height_mm: f32,
     #[serde(default = "default_dome_roundness")]
@@ -486,6 +529,9 @@ impl Default for WallConfig {
             top_style: TopStyle::Flat,
             jagged_amplitude_mm: default_jagged_amp(),
             jagged_frequency: default_jagged_freq(),
+            castellation_height_mm: default_castellation_height(),
+            castellation_tooth_mm: default_castellation_tooth(),
+            castellation_gap_mm: default_castellation_gap(),
             dome_height_mm: default_dome_height(),
             dome_roundness: default_dome_roundness(),
             door_frame_style: DoorFrameStyle::None,
@@ -655,6 +701,56 @@ impl ShapeKind {
             ShapeKind::StraightPolyline { points, closed }
             | ShapeKind::FreehandSquiggle { points, closed, .. } => !*closed && points.len() >= 2,
             _ => false,
+        }
+    }
+
+    pub fn grid_aabb_approx(&self) -> Option<([f32; 2], [f32; 2])> {
+        let accum = |pts: &[[f32; 2]]| -> Option<([f32; 2], [f32; 2])> {
+            if pts.is_empty() {
+                return None;
+            }
+            let mut bmin = [f32::MAX, f32::MAX];
+            let mut bmax = [f32::MIN, f32::MIN];
+            for &p in pts {
+                bmin[0] = bmin[0].min(p[0]);
+                bmin[1] = bmin[1].min(p[1]);
+                bmax[0] = bmax[0].max(p[0]);
+                bmax[1] = bmax[1].max(p[1]);
+            }
+            Some((bmin, bmax))
+        };
+        match self {
+            ShapeKind::StraightPolyline { points, .. }
+            | ShapeKind::FreehandSquiggle { points, .. } => accum(points),
+            ShapeKind::Rectangle {
+                min,
+                max,
+                rotation_rad,
+            } => {
+                let cx = 0.5 * (min[0] + max[0]);
+                let cy = 0.5 * (min[1] + max[1]);
+                let hx = 0.5 * (max[0] - min[0]).abs();
+                let hy = 0.5 * (max[1] - min[1]).abs();
+                let (s, c) = rotation_rad.sin_cos();
+                let rx = hx * c.abs() + hy * s.abs();
+                let ry = hx * s.abs() + hy * c.abs();
+                Some(([cx - rx, cy - ry], [cx + rx, cy + ry]))
+            }
+            ShapeKind::Circle { center, radius, .. } => {
+                let r = radius.abs();
+                Some(([center[0] - r, center[1] - r], [center[0] + r, center[1] + r]))
+            }
+            ShapeKind::Polygon {
+                points,
+                regular_info,
+                ..
+            } => {
+                if let Some(info) = regular_info {
+                    accum(&info.compute_points())
+                } else {
+                    accum(points)
+                }
+            }
         }
     }
 }
@@ -837,6 +933,111 @@ impl Default for FloorConfig {
             show_grid: default_floor_show_grid(),
             grid_depth_mm: default_floor_grid_depth_mm(),
             grid_width_mm: default_floor_grid_width_mm(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ConnectorMaterial {
+    #[default]
+    Stone,
+    Wood,
+    Iron,
+}
+
+impl ConnectorMaterial {
+    pub const ALL: [ConnectorMaterial; 3] = [
+        ConnectorMaterial::Stone,
+        ConnectorMaterial::Wood,
+        ConnectorMaterial::Iron,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ConnectorMaterial::Stone => "Stone",
+            ConnectorMaterial::Wood => "Wood",
+            ConnectorMaterial::Iron => "Iron",
+        }
+    }
+
+    pub fn material_id(self) -> f32 {
+        match self {
+            ConnectorMaterial::Stone => 3.0,
+            ConnectorMaterial::Wood => 2.0,
+            ConnectorMaterial::Iron => 4.0,
+        }
+    }
+}
+
+fn default_stairs_steps() -> u32 {
+    8
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StairsConfig {
+    #[serde(default)]
+    pub material: ConnectorMaterial,
+    #[serde(default = "default_stairs_steps")]
+    pub step_count: u32,
+    #[serde(default = "default_true")]
+    pub solid_base: bool,
+    #[serde(default = "default_true")]
+    pub side_rails: bool,
+    #[serde(default = "default_true")]
+    pub cut_upper_floor: bool,
+}
+
+impl Default for StairsConfig {
+    fn default() -> Self {
+        Self {
+            material: ConnectorMaterial::Stone,
+            step_count: default_stairs_steps(),
+            solid_base: true,
+            side_rails: true,
+            cut_upper_floor: true,
+        }
+    }
+}
+
+fn default_ladder_rungs() -> u32 {
+    7
+}
+fn default_ladder_rail_t() -> f32 {
+    3.2
+}
+fn default_ladder_lean_deg() -> f32 {
+    12.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LadderConfig {
+    #[serde(default = "default_ladder_mat")]
+    pub material: ConnectorMaterial,
+    #[serde(default = "default_ladder_rungs")]
+    pub rung_count: u32,
+    #[serde(default = "default_ladder_rail_t")]
+    pub rail_thickness_mm: f32,
+    #[serde(default = "default_ladder_lean_deg")]
+    pub lean_angle_deg: f32,
+    #[serde(default = "default_true")]
+    pub cut_upper_floor: bool,
+}
+
+fn default_ladder_mat() -> ConnectorMaterial {
+    ConnectorMaterial::Wood
+}
+
+impl Default for LadderConfig {
+    fn default() -> Self {
+        Self {
+            material: ConnectorMaterial::Wood,
+            rung_count: default_ladder_rungs(),
+            rail_thickness_mm: default_ladder_rail_t(),
+            lean_angle_deg: default_ladder_lean_deg(),
+            cut_upper_floor: true,
         }
     }
 }
@@ -1073,6 +1274,12 @@ impl WallColumn {
 pub struct TopParamsOverride {
     pub jagged_amplitude_mm: f32,
     pub jagged_frequency: f32,
+    #[serde(default = "default_castellation_height")]
+    pub castellation_height_mm: f32,
+    #[serde(default = "default_castellation_tooth")]
+    pub castellation_tooth_mm: f32,
+    #[serde(default = "default_castellation_gap")]
+    pub castellation_gap_mm: f32,
     pub dome_height_mm: f32,
     pub dome_roundness: f32,
 }
@@ -1082,6 +1289,9 @@ impl TopParamsOverride {
         Self {
             jagged_amplitude_mm: wall.jagged_amplitude_mm,
             jagged_frequency: wall.jagged_frequency,
+            castellation_height_mm: wall.castellation_height_mm,
+            castellation_tooth_mm: wall.castellation_tooth_mm,
+            castellation_gap_mm: wall.castellation_gap_mm,
             dome_height_mm: wall.dome_height_mm,
             dome_roundness: wall.dome_roundness,
         }
@@ -1257,15 +1467,58 @@ pub struct VectorObject {
     pub roof: RoofConfig,
     #[serde(default)]
     pub columns: Vec<WallColumn>,
+    #[serde(default)]
+    pub stairs: StairsConfig,
+    #[serde(default)]
+    pub ladder: LadderConfig,
 }
 
 impl VectorObject {
+    pub fn is_standalone_floor(&self) -> bool {
+        self.kind.is_enclosed() && self.fill_mode == FillMode::Floor
+    }
+
+    pub fn is_stairs(&self) -> bool {
+        self.kind.is_enclosed() && self.fill_mode == FillMode::Stairs
+    }
+
+    pub fn is_ladder(&self) -> bool {
+        self.kind.is_enclosed() && self.fill_mode == FillMode::Ladder
+    }
+
+    pub fn is_connector(&self) -> bool {
+        self.is_stairs() || self.is_ladder()
+    }
+
     pub fn supports_doors(&self) -> bool {
         !self.kind.is_enclosed() || self.fill_mode == FillMode::Hollow
     }
 
     pub fn supports_floor(&self) -> bool {
-        self.kind.is_enclosed() && self.fill_mode == FillMode::Hollow
+        self.kind.is_enclosed()
+            && (self.fill_mode == FillMode::Hollow || self.fill_mode == FillMode::Floor)
+    }
+
+    pub fn has_floor(&self) -> bool {
+        self.is_standalone_floor()
+            || (self.kind.is_enclosed()
+                && self.fill_mode == FillMode::Hollow
+                && self.floor.is_some())
+    }
+
+    pub fn effective_floor_config(&self) -> Option<FloorConfig> {
+        if self.is_standalone_floor() {
+            Some(self.floor.clone().unwrap_or_default())
+        } else if self.kind.is_enclosed() && self.fill_mode == FillMode::Hollow {
+            self.floor.clone()
+        } else {
+            None
+        }
+    }
+
+    pub fn cuts_upper_floor(&self) -> bool {
+        (self.is_stairs() && self.stairs.cut_upper_floor)
+            || (self.is_ladder() && self.ladder.cut_upper_floor)
     }
 
     pub fn is_rocks(&self) -> bool {
@@ -1273,6 +1526,9 @@ impl VectorObject {
     }
 
     pub fn supports_roof(&self) -> bool {
+        if self.is_connector() {
+            return false;
+        }
         if let ShapeKind::Polygon { holes, .. } = &self.kind {
             if !holes.is_empty() {
                 return false;
@@ -1286,7 +1542,11 @@ impl VectorObject {
     }
 
     pub fn supports_columns(&self) -> bool {
-        !self.is_rocks()
+        !self.is_rocks() && !self.is_standalone_floor() && !self.is_connector()
+    }
+
+    pub fn supports_boolean(&self) -> bool {
+        self.kind.is_enclosed() && !self.is_connector()
     }
 
     #[allow(dead_code)]
@@ -1351,6 +1611,28 @@ impl VectorObject {
                 scene.wall.jagged_frequency,
                 scene.wall.dome_height_mm,
                 scene.wall.dome_roundness,
+            )
+        }
+    }
+
+    pub fn effective_castellation_params(&self, scene: &SceneConfig) -> (f32, f32, f32) {
+        if scene.global_overrides.top_style {
+            (
+                scene.wall.castellation_height_mm,
+                scene.wall.castellation_tooth_mm,
+                scene.wall.castellation_gap_mm,
+            )
+        } else if let Some(tp) = &self.overrides.top_params {
+            (
+                tp.castellation_height_mm,
+                tp.castellation_tooth_mm,
+                tp.castellation_gap_mm,
+            )
+        } else {
+            (
+                scene.wall.castellation_height_mm,
+                scene.wall.castellation_tooth_mm,
+                scene.wall.castellation_gap_mm,
             )
         }
     }
@@ -1559,7 +1841,44 @@ impl SceneConfig {
         obj.visible && self.is_object_on_active_floors(obj)
     }
 
+    pub fn connector_target_height_mm(&self, obj: &VectorObject) -> f32 {
+        if let Some(h) = obj.custom_height_mm {
+            return h.max(4.0);
+        }
+        let mut h = self.wall.height_mm.max(4.0);
+        if self.floors.enabled && obj.floor_level + 1 < self.floors.count {
+            let next_floor = obj.floor_level + 1;
+            let obj_aabb = obj.kind.grid_aabb_approx();
+            let mut max_floor_t = 0.0_f32;
+            for other in &self.objects {
+                if !self.is_object_active_in_scene(other) || other.floor_level != next_floor {
+                    continue;
+                }
+                if let Some(fl) = other.effective_floor_config() {
+                    let overlaps = match (obj_aabb, other.kind.grid_aabb_approx()) {
+                        (Some((a0, a1)), Some((b0, b1))) => {
+                            a1[0] >= b0[0] && b1[0] >= a0[0] && a1[1] >= b0[1] && b1[1] >= a0[1]
+                        }
+                        _ => true,
+                    };
+                    if overlaps {
+                        max_floor_t = max_floor_t.max(fl.thickness_mm);
+                    }
+                }
+            }
+            h += max_floor_t;
+        }
+        h
+    }
+
     pub fn object_reaches_floor(&self, obj: &VectorObject, target_floor: u32) -> bool {
+        if obj.is_connector() {
+            return obj.floor_level + 1 == target_floor
+                || (obj.floor_level < target_floor
+                    && (self.floor_base_z_mm(obj.floor_level)
+                        + self.connector_target_height_mm(obj))
+                        > (self.floor_base_z_mm(target_floor) + 0.5));
+        }
         let obj_h = if obj.is_roof() {
             obj.roof.eave_height_mm.max(0.8) + obj.roof.roof_height_mm
         } else {
@@ -1599,6 +1918,8 @@ impl SceneConfig {
             },
             roof: RoofConfig::default(),
             columns: Vec::new(),
+            stairs: StairsConfig::default(),
+            ladder: LadderConfig::default(),
         });
         id
     }

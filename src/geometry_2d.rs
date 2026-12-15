@@ -68,14 +68,17 @@ pub fn collect_wall_priority_footprints(
         .unwrap_or(0);
     let mut out = Vec::new();
     for other in &scene.objects {
-        if !scene.is_object_active_in_scene(other) || other.id == exclude_obj_id || other.is_rocks()
+        if !scene.is_object_active_in_scene(other)
+            || other.id == exclude_obj_id
+            || other.is_rocks()
+            || other.is_standalone_floor()
         {
             continue;
         }
         if other.floor_level != target_floor && !scene.object_reaches_floor(other, target_floor) {
             continue;
         }
-        if other.is_roof() {
+        if other.is_roof() || other.is_connector() {
             let sq_mm = scene.grid.square_size_mm().max(1.0);
             let (mut pts, _, _) = shape_centerline_points_mm(&other.kind, sq_mm);
             if pts.len() >= 3 && signed_area(&pts).abs() > 0.5 {
@@ -1066,7 +1069,7 @@ pub fn compute_door_jambs_mm(
 }
 
 pub fn build_floor_footprint_mm(obj: &VectorObject, grid: &GridConfig) -> Option<Footprint2D> {
-    if !obj.supports_floor() || obj.floor.is_none() {
+    if !obj.has_floor() {
         return None;
     }
     let square_mm = grid.square_size_mm();
@@ -1094,6 +1097,130 @@ pub fn build_floor_footprint_mm(obj: &VectorObject, grid: &GridConfig) -> Option
         holes_cw,
         warning: None,
     })
+}
+
+pub fn build_floor_footprints_for_scene_mm(
+    obj: &VectorObject,
+    scene: &SceneConfig,
+) -> Vec<Footprint2D> {
+    let Some(base_fp) = build_floor_footprint_mm(obj, &scene.grid) else {
+        return Vec::new();
+    };
+    if obj.floor_level == 0 {
+        return vec![base_fp];
+    }
+
+    let Some((bmin, bmax)) = obj.kind.grid_aabb_approx() else {
+        return vec![base_fp];
+    };
+    let mut cutters: Vec<Region2D> = Vec::new();
+    for other in &scene.objects {
+        if !scene.is_object_active_in_scene(other)
+            || other.floor_level + 1 != obj.floor_level
+            || !other.cuts_upper_floor()
+        {
+            continue;
+        }
+        if let Some((cmin, cmax)) = other.kind.grid_aabb_approx() {
+            if cmax[0] < bmin[0] - 0.05
+                || bmax[0] < cmin[0] - 0.05
+                || cmax[1] < bmin[1] - 0.05
+                || bmax[1] < cmin[1] - 0.05
+            {
+                continue;
+            }
+        }
+        let (c_raw, c_closed, _) = shape_centerline_points_grid(&other.kind);
+        let mut c_outer = clean_consecutive_dups(&c_raw, c_closed, 1e-4);
+        if c_closed && c_outer.len() >= 3 && signed_area(&c_outer).abs() > 1e-5 {
+            ensure_ccw(&mut c_outer);
+            cutters.push(Region2D {
+                outer: c_outer
+                    .into_iter()
+                    .map(|p| glam::DVec2::new(p.x as f64, p.y as f64))
+                    .collect(),
+                holes: Vec::new(),
+            });
+        }
+    }
+
+    if cutters.is_empty() {
+        return vec![base_fp];
+    }
+
+    let (pts, closed_flag, _) = shape_centerline_points_grid(&obj.kind);
+    let mut outer = clean_consecutive_dups(&pts, closed_flag, 1e-4);
+    if !closed_flag || outer.len() < 3 || signed_area(&outer).abs() <= 1e-5 {
+        return vec![base_fp];
+    }
+    ensure_ccw(&mut outer);
+    let holes_f64: Vec<Vec<glam::DVec2>> = shape_holes_grid(&obj.kind)
+        .into_iter()
+        .filter_map(|h| {
+            let mut ch = clean_consecutive_dups(&h, true, 1e-4);
+            if ch.len() >= 3 && signed_area(&ch).abs() > 1e-5 {
+                ensure_ccw(&mut ch);
+                ch.reverse();
+                Some(
+                    ch.into_iter()
+                        .map(|p| glam::DVec2::new(p.x as f64, p.y as f64))
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut regions = Vec::with_capacity(1 + cutters.len());
+    regions.push(Region2D {
+        outer: outer
+            .into_iter()
+            .map(|p| glam::DVec2::new(p.x as f64, p.y as f64))
+            .collect(),
+        holes: holes_f64,
+    });
+    regions.extend(cutters);
+
+    let results = boolean_regions_2d(&regions, BooleanOp::Subtract);
+    let sq_mm = scene.grid.square_size_mm().max(1.0);
+    let mut out = Vec::with_capacity(results.len());
+    for res in results {
+        let outer_scaled: Vec<Vec2> = res
+            .outer
+            .into_iter()
+            .map(|p| Vec2::from_array(p) * sq_mm)
+            .collect();
+        let mut outer_mm = clean_consecutive_dups(&outer_scaled, true, 0.05);
+        if outer_mm.len() < 3 || signed_area(&outer_mm).abs() <= 1.0 {
+            continue;
+        }
+        ensure_ccw(&mut outer_mm);
+
+        let holes_cw: Vec<Vec<Vec2>> = res
+            .holes
+            .into_iter()
+            .filter_map(|h| {
+                let h_scaled: Vec<Vec2> =
+                    h.into_iter().map(|p| Vec2::from_array(p) * sq_mm).collect();
+                let mut ch = clean_consecutive_dups(&h_scaled, true, 0.05);
+                if ch.len() >= 3 && signed_area(&ch).abs() > 1.0 {
+                    ensure_ccw(&mut ch);
+                    ch.reverse();
+                    Some(ch)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        out.push(Footprint2D {
+            outer_ccw: outer_mm,
+            holes_cw,
+            warning: None,
+        });
+    }
+    out
 }
 
 fn build_hollow_loop_pair(
@@ -1281,7 +1408,11 @@ pub fn build_shape_footprints_with_thickness(
         .collect();
 
     match obj.fill_mode {
-        FillMode::Rocks | FillMode::Roof => Vec::new(),
+        FillMode::Rocks
+        | FillMode::Roof
+        | FillMode::Floor
+        | FillMode::Stairs
+        | FillMode::Ladder => Vec::new(),
         FillMode::Filled => vec![Footprint2D {
             outer_ccw: pts,
             holes_cw,
@@ -1364,6 +1495,235 @@ pub fn build_shape_footprints_with_thickness(
             }
         }
     }
+}
+
+fn append_merlon_footprints_for_chain(
+    raw_pts: &[Vec2],
+    closed: bool,
+    half_t: f32,
+    tooth_mm: f32,
+    gap_mm: f32,
+    out: &mut Vec<Footprint2D>,
+) {
+    let pts = clean_consecutive_dups(raw_pts, closed, 0.05);
+    let min_pts = if closed { 3 } else { 2 };
+    if pts.len() < min_pts {
+        return;
+    }
+    let cum = centerline_cum_lengths(&pts, closed);
+    let total_len = *cum.last().unwrap_or(&0.0);
+    if total_len < 1.2 {
+        return;
+    }
+
+    let tooth = tooth_mm.clamp(1.5, 60.0);
+    let gap = gap_mm.clamp(1.0, 60.0);
+    let pitch = (tooth + gap).max(2.5);
+
+    let mut spans: Vec<(f32, f32)> = Vec::new();
+    if closed {
+        let mut count = (total_len / pitch).round() as usize;
+        if total_len >= 7.5 {
+            count = count.max(3);
+        } else {
+            count = ((total_len / pitch).floor() as usize).max(2);
+        }
+        let eff_pitch = total_len / count as f32;
+        if eff_pitch >= 1.2 {
+            let duty = (tooth / pitch).clamp(0.2, 0.85);
+            let eff_tooth = (eff_pitch * duty).min(eff_pitch - 0.45).max(0.5);
+            for k in 0..count {
+                let s0 = k as f32 * eff_pitch;
+                let s1 = (s0 + eff_tooth).min(total_len - 0.25);
+                if s1 - s0 >= 0.45 {
+                    spans.push((s0, s1));
+                }
+            }
+        }
+    } else {
+        let n = ((total_len + gap) / pitch).round().max(1.0) as usize;
+        if n <= 1 {
+            spans.push((0.0, total_len));
+        } else {
+            let nom = (n as f32 * tooth + (n - 1) as f32 * gap).max(1.0);
+            let scale = total_len / nom;
+            let mut eff_tooth = (tooth * scale).max(0.5);
+            let mut step = (total_len - eff_tooth) / (n - 1) as f32;
+            if step - eff_tooth < 0.45 {
+                eff_tooth = (step - 0.45).max(0.5);
+                step = (total_len - eff_tooth) / (n - 1) as f32;
+            }
+            if step > eff_tooth + 0.35 && eff_tooth >= 0.45 {
+                for k in 0..n {
+                    let s0 = (k as f32 * step).min(total_len);
+                    let s1 = if k + 1 == n {
+                        total_len
+                    } else {
+                        (s0 + eff_tooth).min(total_len)
+                    };
+                    if s1 - s0 >= 0.45 {
+                        spans.push((s0, s1));
+                    }
+                }
+            } else {
+                spans.push((0.0, total_len));
+            }
+        }
+    }
+
+    for (s0, s1) in spans {
+        let mut chain = extract_centerline_span(&pts, &cum, s0, s1, 0.02);
+        while chain.len() >= 3 && chain[0].distance(chain[1]) < 0.25 {
+            chain.remove(0);
+        }
+        while chain.len() >= 3 && chain[chain.len() - 2].distance(chain[chain.len() - 1]) < 0.25 {
+            chain.pop();
+        }
+        if chain.len() < 2 {
+            continue;
+        }
+
+        let mut outer = offset_open_polyline_miter(&chain, half_t);
+        untangle_self_intersections(&mut outer);
+        outer = clean_consecutive_dups(&outer, true, 0.05);
+
+        let valid = outer.len() >= 3
+            && signed_area(&outer).abs() >= 0.5
+            && !loop_self_intersects(&outer);
+        if valid {
+            ensure_ccw(&mut outer);
+            out.push(Footprint2D {
+                outer_ccw: outer,
+                holes_cw: Vec::new(),
+                warning: None,
+            });
+        } else if let (Some(&first), Some(&last)) = (chain.first(), chain.last()) {
+            if first.distance(last) >= 0.5 {
+                let mut fallback = offset_open_polyline_miter(&[first, last], half_t);
+                untangle_self_intersections(&mut fallback);
+                fallback = clean_consecutive_dups(&fallback, true, 0.05);
+                if fallback.len() >= 3
+                    && signed_area(&fallback).abs() >= 0.5
+                    && !loop_self_intersects(&fallback)
+                {
+                    ensure_ccw(&mut fallback);
+                    out.push(Footprint2D {
+                        outer_ccw: fallback,
+                        holes_cw: Vec::new(),
+                        warning: None,
+                    });
+                }
+            }
+        }
+    }
+}
+
+pub fn build_castellation_footprints_mm(
+    obj: &VectorObject,
+    grid: &GridConfig,
+    thickness_mm: f32,
+    tooth_mm: f32,
+    gap_mm: f32,
+) -> Vec<Footprint2D> {
+    if obj.is_rocks() || obj.is_roof() || obj.is_standalone_floor() || obj.is_connector() {
+        return Vec::new();
+    }
+    let square_mm = grid.square_size_mm().max(1.0);
+    let thickness = thickness_mm.max(0.5);
+    let half_t = thickness * 0.5;
+    let half_t_merlon = (half_t - 0.02).max(0.2);
+
+    let (raw_pts, closed_flag, is_freehand) = shape_centerline_points_mm(&obj.kind, square_mm);
+    let mut pts = clean_consecutive_dups(&raw_pts, closed_flag, 0.05);
+    let enclosed = closed_flag && pts.len() >= 3 && signed_area(&pts).abs() > 1.0;
+
+    let mut out = Vec::new();
+    if !enclosed || obj.fill_mode == FillMode::Hollow {
+        if obj.supports_doors() && !obj.doors.is_empty() {
+            let openings: Vec<(f32, f32)> = obj.doors.iter().map(|d| (d.t, d.width_squares)).collect();
+            let split_chains = split_centerline_by_openings(&pts, enclosed, &openings, square_mm);
+            for chain in split_chains {
+                append_merlon_footprints_for_chain(
+                    &chain,
+                    false,
+                    half_t_merlon,
+                    tooth_mm,
+                    gap_mm,
+                    &mut out,
+                );
+            }
+        } else {
+            append_merlon_footprints_for_chain(
+                &pts,
+                enclosed,
+                half_t_merlon,
+                tooth_mm,
+                gap_mm,
+                &mut out,
+            );
+        }
+
+        if enclosed {
+            for h in collect_clean_holes_ccw_mm(&obj.kind, square_mm) {
+                append_merlon_footprints_for_chain(
+                    &h,
+                    true,
+                    half_t_merlon,
+                    tooth_mm,
+                    gap_mm,
+                    &mut out,
+                );
+            }
+        }
+        return out;
+    }
+
+    // Filled enclosed shapes: place castellated parapet just inside the outer perimeter (and outside any interior holes)
+    ensure_ccw(&mut pts);
+    let mut parapet = offset_closed_loop(&pts, -half_t, is_freehand);
+    untangle_self_intersections(&mut parapet);
+    parapet = clean_consecutive_dups(&parapet, true, 0.05);
+    let mut eff_half_t = half_t_merlon;
+
+    let parapet_valid = parapet.len() >= 3
+        && signed_area(&parapet) > 1.0
+        && !loop_self_intersects(&parapet)
+        && parapet.iter().all(|&p| point_in_polygon(p, &pts));
+    if !parapet_valid {
+        let half_narrow = half_t * 0.5;
+        parapet = offset_closed_loop(&pts, -half_narrow, is_freehand);
+        untangle_self_intersections(&mut parapet);
+        parapet = clean_consecutive_dups(&parapet, true, 0.05);
+        eff_half_t = (half_narrow - 0.02).max(0.2);
+    }
+
+    if parapet.len() >= 3 && signed_area(&parapet) > 1.0 && !loop_self_intersects(&parapet) {
+        ensure_ccw(&mut parapet);
+        append_merlon_footprints_for_chain(&parapet, true, eff_half_t, tooth_mm, gap_mm, &mut out);
+    }
+
+    for h in collect_clean_holes_ccw_mm(&obj.kind, square_mm) {
+        let mut h_parapet = offset_closed_loop(&h, half_t, is_freehand);
+        untangle_self_intersections(&mut h_parapet);
+        h_parapet = clean_consecutive_dups(&h_parapet, true, 0.05);
+        if h_parapet.len() >= 3
+            && signed_area(&h_parapet) > 1.0
+            && !loop_self_intersects(&h_parapet)
+            && h_parapet.iter().all(|&p| point_in_polygon(p, &pts))
+        {
+            ensure_ccw(&mut h_parapet);
+            append_merlon_footprints_for_chain(
+                &h_parapet,
+                true,
+                half_t_merlon,
+                tooth_mm,
+                gap_mm,
+                &mut out,
+            );
+        }
+    }
+
+    out
 }
 
 fn right_normal(dir: Vec2) -> Vec2 {

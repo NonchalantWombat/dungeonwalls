@@ -95,7 +95,7 @@ mod tests {
     use crate::model::{
         BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DoorFrameStyle,
         DoorSettingsOverride, FillMode, FloorConfig, FloorTexture, GlobalOverrides, GridConfig,
-        GrimeOverride, LadderConfig, ObjectOverrides, PresetTexture, RectRoofStyle,
+        GrimeOverride, LadderConfig, ObjectOverrides, PolyRoofStyle, PresetTexture, RectRoofStyle,
         ReferenceImageConfig, RegularPolyInfo, RocksConfig, RoofConfig, RoofTexture, SceneConfig,
         ShapeKind, StairsConfig, SurfaceReliefOverride, TopParamsOverride, TopStyle, VectorObject,
         ViewMode, WallColumn, WallConfig, WallDoor, WallPinHole, WallWindow, WindowFrameStyle,
@@ -6269,5 +6269,214 @@ mod tests {
             .map(|v| v.position[2])
             .fold(0.0_f32, f32::max);
         assert!(max_cone_z >= 223.5);
+    }
+
+    #[test]
+    fn test_dome_roof_circle_and_polygon_watertight_and_curved() {
+        let mut scene = SceneConfig::default();
+        scene.texture.mesh_step_mm = 1.6;
+        let sq_mm = scene.grid.square_size_mm();
+
+        // Legacy JSON without poly_style deserializes as Pointed
+        let legacy_id = scene.add_object(
+            "CircleRoof".to_string(),
+            ShapeKind::Circle {
+                center: [4.0, 4.0],
+                radius: 1.5,
+                segments: 20,
+            },
+            FillMode::Roof,
+        );
+        let legacy = scene.objects.iter().find(|o| o.id == legacy_id).unwrap().clone();
+        let json = serde_json::to_string(&legacy).unwrap();
+        let stripped = json.replace("\"poly_style\":\"Pointed\",", "");
+        let parsed: VectorObject = serde_json::from_str(&stripped).unwrap();
+        assert_eq!(parsed.roof.poly_style, PolyRoofStyle::Pointed);
+
+        // 1. Circle Dome (hollow + curved stone struts + shingles)
+        let mut circle_dome = legacy.clone();
+        circle_dome.id = 10;
+        circle_dome.roof.poly_style = PolyRoofStyle::Dome;
+        circle_dome.roof.texture = RoofTexture::Shingles;
+        circle_dome.roof.roof_height_mm = 32.0;
+        circle_dome.roof.eave_height_mm = 4.0;
+        circle_dome.roof.relief_depth_mm = 1.2;
+        circle_dome.roof.wall_thickness_mm = 3.0;
+        circle_dome.roof.stone_struts = true;
+        circle_dome.roof.circle_strut_count = 6;
+        let m_cd = build_single_object_mesh(&scene, &circle_dome, None);
+        assert_watertight_2_manifold(&m_cd, "circle_dome");
+
+        // Verify true curved dome profile at r ~= 0.5 * R:
+        // linear cone gives z_eave + 0.5 * H = 20.0; ellipsoidal dome gives sin(acos(0.5)) ~= 0.866 => ~31.7mm
+        let c_mm = glam::Vec2::new(4.0 * sq_mm, 4.0 * sq_mm);
+        let r_mm = 1.5 * sq_mm;
+        let mut mid_ring_roof_zs = Vec::new();
+        let mut inner_dome_zs = Vec::new();
+        for v in &m_cd.vertices {
+            let p2 = glam::Vec2::new(v.position[0], v.position[1]);
+            let d = p2.distance(c_mm);
+            if v.material_id >= 7.5 && (d - 0.5 * r_mm).abs() <= 4.0 {
+                mid_ring_roof_zs.push(v.position[2]);
+            }
+            if v.material_id == 0.0
+                && d < r_mm - 3.5
+                && v.position[2] > 4.2
+                && v.position[2] < 35.0
+            {
+                inner_dome_zs.push(v.position[2]);
+            }
+        }
+        let max_mid_z = mid_ring_roof_zs.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            max_mid_z > 4.0 + 0.72 * 32.0,
+            "Dome mid-radius elevation should curve well above linear cone, got {max_mid_z}"
+        );
+        assert!(
+            !inner_dome_zs.is_empty(),
+            "Dome should contain hollow inner dome ceiling vertices"
+        );
+
+        // 2. Hexagon Polygon Dome (hollow + stone struts + stone texture)
+        let hex_info = RegularPolyInfo {
+            center: [4.0, 4.0],
+            radius: 1.8,
+            sides: 6,
+            rotation_rad: 0.0,
+        };
+        let mut hex_dome = legacy.clone();
+        hex_dome.id = 11;
+        hex_dome.kind = ShapeKind::Polygon {
+            points: hex_info.compute_points(),
+            holes: Vec::new(),
+            regular_info: Some(hex_info),
+        };
+        hex_dome.roof.poly_style = PolyRoofStyle::Dome;
+        hex_dome.roof.texture = RoofTexture::Stone;
+        hex_dome.roof.roof_height_mm = 30.0;
+        hex_dome.roof.eave_height_mm = 4.0;
+        hex_dome.roof.stone_struts = true;
+        let m_hd = build_single_object_mesh(&scene, &hex_dome, None);
+        assert_watertight_2_manifold(&m_hd, "hexagon_dome");
+
+        // 3. Circle Dome with eave-drum window (eave_height_mm >= 5.5)
+        let mut drum_dome = circle_dome.clone();
+        drum_dome.id = 12;
+        drum_dome.roof.eave_height_mm = 20.0;
+        let mut win = WallWindow::new_with_height_pct(1, 0.25, 0.65, 55.0);
+        win.custom_frame = Some(WindowFrameStyle::WoodenFrame);
+        win.custom_shape = Some(WindowShape::RoundArch);
+        drum_dome.windows.push(win);
+        let m_dd = build_single_object_mesh(&scene, &drum_dome, None);
+        assert_watertight_2_manifold(&m_dd, "circle_dome_with_eave_window");
+    }
+
+    #[test]
+    fn test_tall_conical_and_elongated_roof_uniform_relief() {
+        let mut scene = SceneConfig::default();
+        scene.texture.mesh_step_mm = 1.4;
+        let sq_mm = scene.grid.square_size_mm();
+
+        let center_grid = [4.0_f32, 4.0_f32];
+        let r_grid = 1.5_f32;
+        let c_mm = glam::Vec2::new(center_grid[0] * sq_mm, center_grid[1] * sq_mm);
+        let r_mm = r_grid * sq_mm;
+        let z_eave = 3.0_f32;
+        let roof_h = 180.0_f32;
+        let relief_mm = 1.6_f32;
+
+        // 1. Tall Conical Circle roof
+        let cone_id = scene.add_object(
+            "TallCone".to_string(),
+            ShapeKind::Circle {
+                center: center_grid,
+                radius: r_grid,
+                segments: 20,
+            },
+            FillMode::Roof,
+        );
+        let mut tall_cone = scene.objects.iter().find(|o| o.id == cone_id).unwrap().clone();
+        tall_cone.id = 20;
+        tall_cone.roof.poly_style = PolyRoofStyle::Pointed;
+        tall_cone.roof.texture = RoofTexture::Shingles;
+        tall_cone.roof.eave_height_mm = z_eave;
+        tall_cone.roof.roof_height_mm = roof_h;
+        tall_cone.roof.relief_depth_mm = relief_mm;
+        let m_cone = build_single_object_mesh(&scene, &tall_cone, None);
+        assert_watertight_2_manifold(&m_cone, "tall_conical_circle_180mm");
+
+        // Measure radial relief spread across lower (20..35%), middle (48..62%), upper (75..88%) height bands
+        for (band_name, f_min, f_max) in [
+            ("lower", 0.20_f32, 0.35_f32),
+            ("middle", 0.48_f32, 0.62_f32),
+            ("upper", 0.75_f32, 0.88_f32),
+        ] {
+            let mut min_disp = f32::MAX;
+            let mut max_disp = f32::MIN;
+            let mut count = 0usize;
+            for v in &m_cone.vertices {
+                if v.material_id < 7.5 {
+                    continue;
+                }
+                let z = v.position[2];
+                let f = (z - z_eave) / roof_h;
+                if f >= f_min && f <= f_max {
+                    let p2 = glam::Vec2::new(v.position[0], v.position[1]);
+                    let r_actual = p2.distance(c_mm);
+                    // Theoretical cone radius along radial segment at elevation z
+                    let r_base = r_mm * (1.0 - f).max(0.0);
+                    let disp_r = r_actual - r_base;
+                    min_disp = min_disp.min(disp_r);
+                    max_disp = max_disp.max(disp_r);
+                    count += 1;
+                }
+            }
+            let spread = max_disp - min_disp;
+            assert!(
+                count >= 50 && spread >= 0.55,
+                "Tall conical roof {band_name} band relief too small: count={count}, spread={spread:.3} (min={min_disp:.3}, max={max_disp:.3})"
+            );
+        }
+
+        // 2. Tall Conical Dome roof
+        let mut tall_dome = tall_cone.clone();
+        tall_dome.id = 21;
+        tall_dome.roof.poly_style = PolyRoofStyle::Dome;
+        tall_dome.roof.texture = RoofTexture::Stone;
+        let m_dome = build_single_object_mesh(&scene, &tall_dome, None);
+        assert_watertight_2_manifold(&m_dome, "tall_dome_circle_180mm");
+
+        // 3. Tall Polygon spire roof
+        let hex_info = RegularPolyInfo {
+            center: center_grid,
+            radius: r_grid,
+            sides: 6,
+            rotation_rad: 0.0,
+        };
+        let mut tall_hex = tall_cone.clone();
+        tall_hex.id = 22;
+        tall_hex.kind = ShapeKind::Polygon {
+            points: hex_info.compute_points(),
+            holes: Vec::new(),
+            regular_info: Some(hex_info),
+        };
+        let m_hex = build_single_object_mesh(&scene, &tall_hex, None);
+        assert_watertight_2_manifold(&m_hex, "tall_polygon_spire_180mm");
+
+        // 4. Elongated Gable roof (10" x 1.5", 120mm tall)
+        let mut long_gable = tall_cone.clone();
+        long_gable.id = 23;
+        long_gable.kind = ShapeKind::Rectangle {
+            min: [1.0, 1.0],
+            max: [11.0, 2.5],
+            rotation_rad: 0.0,
+        };
+        long_gable.roof.rect_style = RectRoofStyle::Gable;
+        long_gable.roof.texture = RoofTexture::Shingles;
+        long_gable.roof.eave_height_mm = 4.0;
+        long_gable.roof.roof_height_mm = 120.0;
+        long_gable.roof.relief_depth_mm = relief_mm;
+        let m_long_gable = build_single_object_mesh(&scene, &long_gable, None);
+        assert_watertight_2_manifold(&m_long_gable, "elongated_gable_roof");
     }
 }

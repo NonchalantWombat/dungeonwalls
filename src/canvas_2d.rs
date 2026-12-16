@@ -17,9 +17,9 @@ use crate::geometry_2d::{
 };
 use crate::model::{
     ColumnMaterial, ColumnShape, ConnectorMaterial, DoorFrameStyle, DrawTool, FillMode,
-    FloorConfig, FloorTexture, PolygonToolMode, PresetTexture, RectRoofStyle, RegularPolyInfo,
-    RoofTexture, SceneConfig, ShapeKind, VectorObject, WallColumn, WallDoor, WallPinHole,
-    WallWindow, WindowFrameStyle, WindowShape,
+    FloorConfig, FloorTexture, PolyRoofStyle, PolygonToolMode, PresetTexture, RectRoofStyle,
+    RegularPolyInfo, RoofTexture, SceneConfig, ShapeKind, VectorObject, WallColumn, WallDoor,
+    WallPinHole, WallWindow, WindowFrameStyle, WindowShape,
 };
 use crate::theme::UiTheme;
 
@@ -2844,7 +2844,13 @@ impl Canvas2DState {
                 let badge = if obj.fill_mode == FillMode::Rocks {
                     "ROCKS"
                 } else if obj.is_roof() {
-                    "ROOF"
+                    if !matches!(obj.kind, ShapeKind::Rectangle { .. })
+                        && obj.roof.poly_style == PolyRoofStyle::Dome
+                    {
+                        "DOME"
+                    } else {
+                        "ROOF"
+                    }
                 } else if obj.is_standalone_floor() {
                     "FLOOR"
                 } else if obj.is_stairs() {
@@ -3739,6 +3745,8 @@ impl Canvas2DState {
             );
         };
 
+        let contour_stroke = Stroke::new(1.1_f32, scale_alpha(line_col, 0.58));
+
         match &obj.kind {
             ShapeKind::Circle { center, radius, .. } => {
                 let c_g = Vec2::from_array(*center);
@@ -3751,6 +3759,12 @@ impl Canvas2DState {
                 for k in 0..n {
                     let ang = (k as f32) * (std::f32::consts::TAU / n as f32);
                     draw_seg(c_g, c_g + Vec2::new(ang.cos(), ang.sin()) * r_g);
+                }
+                if obj.roof.poly_style == PolyRoofStyle::Dome {
+                    let c_scr = self.grid_to_screen(c_g, rect);
+                    let r_px = (self.grid_to_screen(c_g + Vec2::X * r_g, rect).x - c_scr.x).abs();
+                    painter.circle_stroke(c_scr, r_px * 0.55, contour_stroke);
+                    painter.circle_stroke(c_scr, r_px * 0.82, contour_stroke);
                 }
                 painter.circle_filled(self.grid_to_screen(c_g, rect), 3.2, line_col);
             }
@@ -3775,6 +3789,17 @@ impl Canvas2DState {
                     };
                     for &p in &corners {
                         draw_seg(p, apex_g);
+                    }
+                    if obj.roof.poly_style == PolyRoofStyle::Dome {
+                        let m = corners.len();
+                        for i in 0..m {
+                            let a = apex_g.lerp(corners[i], 0.62);
+                            let b = apex_g.lerp(corners[(i + 1) % m], 0.62);
+                            painter.line_segment(
+                                [self.grid_to_screen(a, rect), self.grid_to_screen(b, rect)],
+                                contour_stroke,
+                            );
+                        }
                     }
                     painter.circle_filled(self.grid_to_screen(apex_g, rect), 3.2, line_col);
                 }
@@ -3856,6 +3881,17 @@ impl Canvas2DState {
                 for p in sample_closed_loop_evenly(&pts_grid, n) {
                     draw_seg(p, apex_g);
                 }
+                if obj.roof.poly_style == PolyRoofStyle::Dome && pts_grid.len() >= 3 {
+                    let m = pts_grid.len();
+                    for i in 0..m {
+                        let a = apex_g.lerp(pts_grid[i], 0.62);
+                        let b = apex_g.lerp(pts_grid[(i + 1) % m], 0.62);
+                        painter.line_segment(
+                            [self.grid_to_screen(a, rect), self.grid_to_screen(b, rect)],
+                            contour_stroke,
+                        );
+                    }
+                }
                 painter.circle_filled(self.grid_to_screen(apex_g, rect), 3.2, line_col);
             }
             ShapeKind::StraightPolyline {
@@ -3867,6 +3903,17 @@ impl Canvas2DState {
                     let apex_g = compute_polygon_apex_2d(&corners);
                     for &p in &corners {
                         draw_seg(p, apex_g);
+                    }
+                    if obj.roof.poly_style == PolyRoofStyle::Dome {
+                        let m = corners.len();
+                        for i in 0..m {
+                            let a = apex_g.lerp(corners[i], 0.62);
+                            let b = apex_g.lerp(corners[(i + 1) % m], 0.62);
+                            painter.line_segment(
+                                [self.grid_to_screen(a, rect), self.grid_to_screen(b, rect)],
+                                contour_stroke,
+                            );
+                        }
                     }
                     painter.circle_filled(self.grid_to_screen(apex_g, rect), 3.2, line_col);
                 }

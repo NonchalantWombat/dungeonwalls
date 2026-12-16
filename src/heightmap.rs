@@ -457,3 +457,106 @@ fn generate_roof_stone(size: usize) -> Heightmap {
 
     Heightmap::from_raw_luma(size, size, data)
 }
+
+pub fn roof_texture_courses_per_tile(tex: RoofTexture) -> f32 {
+    match tex {
+        RoofTexture::Shingles => 8.0,
+        RoofTexture::Stone => 6.0,
+        RoofTexture::Wood => 6.0,
+    }
+}
+
+/// Evaluates roof surface heightmap relief [0, 1] parameterized by continuous azimuth
+/// `azimuth_frac` in `[0, 1)` around a radial/dome ring, vertical slope arc distance
+/// `v_mm`, and constant physical circumference `course_circum_mm` at the current course.
+/// Quantizing circumferential column count per horizontal course keeps shingle/stone width
+/// uniform from eave to apex without pinching or blurring on tall cones or domes.
+pub fn sample_roof_texture_course(
+    tex: RoofTexture,
+    azimuth_frac: f32,
+    v_mm: f32,
+    course_circum_mm: f32,
+    tile_mm: f32,
+) -> f32 {
+    let az = azimuth_frac.rem_euclid(1.0);
+    let tile = tile_mm.max(2.0);
+    let v_tiles = v_mm / tile;
+
+    match tex {
+        RoofTexture::Shingles => {
+            let rows = 8.0_f32;
+            let shingle_w = tile / 8.0;
+            let n_cols = (course_circum_mm / shingle_w).round().clamp(3.0, 4096.0) as i32;
+            let row_f = v_tiles * rows;
+            let row_idx = row_f.floor() as i32;
+            let ly = row_f - row_f.floor();
+            let stagger = if row_idx.rem_euclid(2) == 1 { 0.5 } else { 0.0 };
+
+            let col_f = (az * n_cols as f32 + stagger).rem_euclid(n_cols as f32);
+            let col_idx = col_f.floor() as i32;
+            let lx = col_f - col_f.floor();
+
+            let dx = lx.min(1.0 - lx);
+            let gap_x = smoothstep(0.025, 0.095, dx);
+            let lip_bot = smoothstep(0.0, 0.09, ly);
+            let tuck_top = 1.0 - 0.56 * smoothstep(0.09, 0.98, ly);
+            let shingle_jitter = 0.84 + 0.16 * hash_2d(col_idx, row_idx, n_cols, 41);
+            let grain_period = (n_cols * 2).clamp(4, 256);
+            let grain = periodic_value_noise(
+                az,
+                v_tiles,
+                grain_period,
+                127_u32.wrapping_add(row_idx.rem_euclid(64) as u32),
+            ) * 0.12
+                - 0.05;
+            let base_slope = 0.14 + lip_bot * tuck_top * (0.76 * shingle_jitter + grain);
+            (0.10 + gap_x * base_slope).clamp(0.0, 1.0)
+        }
+        RoofTexture::Stone => {
+            let rows = 6.0_f32;
+            let slab_w = tile / 5.0;
+            let n_cols = (course_circum_mm / slab_w).round().clamp(3.0, 4096.0) as i32;
+            let row_f = v_tiles * rows;
+            let row_idx = row_f.floor() as i32;
+            let ly = row_f - row_f.floor();
+            let stagger = if row_idx.rem_euclid(2) == 1 { 0.5 } else { 0.0 };
+
+            let col_f = (az * n_cols as f32 + stagger).rem_euclid(n_cols as f32);
+            let col_idx = col_f.floor() as i32;
+            let lx = col_f - col_f.floor();
+
+            let dx = lx.min(1.0 - lx);
+            let dy = ly.min(1.0 - ly);
+            let bevel_x = smoothstep(0.035, 0.11, dx);
+            let bevel_y = smoothstep(0.02, 0.12, dy);
+            let overlap = 1.0 - 0.30 * smoothstep(0.10, 0.96, ly);
+            let slab_tone = 0.78 + 0.22 * hash_2d(col_idx, row_idx, n_cols, 83);
+            let rock_grain =
+                periodic_fbm(az, v_tiles, (n_cols * 2).clamp(4, 128), 3, 151) * 0.24 - 0.10;
+            (0.09 + bevel_x * bevel_y * overlap * (0.76 * slab_tone + rock_grain)).clamp(0.0, 1.0)
+        }
+        RoofTexture::Wood => {
+            let rows = 6.0_f32;
+            let n_joints = (course_circum_mm / tile).round().clamp(1.0, 1024.0) as i32;
+            let pf = v_tiles * rows;
+            let p_idx = pf.floor() as i32;
+            let ly = pf - pf.floor();
+            let seam_y = smoothstep(0.04, 0.11, ly.min(1.0 - ly));
+            let joint_offset = hash_2d(p_idx, 0, 32, 73);
+
+            let lx = (az * n_joints as f32 + joint_offset).rem_euclid(1.0);
+            let seam_x = smoothstep(0.012, 0.035, lx.min(1.0 - lx));
+            let bevel = seam_x * seam_y;
+
+            let grain_noise = periodic_value_noise(
+                az,
+                v_tiles * 5.0,
+                (n_joints * 12).clamp(8, 256),
+                55_u32.wrapping_add(p_idx.rem_euclid(32) as u32),
+            );
+            let rings = ((ly * 8.0 + grain_noise * 3.0) * std::f32::consts::PI).sin() * 0.5 + 0.5;
+            let plank_tone = 0.80 + 0.18 * hash_2d(p_idx, 3, 32, 99);
+            (0.12 + bevel * (0.64 * plank_tone + 0.24 * rings)).clamp(0.0, 1.0)
+        }
+    }
+}

@@ -1165,6 +1165,24 @@ impl RectRoofStyle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PolyRoofStyle {
+    #[default]
+    Pointed,
+    Dome,
+}
+
+impl PolyRoofStyle {
+    pub const ALL: [PolyRoofStyle; 2] = [PolyRoofStyle::Pointed, PolyRoofStyle::Dome];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PolyRoofStyle::Pointed => "Pointed / Conical",
+            PolyRoofStyle::Dome => "Dome",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum RoofTexture {
     #[default]
     Shingles,
@@ -1215,6 +1233,8 @@ pub struct RoofConfig {
     #[serde(default)]
     pub rect_style: RectRoofStyle,
     #[serde(default)]
+    pub poly_style: PolyRoofStyle,
+    #[serde(default)]
     pub orientation: u8,
     #[serde(default)]
     pub texture: RoofTexture,
@@ -1240,6 +1260,7 @@ impl Default for RoofConfig {
     fn default() -> Self {
         Self {
             rect_style: RectRoofStyle::Pyramidal,
+            poly_style: PolyRoofStyle::Pointed,
             orientation: 0,
             texture: RoofTexture::Shingles,
             roof_height_mm: default_roof_height_mm(),

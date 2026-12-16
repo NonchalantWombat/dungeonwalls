@@ -20,7 +20,7 @@ use crate::mesh_gen::{
 use crate::model::{
     BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DoorFrameStyle,
     DoorSettingsOverride, DrawTool, FillMode, FloorConfig, FloorTexture, GrimeOverride,
-    LadderConfig, PolygonToolMode, PresetTexture, RectRoofStyle, RocksConfig,
+    LadderConfig, PolyRoofStyle, PolygonToolMode, PresetTexture, RectRoofStyle, RocksConfig,
     RoofConfig, RoofTexture, SceneConfig, ShapeKind, StairsConfig, SurfaceReliefOverride,
     TopParamsOverride, TopStyle, ViewMode, WindowFrameStyle, WindowSettingsOverride, WindowShape,
     MM_PER_INCH,
@@ -3990,6 +3990,30 @@ impl eframe::App for DungeonWallsApp {
                                                         obj_changed = true;
                                                     }
                                                 }
+                                            });
+                                        } else {
+                                            ui.horizontal(|ui| {
+                                                ui.label("Style:");
+                                                egui::ComboBox::from_id_salt((
+                                                    "poly_roof_style",
+                                                    roof_id,
+                                                ))
+                                                .width(126.0)
+                                                .selected_text(obj.roof.poly_style.label())
+                                                .show_ui(ui, |ui| {
+                                                    for st in PolyRoofStyle::ALL {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut obj.roof.poly_style,
+                                                                st,
+                                                                st.label(),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            obj_changed = true;
+                                                        }
+                                                    }
+                                                });
                                             });
                                         }
                                         ui.horizontal(|ui| {

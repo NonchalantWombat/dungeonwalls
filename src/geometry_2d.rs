@@ -1003,6 +1003,122 @@ pub fn build_window_spans_with_thickness(
     out
 }
 
+#[derive(Debug, Clone)]
+pub struct DoorSpan2D {
+    pub door_idx: usize,
+    #[allow(dead_code)]
+    pub door_id: u64,
+    pub footprint: Footprint2D,
+    #[allow(dead_code)]
+    pub left_pos: Vec2,
+    #[allow(dead_code)]
+    pub right_pos: Vec2,
+}
+
+pub fn build_door_spans_with_thickness(
+    obj: &VectorObject,
+    grid: &GridConfig,
+    thickness_mm: f32,
+) -> Vec<DoorSpan2D> {
+    if !obj.supports_doors() || obj.doors.is_empty() {
+        return Vec::new();
+    }
+    let square_mm = grid.square_size_mm();
+    let thickness = thickness_mm.max(0.5);
+    let half_t_door = (thickness * 0.5 - 0.03).max(0.2);
+
+    let (raw_pts, closed_flag, is_freehand) = shape_centerline_points_mm(&obj.kind, square_mm);
+    let pts = clean_consecutive_dups(&raw_pts, closed_flag, 0.05);
+    let n = pts.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let enclosed = closed_flag && n >= 3 && signed_area(&pts).abs() > 1.0;
+    let cum = centerline_cum_lengths(&pts, enclosed);
+    let total_len = *cum.last().unwrap_or(&0.0);
+    if total_len <= 1e-4 {
+        return Vec::new();
+    }
+
+    let eps_dup = 1e-4 * square_mm.max(1.0);
+    let overlap = 0.45_f32;
+    let mut out = Vec::with_capacity(obj.doors.len());
+
+    for (door_idx, d) in obj.doors.iter().enumerate() {
+        let s_c = d.t.clamp(0.0, 1.0) * total_len;
+        let h = 0.5 * d.width_squares.max(0.05) * square_mm;
+        let (s_left, s_right, s0, s1) = if enclosed {
+            if 2.0 * (h + overlap) >= total_len - 1.0 {
+                continue;
+            }
+            let sl = (s_c - h).rem_euclid(total_len);
+            let sr = (s_c + h).rem_euclid(total_len);
+            (
+                sl,
+                sr,
+                (sl - overlap).rem_euclid(total_len),
+                (sr + overlap).rem_euclid(total_len),
+            )
+        } else {
+            let sl = (s_c - h).max(0.0);
+            let sr = (s_c + h).min(total_len);
+            if sr - sl < 1.0 {
+                continue;
+            }
+            (sl, sr, (sl - overlap).max(0.0), (sr + overlap).min(total_len))
+        };
+
+        let (_seg_l, left_pos) = eval_centerline_at_s(&pts, &cum, s_left);
+        let (_seg_r, right_pos) = eval_centerline_at_s(&pts, &cum, s_right);
+        if right_pos.distance_squared(left_pos) < 1.0 {
+            continue;
+        }
+
+        let chain = if enclosed && s0 > s1 {
+            let mut joined = extract_centerline_span(&pts, &cum, s0, total_len, eps_dup);
+            let tail = extract_centerline_span(&pts, &cum, 0.0, s1, eps_dup);
+            let skip = joined
+                .last()
+                .zip(tail.first())
+                .map_or(false, |(a, b)| a.distance(*b) <= eps_dup);
+            let start_i = if skip { 1 } else { 0 };
+            joined.extend_from_slice(&tail[start_i..]);
+            joined
+        } else {
+            extract_centerline_span(&pts, &cum, s0, s1, eps_dup)
+        };
+        if chain.len() < 2 {
+            continue;
+        }
+
+        let mut outer = if is_freehand {
+            offset_open_polyline_rounded(&chain, half_t_door)
+        } else {
+            offset_open_polyline_miter(&chain, half_t_door)
+        };
+        untangle_self_intersections(&mut outer);
+        outer = clean_consecutive_dups(&outer, true, 0.05);
+        if outer.len() < 3 || signed_area(&outer).abs() < 0.5 {
+            continue;
+        }
+        ensure_ccw(&mut outer);
+
+        out.push(DoorSpan2D {
+            door_idx,
+            door_id: d.id,
+            footprint: Footprint2D {
+                outer_ccw: outer,
+                holes_cw: Vec::new(),
+                warning: None,
+            },
+            left_pos,
+            right_pos,
+        });
+    }
+
+    out
+}
+
 pub fn compute_door_jambs_mm(
     obj: &VectorObject,
     grid: &GridConfig,
@@ -3297,4 +3413,168 @@ pub fn sample_closed_loop_evenly(pts: &[Vec2], count: usize) -> Vec<Vec2> {
         out.push(pts[seg].lerp(pts[(seg + 1) % n], t));
     }
     out
+}
+
+fn remap_columns_after_broken_loop(obj: &mut VectorObject, n: usize, deleted_idx: usize) {
+    if n == 0 || obj.columns.is_empty() {
+        return;
+    }
+    obj.columns.retain(|c| c.vertex_idx < n && c.vertex_idx != deleted_idx);
+    for c in &mut obj.columns {
+        c.vertex_idx = (c.vertex_idx + n - deleted_idx - 1) % n;
+    }
+}
+
+fn remap_columns_after_open_delete(obj: &mut VectorObject, deleted_idx: usize) {
+    if obj.columns.is_empty() {
+        return;
+    }
+    obj.columns.retain(|c| c.vertex_idx != deleted_idx);
+    for c in &mut obj.columns {
+        if c.vertex_idx > deleted_idx {
+            c.vertex_idx -= 1;
+        }
+    }
+}
+
+/// Deletes `vertex_idx` from `obj`'s 2D contour.
+///
+/// If the shape is an enclosed/filled loop (`Rectangle`, `Polygon`, closed `StraightPolyline`, or
+/// closed `FreehandSquiggle`), deleting a vertex opens the loop at that vertex into an open
+/// vector chain and resets `fill_mode` to `Hollow` (clearing any floor component), so the user can
+/// reshape and later re-close it by merging lines.
+pub fn delete_object_vertex(obj: &mut VectorObject, vertex_idx: usize) -> Result<String, String> {
+    let name = obj.name.clone();
+    match &mut obj.kind {
+        ShapeKind::Polygon {
+            points,
+            regular_info,
+            ..
+        } => {
+            let pts = if points.len() >= 3 {
+                points.clone()
+            } else if let Some(info) = regular_info {
+                info.compute_points()
+            } else {
+                return Err(format!("'{name}' has fewer than 3 polygon vertices."));
+            };
+            let n = pts.len();
+            if vertex_idx >= n {
+                return Err("Selected vertex is out of range.".into());
+            }
+            if n < 3 {
+                return Err(format!("'{name}' has too few vertices."));
+            }
+            let open_pts: Vec<[f32; 2]> = (1..n).map(|k| pts[(vertex_idx + k) % n]).collect();
+            obj.kind = ShapeKind::StraightPolyline {
+                points: open_pts,
+                closed: false,
+            };
+            obj.fill_mode = FillMode::Hollow;
+            obj.floor = None;
+            remap_columns_after_broken_loop(obj, n, vertex_idx);
+            Ok(format!(
+                "Deleted vertex #{} of '{name}' — broke enclosed region into an open vector.",
+                vertex_idx + 1
+            ))
+        }
+        ShapeKind::Rectangle {
+            min,
+            max,
+            rotation_rad,
+        } => {
+            if vertex_idx >= 4 {
+                return Err("Selected vertex is out of range.".into());
+            }
+            let corners: Vec<[f32; 2]> = rect_corners_grid(*min, *max, *rotation_rad)
+                .into_iter()
+                .map(|p| p.to_array())
+                .collect();
+            let open_pts: Vec<[f32; 2]> = (1..4).map(|k| corners[(vertex_idx + k) % 4]).collect();
+            obj.kind = ShapeKind::StraightPolyline {
+                points: open_pts,
+                closed: false,
+            };
+            obj.fill_mode = FillMode::Hollow;
+            obj.floor = None;
+            remap_columns_after_broken_loop(obj, 4, vertex_idx);
+            Ok(format!(
+                "Deleted corner #{} of '{name}' — broke enclosed region into an open vector.",
+                vertex_idx + 1
+            ))
+        }
+        ShapeKind::StraightPolyline { points, closed } => {
+            let n = points.len();
+            if vertex_idx >= n {
+                return Err("Selected vertex is out of range.".into());
+            }
+            if *closed {
+                if n < 3 {
+                    return Err(format!("'{name}' has fewer than 3 vertices."));
+                }
+                let open_pts: Vec<[f32; 2]> =
+                    (1..n).map(|k| points[(vertex_idx + k) % n]).collect();
+                *points = open_pts;
+                *closed = false;
+                obj.fill_mode = FillMode::Hollow;
+                obj.floor = None;
+                remap_columns_after_broken_loop(obj, n, vertex_idx);
+                Ok(format!(
+                    "Deleted vertex #{} of '{name}' — broke enclosed region into an open vector.",
+                    vertex_idx + 1
+                ))
+            } else {
+                if n <= 2 {
+                    return Err(
+                        "An open vector needs at least 2 vertices; deselect vertex and press Delete to remove the object."
+                            .into(),
+                    );
+                }
+                points.remove(vertex_idx);
+                remap_columns_after_open_delete(obj, vertex_idx);
+                Ok(format!(
+                    "Deleted vertex #{} from vector '{name}'.",
+                    vertex_idx + 1
+                ))
+            }
+        }
+        ShapeKind::FreehandSquiggle { points, closed, .. } => {
+            let n = points.len();
+            if vertex_idx >= n {
+                return Err("Selected vertex is out of range.".into());
+            }
+            if *closed {
+                if n < 3 {
+                    return Err(format!("'{name}' has fewer than 3 vertices."));
+                }
+                let open_pts: Vec<[f32; 2]> =
+                    (1..n).map(|k| points[(vertex_idx + k) % n]).collect();
+                *points = open_pts;
+                *closed = false;
+                obj.fill_mode = FillMode::Hollow;
+                obj.floor = None;
+                remap_columns_after_broken_loop(obj, n, vertex_idx);
+                Ok(format!(
+                    "Deleted vertex #{} of '{name}' — broke enclosed region into an open freehand vector.",
+                    vertex_idx + 1
+                ))
+            } else {
+                if n <= 2 {
+                    return Err(
+                        "An open vector needs at least 2 vertices; deselect vertex and press Delete to remove the object."
+                            .into(),
+                    );
+                }
+                points.remove(vertex_idx);
+                remap_columns_after_open_delete(obj, vertex_idx);
+                Ok(format!(
+                    "Deleted vertex #{} from vector '{name}'.",
+                    vertex_idx + 1
+                ))
+            }
+        }
+        ShapeKind::Circle { .. } => {
+            Err("Circles do not have editable vertices to delete.".into())
+        }
+    }
 }

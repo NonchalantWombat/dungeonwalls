@@ -9,17 +9,21 @@ use crate::canvas_2d::{
 };
 use crate::export_zip::{build_scene_zip, sanitize_filename, StlFormat};
 use crate::geometry_2d::{
-    boolean_enclosed_objects, merge_open_lines, snap_scalar, BooleanOp,
+    boolean_enclosed_objects, delete_object_vertex, merge_open_lines, snap_scalar, BooleanOp,
 };
 use crate::heightmap::{Heightmap, ReferenceImageData};
 use crate::icon::draw_dungeonwalls_icon;
-use crate::mesh_gen::{build_floor_mesh, build_scene_mesh, build_single_object_mesh, WallMesh};
+use crate::mesh_gen::{
+    build_floor_mesh, build_scene_mesh, build_scene_mesh_with_options, build_single_object_mesh,
+    MeshBuildOptions, WallMesh,
+};
 use crate::model::{
     BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DoorFrameStyle,
     DoorSettingsOverride, DrawTool, FillMode, FloorConfig, FloorTexture, GrimeOverride,
-    LadderConfig, PolygonToolMode, PresetTexture, RectRoofStyle, RocksConfig, RoofConfig,
-    RoofTexture, SceneConfig, ShapeKind, StairsConfig, SurfaceReliefOverride, TopParamsOverride,
-    TopStyle, ViewMode, WindowFrameStyle, WindowSettingsOverride, WindowShape, MM_PER_INCH,
+    LadderConfig, PolygonToolMode, PresetTexture, RectRoofStyle, RocksConfig,
+    RoofConfig, RoofTexture, SceneConfig, ShapeKind, StairsConfig, SurfaceReliefOverride,
+    TopParamsOverride, TopStyle, ViewMode, WindowFrameStyle, WindowSettingsOverride, WindowShape,
+    MM_PER_INCH,
 };
 use crate::stl::{to_ascii_stl, to_binary_stl};
 use crate::theme::{ThemePalette, UiTheme, UI_THEME_STORAGE_KEY};
@@ -48,9 +52,9 @@ pub struct DungeonWallsApp {
     active_tool: DrawTool,
     polygon_mode: PolygonToolMode,
     door_width_squares: f32,
+    door_height_pct: f32,
     window_width_squares: f32,
-    window_height_mm: f32,
-    window_sill_mm: f32,
+    window_height_pct: f32,
     column_shape: ColumnShape,
     column_material: ColumnMaterial,
     column_size_mm: f32,
@@ -66,6 +70,7 @@ pub struct DungeonWallsApp {
     canvas_2d: Canvas2DState,
     camera: OrbitCamera,
     wireframe: bool,
+    geometry_only_preview: bool,
 
     custom_heightmap: Option<Heightmap>,
     active_heightmap: Option<Heightmap>,
@@ -139,9 +144,9 @@ impl DungeonWallsApp {
             active_tool: DrawTool::Select,
             polygon_mode: PolygonToolMode::default(),
             door_width_squares: 1.0,
+            door_height_pct: 100.0,
             window_width_squares: 0.75,
-            window_height_mm: 18.0,
-            window_sill_mm: 18.0,
+            window_height_pct: 50.0,
             column_shape: ColumnShape::Cylinder,
             column_material: ColumnMaterial::Stone,
             column_size_mm: 12.0,
@@ -156,6 +161,7 @@ impl DungeonWallsApp {
             canvas_2d: Canvas2DState::default(),
             camera,
             wireframe: false,
+            geometry_only_preview: false,
             custom_heightmap: None,
             active_heightmap,
             heightmap_preview_tex: None,
@@ -258,6 +264,55 @@ impl DungeonWallsApp {
 
     fn can_merge_selected(&self) -> bool {
         self.selected_merge_kind().is_some()
+    }
+
+    fn delete_selected_vertex(&mut self) -> bool {
+        let Some((obj_id, v_idx)) = self.canvas_2d.selected_vertex else {
+            return false;
+        };
+        if self.selected_ids.len() != 1 || self.selected_ids[0] != obj_id {
+            self.canvas_2d.clear_selected_vertex();
+            return false;
+        }
+        let prev = self.scene.clone();
+        let res = self
+            .scene
+            .objects
+            .iter_mut()
+            .find(|o| o.id == obj_id)
+            .map(|obj| delete_object_vertex(obj, v_idx));
+        match res {
+            Some(Ok(msg)) => {
+                self.push_undo(prev);
+                self.canvas_2d.clear_selected_vertex();
+                self.dirty_mesh = true;
+                self.status_message = msg;
+                true
+            }
+            Some(Err(msg)) => {
+                self.status_message = msg;
+                true
+            }
+            None => {
+                self.canvas_2d.clear_selected_vertex();
+                false
+            }
+        }
+    }
+
+    fn select_all_on_active_floor(&mut self) {
+        self.canvas_2d.cancel_draft();
+        let active_floor = self.scene.effective_active_floor();
+        let ids = self.scene.active_floor_object_ids();
+        let count = ids.len();
+        self.selected_ids = ids;
+        self.status_message = if count == 0 {
+            format!("No visible objects on Floor {} to select.", active_floor + 1)
+        } else if self.scene.floors.enabled {
+            format!("Selected all {count} object(s) on Floor {}.", active_floor + 1)
+        } else {
+            format!("Selected all {count} object(s).")
+        };
     }
 
     fn copy_selected_objects(&mut self) {
@@ -613,14 +668,36 @@ impl DungeonWallsApp {
         self.dirty_mesh = true;
     }
 
+    fn preview_mesh_options(&self) -> MeshBuildOptions {
+        MeshBuildOptions {
+            geometry_only: self.geometry_only_preview,
+            respect_floor_visibility: true,
+        }
+    }
+
     fn rebuild_mesh_now(&mut self) {
-        let mesh = build_scene_mesh(&self.scene, self.active_heightmap.as_ref());
+        let mesh = build_scene_mesh_with_options(
+            &self.scene,
+            self.active_heightmap.as_ref(),
+            self.preview_mesh_options(),
+        );
         if let Some(w) = mesh.warnings.first() {
             self.status_message = format!("Note: {w}");
         }
         self.mesh = Arc::new(mesh);
         self.mesh_generation += 1;
         self.dirty_mesh = false;
+    }
+
+    fn build_full_export_scene_mesh(&mut self) -> WallMesh {
+        if self.geometry_only_preview || self.scene.floors.has_hidden_floors() {
+            build_scene_mesh(&self.scene, self.active_heightmap.as_ref())
+        } else {
+            if self.dirty_mesh {
+                self.rebuild_mesh_now();
+            }
+            self.mesh.as_ref().clone()
+        }
     }
 
     fn poll_async_events(&mut self) {
@@ -736,14 +813,12 @@ impl DungeonWallsApp {
     }
 
     fn trigger_export_stl(&mut self, format: StlFormat) {
-        if self.dirty_mesh {
-            self.rebuild_mesh_now();
-        }
+        let export_mesh = self.build_full_export_scene_mesh();
         let stem = "dungeonwalls_scene";
         let default_name = format!("{stem}.stl");
         let bytes = match format {
-            StlFormat::Binary => to_binary_stl(&self.mesh, "DungeonWalls v1.1 Scene (mm)"),
-            StlFormat::Ascii => to_ascii_stl(&self.mesh, stem).into_bytes(),
+            StlFormat::Binary => to_binary_stl(&export_mesh, "DungeonWalls v1.1 Scene (mm)"),
+            StlFormat::Ascii => to_ascii_stl(&export_mesh, stem).into_bytes(),
         };
         let inbox = self.async_inbox.clone();
         spawn_file_save(&default_name, &["stl"], bytes, move |msg| {
@@ -789,8 +864,11 @@ impl DungeonWallsApp {
                 }
             }
         }
-        if self.export_include_combined && self.mesh.triangle_count() > 0 {
-            items.push(("dungeonwalls_combined_scene".into(), self.mesh.as_ref().clone()));
+        if self.export_include_combined {
+            let full_mesh = self.build_full_export_scene_mesh();
+            if full_mesh.triangle_count() > 0 {
+                items.push(("dungeonwalls_combined_scene".into(), full_mesh));
+            }
         }
         let layout_json = if self.export_include_layout_config {
             match serde_json::to_vec_pretty(&self.scene) {
@@ -884,6 +962,8 @@ impl DungeonWallsApp {
                 }
             } else if i.modifiers.command && i.key_pressed(egui::Key::Y) {
                 self.perform_redo();
+            } else if i.modifiers.command && i.key_pressed(egui::Key::A) {
+                self.select_all_on_active_floor();
             } else if wants_copy && !self.selected_ids.is_empty() {
                 self.copy_selected_objects();
             } else if wants_paste && !self.clipboard_objects.is_empty() {
@@ -902,6 +982,9 @@ impl DungeonWallsApp {
                         };
                     } else if had_draft {
                         self.status_message = "Cancelled action.".into();
+                    } else if self.canvas_2d.selected_vertex.is_some() {
+                        self.canvas_2d.clear_selected_vertex();
+                        self.status_message = "Deselected vertex.".into();
                     }
                 } else if i.key_pressed(egui::Key::V) {
                     self.active_tool = DrawTool::Select;
@@ -947,7 +1030,9 @@ impl DungeonWallsApp {
                 } else if (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
                     && self.view_mode.shows_2d()
                 {
-                    if !self.selected_ids.is_empty() {
+                    if self.delete_selected_vertex() {
+                        // Deleted selected 2D vertex (breaking enclosed shape into open vector if applicable)
+                    } else if !self.selected_ids.is_empty() {
                         self.push_undo(self.scene.clone());
                         let del_count = self.selected_ids.len();
                         self.scene
@@ -975,10 +1060,10 @@ impl DungeonWallsApp {
             self.active_tool,
             self.polygon_mode,
             self.door_width_squares,
+            self.door_height_pct,
             WindowToolParams {
                 width_squares: self.window_width_squares,
-                height_mm: self.window_height_mm,
-                sill_height_mm: self.window_sill_mm,
+                height_pct: self.window_height_pct,
             },
             ColumnToolParams {
                 shape: self.column_shape,
@@ -1050,7 +1135,7 @@ impl DungeonWallsApp {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.01 {
                 self.camera.distance =
-                    (self.camera.distance * (1.0 - scroll * 0.002)).clamp(30.0, 2200.0);
+                    (self.camera.distance * (1.0 - scroll * 0.002)).clamp(30.0, 6500.0);
             }
         }
         let active_floor = self.scene.effective_active_floor();
@@ -1303,6 +1388,16 @@ impl eframe::App for DungeonWallsApp {
                                 "({:.1} mm)",
                                 self.door_width_squares * self.scene.grid.square_size_mm()
                             ));
+                            ui.label("Height:");
+                            ui.add(
+                                egui::Slider::new(&mut self.door_height_pct, 20.0..=100.0)
+                                    .step_by(1.0)
+                                    .max_decimals(0)
+                                    .suffix("%"),
+                            )
+                            .on_hover_text(
+                                "Door opening height (% of wall height), locked to the floor",
+                            );
                             ui.label("Frame:");
                             egui::ComboBox::from_id_salt("toolbar_door_frame")
                                 .width(115.0)
@@ -1346,17 +1441,13 @@ impl eframe::App for DungeonWallsApp {
                             );
                             ui.label("Height:");
                             ui.add(
-                                egui::DragValue::new(&mut self.window_height_mm)
-                                    .range(4.0..=60.0)
-                                    .speed(0.5)
-                                    .suffix(" mm"),
-                            );
-                            ui.label("Sill:");
-                            ui.add(
-                                egui::DragValue::new(&mut self.window_sill_mm)
-                                    .range(2.0..=60.0)
-                                    .speed(0.5)
-                                    .suffix(" mm"),
+                                egui::Slider::new(&mut self.window_height_pct, 20.0..=100.0)
+                                    .step_by(1.0)
+                                    .max_decimals(0)
+                                    .suffix("%"),
+                            )
+                            .on_hover_text(
+                                "Scales window height (20–100% of available vertical space), centered at the vertical midpoint of the face",
                             );
                             ui.label("Frame:");
                             egui::ComboBox::from_id_salt("toolbar_window_frame")
@@ -1612,28 +1703,63 @@ impl eframe::App for DungeonWallsApp {
                         }
                         if self.view_mode.shows_3d() {
                             ui.checkbox(&mut self.wireframe, "Wireframe");
+                            if ui
+                                .checkbox(&mut self.geometry_only_preview, "No Textures (Fast)")
+                                .on_hover_text(
+                                    "Disable surface textures, grime, floor grooves, and fine roof/rock tessellation in 3D preview for higher framerate (STL/ZIP exports keep full textures).",
+                                )
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
+                                self.status_message = if self.geometry_only_preview {
+                                    "Fast geometry-only 3D preview enabled (textures skipped in viewport; exports keep full detail).".into()
+                                } else {
+                                    "Restored full textured 3D preview.".into()
+                                };
+                            }
                         }
                         if self.scene.floors.enabled {
                             ui.separator();
                             let active_f = self.scene.effective_active_floor();
                             ui.label("Floor:");
                             for f in 0..self.scene.floors.count.max(1) {
-                                if ui
-                                    .selectable_label(active_f == f, format!("F{}", f + 1))
-                                    .on_hover_text(format!(
+                                let f_vis = self.scene.floors.is_floor_visible(f);
+                                let f_lbl = if f_vis {
+                                    egui::RichText::new(format!("F{}", f + 1))
+                                } else {
+                                    egui::RichText::new(format!("F{}", f + 1))
+                                        .color(egui::Color32::from_gray(120))
+                                };
+                                let f_tip = if f_vis {
+                                    format!(
                                         "Switch to Floor {} (Z = {:.1} mm)",
                                         f + 1,
                                         self.scene.floor_base_z_mm(f)
-                                    ))
+                                    )
+                                } else {
+                                    format!(
+                                        "Floor {} view is currently hidden (click to switch to and show Floor {}, Z = {:.1} mm)",
+                                        f + 1,
+                                        f + 1,
+                                        self.scene.floor_base_z_mm(f)
+                                    )
+                                };
+                                if ui
+                                    .selectable_label(active_f == f, f_lbl)
+                                    .on_hover_text(f_tip)
                                     .clicked()
                                 {
                                     self.scene.floors.active_floor = f;
+                                    if !self.scene.floors.is_floor_visible(f) {
+                                        self.scene.floors.set_floor_visible(f, true);
+                                        self.dirty_mesh = true;
+                                    }
                                     self.grid_generation += 1;
                                     self.camera.target.z =
                                         self.scene.floor_base_z_mm(f) + self.scene.wall.height_mm * 0.35;
                                 }
                             }
-                            if self.scene.floors.count < 6
+                            if self.scene.floors.count < crate::model::MAX_FLOORS
                                 && ui
                                     .small_button("+")
                                     .on_hover_text("Add another upper floor")
@@ -1902,7 +2028,10 @@ impl eframe::App for DungeonWallsApp {
                             ui.label("Grid Width (squares)");
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut self.scene.grid.width_squares, 1.0..=30.0)
+                                    egui::Slider::new(
+                                        &mut self.scene.grid.width_squares,
+                                        1.0..=crate::model::MAX_GRID_SQUARES,
+                                    )
                                         .step_by(0.25)
                                         .max_decimals(2)
                                         .suffix(" sq"),
@@ -1916,7 +2045,10 @@ impl eframe::App for DungeonWallsApp {
                             ui.label("Grid Height (squares)");
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut self.scene.grid.height_squares, 1.0..=30.0)
+                                    egui::Slider::new(
+                                        &mut self.scene.grid.height_squares,
+                                        1.0..=crate::model::MAX_GRID_SQUARES,
+                                    )
                                         .step_by(0.25)
                                         .max_decimals(2)
                                         .suffix(" sq"),
@@ -2027,12 +2159,16 @@ impl eframe::App for DungeonWallsApp {
                                             .clicked()
                                         {
                                             self.scene.floors.active_floor = f;
+                                            if !self.scene.floors.is_floor_visible(f) {
+                                                self.scene.floors.set_floor_visible(f, true);
+                                                self.dirty_mesh = true;
+                                            }
                                             self.grid_generation += 1;
                                             self.camera.target.z = self.scene.floor_base_z_mm(f)
                                                 + self.scene.wall.height_mm * 0.35;
                                         }
                                     }
-                                    if self.scene.floors.count < 6
+                                    if self.scene.floors.count < crate::model::MAX_FLOORS
                                         && ui
                                             .small_button("+ Add")
                                             .on_hover_text("Add another story")
@@ -2042,6 +2178,7 @@ impl eframe::App for DungeonWallsApp {
                                         self.scene.floors.count += 1;
                                         let nf = self.scene.floors.count - 1;
                                         self.scene.floors.active_floor = nf;
+                                        self.scene.floors.set_floor_visible(nf, true);
                                         self.grid_generation += 1;
                                         self.dirty_mesh = true;
                                         self.camera.target.z = self.scene.floor_base_z_mm(nf)
@@ -2055,12 +2192,15 @@ impl eframe::App for DungeonWallsApp {
                                     {
                                         self.push_undo(self.scene.clone());
                                         self.scene.floors.count -= 1;
+                                        let cnt = self.scene.floors.count;
+                                        self.scene.floors.hidden_floors.retain(|&fl| fl < cnt);
                                         if self.scene.floors.active_floor >= self.scene.floors.count
                                         {
                                             self.scene.floors.active_floor =
                                                 self.scene.floors.count - 1;
                                         }
                                         let af2 = self.scene.effective_active_floor();
+                                        self.scene.floors.set_floor_visible(af2, true);
                                         self.grid_generation += 1;
                                         self.dirty_mesh = true;
                                         self.camera.target.z = self.scene.floor_base_z_mm(af2)
@@ -2074,6 +2214,51 @@ impl eframe::App for DungeonWallsApp {
                                     self.scene.floor_base_z_mm(cur_f),
                                     self.scene.wall.height_mm
                                 ));
+
+                                ui.add_space(4.0);
+                                ui.label("Floor View Toggles (2D & 3D):");
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button("Active Only")
+                                        .on_hover_text("Disable rendering of all other floors (including underlying floors) in 2D and 3D")
+                                        .clicked()
+                                    {
+                                        self.scene.floors.show_only_floor(cur_f);
+                                        self.dirty_mesh = true;
+                                        self.grid_generation += 1;
+                                        self.status_message = format!(
+                                            "Showing only Floor {} in 2D & 3D views (exports still include all active floors).",
+                                            cur_f + 1
+                                        );
+                                    }
+                                    if ui
+                                        .small_button("Show All")
+                                        .on_hover_text("Re-enable rendering for all floors")
+                                        .clicked()
+                                    {
+                                        self.scene.floors.show_all_floors();
+                                        self.dirty_mesh = true;
+                                        self.grid_generation += 1;
+                                        self.status_message = "All floors visible in 2D & 3D views.".into();
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    for f in 0..self.scene.floors.count.max(1) {
+                                        let mut vis = self.scene.floors.is_floor_visible(f);
+                                        if ui
+                                            .checkbox(&mut vis, format!("F{}", f + 1))
+                                            .on_hover_text(format!(
+                                                "Toggle Floor {} rendering in 2D Blueprint and 3D Viewport",
+                                                f + 1
+                                            ))
+                                            .changed()
+                                        {
+                                            self.scene.floors.set_floor_visible(f, vis);
+                                            self.dirty_mesh = true;
+                                            self.grid_generation += 1;
+                                        }
+                                    }
+                                });
 
                                 ui.add_space(4.0);
                                 ui.label("Lower Floor Opacity (Underlay)");
@@ -2844,7 +3029,7 @@ impl eframe::App for DungeonWallsApp {
                                 ui.add(
                                     egui::Slider::new(
                                         &mut self.scene.reference_image.width_squares,
-                                        0.5..=48.0,
+                                        0.5..=96.0,
                                     )
                                     .step_by(0.05)
                                     .suffix(" sq"),
@@ -2852,13 +3037,13 @@ impl eframe::App for DungeonWallsApp {
 
                                 ui.label("Offset X (squares)");
                                 ui.add(
-                                    egui::Slider::new(&mut self.scene.reference_image.offset_x, -12.0..=12.0)
+                                    egui::Slider::new(&mut self.scene.reference_image.offset_x, -30.0..=30.0)
                                         .step_by(0.05)
                                         .suffix(" sq"),
                                 );
                                 ui.label("Offset Y (squares)");
                                 ui.add(
-                                    egui::Slider::new(&mut self.scene.reference_image.offset_y, -12.0..=12.0)
+                                    egui::Slider::new(&mut self.scene.reference_image.offset_y, -30.0..=30.0)
                                         .step_by(0.05)
                                         .suffix(" sq"),
                                 );
@@ -3025,8 +3210,19 @@ impl eframe::App for DungeonWallsApp {
                                     } else {
                                         format!("[{}]", obj.kind.type_tag())
                                     };
+                                    let floor_hidden =
+                                        multi_floor && !self.scene.floors.is_floor_visible(obj.floor_level);
                                     let label = if multi_floor {
-                                        format!("F{} · {}  {}", obj.floor_level + 1, obj.name, badge)
+                                        if floor_hidden {
+                                            format!(
+                                                "F{} (hidden) · {}  {}",
+                                                obj.floor_level + 1,
+                                                obj.name,
+                                                badge
+                                            )
+                                        } else {
+                                            format!("F{} · {}  {}", obj.floor_level + 1, obj.name, badge)
+                                        }
                                     } else {
                                         format!("{}  {}", obj.name, badge)
                                     };
@@ -3034,7 +3230,8 @@ impl eframe::App for DungeonWallsApp {
                                         egui::RichText::new(label)
                                             .color(egui::Color32::from_gray(115))
                                             .strikethrough()
-                                    } else if multi_floor && obj.floor_level != cur_active_floor
+                                    } else if floor_hidden
+                                        || (multi_floor && obj.floor_level != cur_active_floor)
                                     {
                                         egui::RichText::new(label)
                                             .color(egui::Color32::from_gray(145))
@@ -3074,6 +3271,10 @@ impl eframe::App for DungeonWallsApp {
                             }
                             if let Some(nf) = switch_to_floor {
                                 self.scene.floors.active_floor = nf;
+                                if !self.scene.floors.is_floor_visible(nf) {
+                                    self.scene.floors.set_floor_visible(nf, true);
+                                    self.dirty_mesh = true;
+                                }
                                 self.grid_generation += 1;
                                 self.camera.target.z =
                                     self.scene.floor_base_z_mm(nf) + self.scene.wall.height_mm * 0.35;
@@ -3081,7 +3282,7 @@ impl eframe::App for DungeonWallsApp {
                         });
                 });
 
-                ui.small("Click in 2D or 3D to select; Shift/Ctrl+Click to multi-select; Ctrl+C/V to copy.");
+                ui.small("Click in 2D or 3D to select; Shift/Ctrl+Click to multi-select; Ctrl+A select all; Ctrl+C/V to copy.");
                 if self.selected_ids.len() >= 2 {
                     let merge_kind = self.selected_merge_kind();
                     match merge_kind {
@@ -3226,6 +3427,20 @@ impl eframe::App for DungeonWallsApp {
                     .scene
                     .connector_target_height_mm(&self.scene.objects[idx]);
                 let pin_top_eligible = self.scene.objects[idx].pin_holes_top_eligible(&self.scene);
+                let obj_eff_h = self.scene.objects[idx].effective_height_mm(&self.scene);
+                let obj_is_roof = self.scene.objects[idx].is_roof();
+                let win_eff_avail_h = if obj_is_roof {
+                    let o = &self.scene.objects[idx];
+                    (o.roof.eave_height_mm + o.roof.roof_height_mm * 0.7).max(4.0)
+                } else {
+                    (obj_eff_h - 3.0).max(2.0)
+                };
+                let active_sel_vertex = self
+                    .canvas_2d
+                    .selected_vertex
+                    .filter(|&(oid, _)| oid == sel_id)
+                    .map(|(_, vi)| vi);
+                let mut delete_vertex_clicked = false;
 
                 egui::ScrollArea::vertical()
                     .id_salt("inspector_scroll")
@@ -3242,8 +3457,21 @@ impl eframe::App for DungeonWallsApp {
                             }
                         });
                         ui.small(format!("Type: {}", obj.kind.type_tag()));
-                        if floors_enabled {
+                        if let Some(vi) = active_sel_vertex {
                             ui.horizontal(|ui| {
+                                if ui
+                                    .button(format!("Delete Vertex #{} (Del)", vi + 1))
+                                    .on_hover_text(
+                                        "Remove the selected vertex. On a closed/filled shape, this opens it into a vector wall that you can reshape and re-close later.",
+                                    )
+                                    .clicked()
+                                {
+                                    delete_vertex_clicked = true;
+                                }
+                            });
+                        }
+                        if floors_enabled {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Floor:");
                                 for f in 0..floor_count {
                                     if ui
@@ -3797,7 +4025,7 @@ impl eframe::App for DungeonWallsApp {
                                                         egui::DragValue::new(
                                                             &mut obj.roof.roof_height_mm,
                                                         )
-                                                        .range(4.0..=90.0)
+                                                        .range(4.0..=crate::model::MAX_ROOF_HEIGHT_MM)
                                                         .speed(0.5)
                                                         .suffix(" mm"),
                                                     )
@@ -3811,7 +4039,7 @@ impl eframe::App for DungeonWallsApp {
                                                         egui::DragValue::new(
                                                             &mut obj.roof.eave_height_mm,
                                                         )
-                                                        .range(0.8..=60.0)
+                                                        .range(0.8..=crate::model::MAX_ROOF_EAVE_HEIGHT_MM)
                                                         .speed(0.5)
                                                         .suffix(" mm"),
                                                     )
@@ -4828,10 +5056,15 @@ impl eframe::App for DungeonWallsApp {
                                                             .strong(),
                                                         );
                                                         ui.small(format!(
-                                                            "{:.2}\" · {:.1} mm",
+                                                            "{:.2}\" · {:.0}% ({:.1} mm)",
                                                             door.width_squares * sq_in,
-                                                            door.width_squares * sq_mm
+                                                            door.height_pct,
+                                                            crate::mesh_gen::door_opening_top_z(
+                                                                door.height_pct,
+                                                                obj_eff_h
+                                                            ),
                                                         ));
+                                                        let _ = sq_mm;
                                                         ui.with_layout(
                                                             egui::Layout::right_to_left(
                                                                 egui::Align::Center,
@@ -4884,6 +5117,26 @@ impl eframe::App for DungeonWallsApp {
                                                                 obj_changed = true;
                                                             }
                                                         });
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Height:");
+                                                        if ui
+                                                            .add(
+                                                                egui::Slider::new(
+                                                                    &mut door.height_pct,
+                                                                    20.0..=100.0,
+                                                                )
+                                                                .step_by(1.0)
+                                                                .max_decimals(0)
+                                                                .suffix("%"),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Door opening height (20–100% of wall height), locked to the floor",
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            obj_changed = true;
+                                                        }
+                                                    });
                                                     if !global_ov.doors {
                                                         let frame_lbl = match door.custom_frame {
                                                             None => format!(
@@ -5108,10 +5361,25 @@ impl eframe::App for DungeonWallsApp {
                                                             ))
                                                             .strong(),
                                                         );
+                                                        let disp_pct = win.height_pct.unwrap_or_else(|| {
+                                                            (win.height_mm / win_eff_avail_h * 100.0)
+                                                                .clamp(20.0, 100.0)
+                                                        });
+                                                        let (disp_sz, disp_hz) =
+                                                            crate::mesh_gen::window_vertical_bounds_for_window(
+                                                                win,
+                                                                obj_eff_h,
+                                                            );
+                                                        let disp_h_mm = if obj_is_roof {
+                                                            win_eff_avail_h * (disp_pct / 100.0)
+                                                        } else {
+                                                            (disp_hz - disp_sz).max(2.0)
+                                                        };
                                                         ui.small(format!(
-                                                            "{:.2}\" × {:.0} mm",
+                                                            "{:.2}\" · {:.0}% ({:.1} mm)",
                                                             win.width_squares * sq_in,
-                                                            win.height_mm
+                                                            disp_pct,
+                                                            disp_h_mm
                                                         ));
                                                         ui.with_layout(
                                                             egui::Layout::right_to_left(
@@ -5164,36 +5432,32 @@ impl eframe::App for DungeonWallsApp {
                                                                     .clamp(0.0, 1.0);
                                                                 obj_changed = true;
                                                             }
-                                                            ui.end_row();
-                                                            ui.label("Height:");
-                                                            if ui
-                                                                .add(
-                                                                    egui::DragValue::new(
-                                                                        &mut win.height_mm,
-                                                                    )
-                                                                    .range(4.0..=60.0)
-                                                                    .speed(0.5)
-                                                                    .suffix(" mm"),
-                                                                )
-                                                                .changed()
-                                                            {
-                                                                obj_changed = true;
-                                                            }
-                                                            ui.label("Sill:");
-                                                            if ui
-                                                                .add(
-                                                                    egui::DragValue::new(
-                                                                        &mut win.sill_height_mm,
-                                                                    )
-                                                                    .range(2.0..=60.0)
-                                                                    .speed(0.5)
-                                                                    .suffix(" mm"),
-                                                                )
-                                                                .changed()
-                                                            {
-                                                                obj_changed = true;
-                                                            }
                                                         });
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Height:");
+                                                        let mut h_pct = win.height_pct.unwrap_or_else(|| {
+                                                            (win.height_mm / win_eff_avail_h * 100.0)
+                                                                .clamp(20.0, 100.0)
+                                                        });
+                                                        if ui
+                                                            .add(
+                                                                egui::Slider::new(
+                                                                    &mut h_pct,
+                                                                    20.0..=100.0,
+                                                                )
+                                                                .step_by(1.0)
+                                                                .max_decimals(0)
+                                                                .suffix("%"),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Window height (20–100% of available vertical space), centered at face midpoint",
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            win.height_pct = Some(h_pct.clamp(20.0, 100.0));
+                                                            obj_changed = true;
+                                                        }
+                                                    });
                                                     if !global_ov.windows {
                                                         let wframe_lbl = match win.custom_frame {
                                                             None => format!(
@@ -5604,7 +5868,9 @@ impl eframe::App for DungeonWallsApp {
                         }
                     });
 
-                if obj_changed {
+                if delete_vertex_clicked {
+                    self.delete_selected_vertex();
+                } else if obj_changed {
                     self.dirty_mesh = true;
                 }
             });

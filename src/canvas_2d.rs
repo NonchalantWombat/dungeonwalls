@@ -26,8 +26,7 @@ use crate::theme::UiTheme;
 #[derive(Debug, Clone, Copy)]
 pub struct WindowToolParams {
     pub width_squares: f32,
-    pub height_mm: f32,
-    pub sill_height_mm: f32,
+    pub height_pct: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -89,6 +88,7 @@ enum DragOperation {
     },
     ResizeRectCorner {
         obj_id: u64,
+        corner_idx: usize,
         opp_corner: Vec2,
         undo_pushed: bool,
     },
@@ -127,6 +127,8 @@ pub struct Canvas2DState {
     /// Pixels per grid square
     pub px_per_sq: f32,
     pub initialized_fit: bool,
+    /// Currently selected 2D vertex handle `(object_id, vertex_idx)` for targeted editing/deletion.
+    pub selected_vertex: Option<(u64, usize)>,
     draft: ActiveDraft,
     drag_op: Option<DragOperation>,
 }
@@ -137,6 +139,7 @@ impl Default for Canvas2DState {
             center_grid: Vec2::new(4.0, 4.0),
             px_per_sq: 64.0,
             initialized_fit: false,
+            selected_vertex: None,
             draft: ActiveDraft::None,
             drag_op: None,
         }
@@ -151,13 +154,17 @@ impl Canvas2DState {
         let pad = 72.0_f32;
         let zx = (rect.width() - pad).max(120.0) / gw;
         let zy = (rect.height() - pad).max(120.0) / gh;
-        self.px_per_sq = zx.min(zy).clamp(18.0, 220.0);
+        self.px_per_sq = zx.min(zy).clamp(6.0, 220.0);
         self.initialized_fit = true;
     }
 
     pub fn cancel_draft(&mut self) {
         self.draft = ActiveDraft::None;
         self.drag_op = None;
+    }
+
+    pub fn clear_selected_vertex(&mut self) {
+        self.selected_vertex = None;
     }
 
     pub fn has_active_draft(&self) -> bool {
@@ -188,6 +195,7 @@ impl Canvas2DState {
         tool: DrawTool,
         polygon_mode: PolygonToolMode,
         door_width_squares: f32,
+        door_height_pct: f32,
         window_params: WindowToolParams,
         column_params: ColumnToolParams,
         pin_hole_params: PinHoleToolParams,
@@ -205,6 +213,13 @@ impl Canvas2DState {
         }
 
         let mut action = Canvas2DAction::None;
+        if selected_ids.len() != 1
+            || self
+                .selected_vertex
+                .is_some_and(|(oid, _)| oid != selected_ids[0])
+        {
+            self.selected_vertex = None;
+        }
 
         // Zoom around mouse cursor
         if response.hovered() {
@@ -213,7 +228,7 @@ impl Canvas2DState {
                 let hover_pos = ui.input(|i| i.pointer.hover_pos()).unwrap_or(rect.center());
                 let before_grid = self.screen_to_grid(hover_pos, rect);
                 let factor = (1.0 + scroll * 0.0022).clamp(0.75, 1.35);
-                self.px_per_sq = (self.px_per_sq * factor).clamp(16.0, 260.0);
+                self.px_per_sq = (self.px_per_sq * factor).clamp(6.0, 260.0);
                 let after_grid = self.screen_to_grid(hover_pos, rect);
                 self.center_grid += before_grid - after_grid;
             }
@@ -363,6 +378,7 @@ impl Canvas2DState {
                         p_screen,
                         w_raw,
                         door_width_squares,
+                        door_height_pct,
                         scene,
                         selected_ids,
                         undo_snapshot_cb,
@@ -470,6 +486,13 @@ impl Canvas2DState {
         undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
     ) -> Canvas2DAction {
         let mut action = Canvas2DAction::None;
+        if selected_ids.len() != 1
+            || self
+                .selected_vertex
+                .is_some_and(|(oid, _)| oid != selected_ids[0])
+        {
+            self.selected_vertex = None;
+        }
         let shift_or_ctrl = ui.input(|i| i.modifiers.shift || i.modifiers.command);
 
         if response.drag_started_by(egui::PointerButton::Primary) || response.clicked() {
@@ -486,16 +509,38 @@ impl Canvas2DState {
                 if let Some(obj) = scene.objects.iter().find(|o| {
                     o.id == sel_id
                         && scene.is_object_active_in_scene(o)
+                        && scene.is_floor_view_visible(o.floor_level)
                         && o.floor_level == active_floor
                 }) {
                     if let Some(op) = self.find_handle_hit(obj, press_pos, press_world, rect) {
-                        self.drag_op = Some(op);
+                        self.selected_vertex = match &op {
+                            DragOperation::MoveVertex {
+                                obj_id,
+                                vertex_idx,
+                                ..
+                            } => Some((*obj_id, *vertex_idx)),
+                            DragOperation::ResizeRectCorner {
+                                obj_id,
+                                corner_idx,
+                                ..
+                            } => Some((*obj_id, *corner_idx)),
+                            _ => None,
+                        };
+                        if response.drag_started_by(egui::PointerButton::Primary) {
+                            self.drag_op = Some(op);
+                        } else if let Some((_, vi)) = self.selected_vertex {
+                            action = Canvas2DAction::Status(format!(
+                                "Selected vertex #{} — drag to move, or press Delete/Backspace to remove it.",
+                                vi + 1
+                            ));
+                        }
                         started_handle = true;
                     }
                 }
             }
 
             if !started_handle {
+                self.selected_vertex = None;
                 let tol = (12.0 / self.px_per_sq).max(0.18);
                 let hit_id = scene
                     .objects
@@ -503,6 +548,7 @@ impl Canvas2DState {
                     .rev()
                     .find(|o| {
                         scene.is_object_active_in_scene(o)
+                            && scene.is_floor_view_visible(o.floor_level)
                             && o.floor_level == active_floor
                             && hit_test_object(press_world, o, tol)
                     })
@@ -711,6 +757,7 @@ impl Canvas2DState {
                         obj_id,
                         opp_corner,
                         undo_pushed,
+                        ..
                     } => {
                         let new_bounds = scene
                             .objects
@@ -871,7 +918,10 @@ impl Canvas2DState {
                 }
                 let active_floor = scene.effective_active_floor();
                 for obj in &scene.objects {
-                    if !scene.is_object_active_in_scene(obj) || obj.floor_level != active_floor {
+                    if !scene.is_object_active_in_scene(obj)
+                        || !scene.is_floor_view_visible(obj.floor_level)
+                        || obj.floor_level != active_floor
+                    {
                         continue;
                     }
                     if let Some((bmin, bmax)) = object_bounds_grid(obj) {
@@ -1059,6 +1109,7 @@ impl Canvas2DState {
                     if self.grid_to_screen(c, rect).distance(p_screen) <= hit_r {
                         return Some(DragOperation::ResizeRectCorner {
                             obj_id: obj.id,
+                            corner_idx: i,
                             opp_corner: corners[(i + 2) % 4],
                             undo_pushed: false,
                         });
@@ -1559,6 +1610,7 @@ impl Canvas2DState {
                 obj.supports_doors()
             };
             if !scene.is_object_active_in_scene(obj)
+                || !scene.is_floor_view_visible(obj.floor_level)
                 || obj.floor_level != active_floor
                 || !supported
             {
@@ -1599,6 +1651,7 @@ impl Canvas2DState {
         p_screen: Pos2,
         w_raw: Vec2,
         door_width_squares: f32,
+        door_height_pct: f32,
         scene: &mut SceneConfig,
         selected_ids: &mut Vec<u64>,
         undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
@@ -1609,6 +1662,7 @@ impl Canvas2DState {
             let mut best_px = f32::MAX;
             for (oi, obj) in scene.objects.iter().enumerate().rev() {
                 if !scene.is_object_active_in_scene(obj)
+                    || !scene.is_floor_view_visible(obj.floor_level)
                     || obj.floor_level != active_floor
                     || !obj.supports_doors()
                     || obj.doors.is_empty()
@@ -1642,10 +1696,11 @@ impl Canvas2DState {
                 let door_id = scene.alloc_id();
                 let obj_id = scene.objects[idx].id;
                 let obj_name = scene.objects[idx].name.clone();
-                scene.objects[idx].doors.push(WallDoor::new(
+                scene.objects[idx].doors.push(WallDoor::new_with_height_pct(
                     door_id,
                     t,
                     door_width_squares.clamp(0.25, 4.0),
+                    door_height_pct.clamp(20.0, 100.0),
                 ));
                 *selected_ids = vec![obj_id];
                 return Canvas2DAction::SceneModified {
@@ -1659,6 +1714,7 @@ impl Canvas2DState {
                 let tol_hit = (12.0 / self.px_per_sq).max(0.18);
                 if scene.objects.iter().any(|o| {
                     scene.is_object_active_in_scene(o)
+                        && scene.is_floor_view_visible(o.floor_level)
                         && o.floor_level == active_floor
                         && !o.supports_doors()
                         && hit_test_object(w_raw, o, tol_hit)
@@ -1691,6 +1747,7 @@ impl Canvas2DState {
             let mut best_px = f32::MAX;
             for (oi, obj) in scene.objects.iter().enumerate().rev() {
                 if !scene.is_object_active_in_scene(obj)
+                    || !scene.is_floor_view_visible(obj.floor_level)
                     || obj.floor_level != active_floor
                     || !obj.supports_windows()
                     || obj.windows.is_empty()
@@ -1725,37 +1782,20 @@ impl Canvas2DState {
                 let obj_id = scene.objects[idx].id;
                 let obj_name = scene.objects[idx].name.clone();
                 let is_roof = scene.objects[idx].is_roof();
-                let (win_h, win_sill) = if is_roof {
-                    let eave = scene.objects[idx].roof.eave_height_mm.max(0.8);
-                    let roof_h = scene.objects[idx].roof.roof_height_mm.clamp(2.0, 120.0);
-                    let total_h = eave + roof_h;
-                    let sill = params
-                        .sill_height_mm
-                        .min((eave + roof_h * 0.22).max(2.0))
-                        .clamp(2.0, 60.0);
-                    let max_h = (total_h - sill - 5.0).max(4.0);
-                    let h = params.height_mm.min(max_h).clamp(4.0, 60.0);
-                    (h, sill)
-                } else {
-                    (
-                        params.height_mm.clamp(4.0, 60.0),
-                        params.sill_height_mm.clamp(2.0, 60.0),
-                    )
-                };
-                scene.objects[idx].windows.push(WallWindow::new(
+                scene.objects[idx].windows.push(WallWindow::new_with_height_pct(
                     win_id,
                     t,
                     params.width_squares.clamp(0.25, 4.0),
-                    win_h,
-                    win_sill,
+                    params.height_pct.clamp(20.0, 100.0),
                 ));
                 *selected_ids = vec![obj_id];
                 let kind_word = if is_roof { "dormer window" } else { "window" };
                 return Canvas2DAction::SceneModified {
                     status: Some(format!(
-                        "Added {:.2}\" {} to '{}'.",
+                        "Added {:.2}\" {} ({:.0}% height) to '{}'.",
                         params.width_squares * scene.grid.square_size_in,
                         kind_word,
+                        params.height_pct.clamp(20.0, 100.0),
                         obj_name
                     )),
                 };
@@ -1763,6 +1803,7 @@ impl Canvas2DState {
                 let tol_hit = (12.0 / self.px_per_sq).max(0.18);
                 if scene.objects.iter().any(|o| {
                     scene.is_object_active_in_scene(o)
+                        && scene.is_floor_view_visible(o.floor_level)
                         && o.floor_level == active_floor
                         && !o.supports_windows()
                         && hit_test_object(w_raw, o, tol_hit)
@@ -1788,6 +1829,7 @@ impl Canvas2DState {
         let mut best: Option<(f32, usize, usize, Vec2, Vec2)> = None;
         for (oi, obj) in scene.objects.iter().enumerate().rev() {
             if !scene.is_object_active_in_scene(obj)
+                || !scene.is_floor_view_visible(obj.floor_level)
                 || obj.floor_level != active_floor
                 || !obj.supports_columns()
             {
@@ -1821,6 +1863,7 @@ impl Canvas2DState {
             let mut best_px = f32::MAX;
             for (oi, obj) in scene.objects.iter().enumerate().rev() {
                 if !scene.is_object_active_in_scene(obj)
+                    || !scene.is_floor_view_visible(obj.floor_level)
                     || obj.floor_level != active_floor
                     || obj.columns.is_empty()
                 {
@@ -1907,6 +1950,7 @@ impl Canvas2DState {
         let mut best: Option<(usize, f32, Vec2, bool, f32)> = None;
         for (idx, obj) in scene.objects.iter().enumerate().rev() {
             if !scene.is_object_active_in_scene(obj)
+                || !scene.is_floor_view_visible(obj.floor_level)
                 || obj.floor_level != active_floor
                 || !obj.supports_pin_holes()
             {
@@ -1959,6 +2003,7 @@ impl Canvas2DState {
             let mut best_px = f32::MAX;
             for (oi, obj) in scene.objects.iter().enumerate().rev() {
                 if !scene.is_object_active_in_scene(obj)
+                    || !scene.is_floor_view_visible(obj.floor_level)
                     || obj.floor_level != active_floor
                     || !obj.supports_pin_holes()
                     || obj.pin_holes.is_empty()
@@ -2040,6 +2085,7 @@ impl Canvas2DState {
                 let tol_hit = (12.0 / self.px_per_sq).max(0.18);
                 if scene.objects.iter().any(|o| {
                     scene.is_object_active_in_scene(o)
+                        && scene.is_floor_view_visible(o.floor_level)
                         && o.floor_level == active_floor
                         && !o.supports_pin_holes()
                         && hit_test_object(w_raw, o, tol_hit)
@@ -2141,7 +2187,17 @@ impl Canvas2DState {
         // Axis labels (inches)
         let label_col = pal.axis_label;
         let sq_in = scene.grid.square_size_in;
+        let label_step: i32 = if self.px_per_sq < 11.0 {
+            5
+        } else if self.px_per_sq < 22.0 {
+            2
+        } else {
+            1
+        };
         for ix in 0..=(gw.floor().max(0.0) as i32) {
+            if ix % label_step != 0 {
+                continue;
+            }
             let p = self.grid_to_screen(Vec2::new(ix as f32, 0.0), rect);
             painter.text(
                 p + EguiVec2::new(0.0, 6.0),
@@ -2152,6 +2208,9 @@ impl Canvas2DState {
             );
         }
         for iy in 0..=(gh.floor().max(0.0) as i32) {
+            if iy % label_step != 0 {
+                continue;
+            }
             let p = self.grid_to_screen(Vec2::new(0.0, iy as f32), rect);
             painter.text(
                 p + EguiVec2::new(-6.0, 0.0),
@@ -2180,7 +2239,10 @@ impl Canvas2DState {
         // Pass 1: Translucent underlay for floor(s) below the active floor
         if active_floor > 0 {
             for obj in &scene.objects {
-                if !scene.is_object_active_in_scene(obj) || obj.floor_level >= active_floor {
+                if !scene.is_object_active_in_scene(obj)
+                    || !scene.is_floor_view_visible(obj.floor_level)
+                    || obj.floor_level >= active_floor
+                {
                     continue;
                 }
                 let mut alpha = scene.floors.lower_floor_opacity.clamp(0.05, 0.90);
@@ -2384,7 +2446,10 @@ impl Canvas2DState {
 
         // Pass 2: Active floor objects
         for obj in &scene.objects {
-            if !scene.is_object_active_in_scene(obj) || obj.floor_level != active_floor {
+            if !scene.is_object_active_in_scene(obj)
+                || !scene.is_floor_view_visible(obj.floor_level)
+                || obj.floor_level != active_floor
+            {
                 continue;
             }
             let is_sel = selected_ids.contains(&obj.id);
@@ -2810,19 +2875,34 @@ impl Canvas2DState {
             if is_sel && show_handles {
                 let handle_fill = Color32::from_rgb(245, 214, 112);
                 let handle_stroke = Stroke::new(1.3_f32, Color32::from_rgb(20, 24, 32));
+                let sel_v_fill = Color32::from_rgb(255, 108, 86);
+                let sel_v_halo = Stroke::new(2.0_f32, Color32::WHITE);
+                let sel_v = self
+                    .selected_vertex
+                    .filter(|&(oid, _)| oid == obj.id)
+                    .map(|(_, vi)| vi);
                 match &obj.kind {
                     ShapeKind::StraightPolyline { points, .. }
                     | ShapeKind::Polygon { points, .. } => {
-                        for &p in points {
+                        for (vi, &p) in points.iter().enumerate() {
                             let sp = self.grid_to_screen(Vec2::from_array(p), rect);
-                            let r = Rect::from_center_size(sp, EguiVec2::splat(8.0));
-                            painter.rect(r, 1.0, handle_fill, handle_stroke);
+                            if sel_v == Some(vi) {
+                                let r = Rect::from_center_size(sp, EguiVec2::splat(11.0));
+                                painter.rect(r, 1.5, sel_v_fill, sel_v_halo);
+                            } else {
+                                let r = Rect::from_center_size(sp, EguiVec2::splat(8.0));
+                                painter.rect(r, 1.0, handle_fill, handle_stroke);
+                            }
                         }
                     }
                     ShapeKind::FreehandSquiggle { points, .. } => {
-                        for &p in points {
+                        for (vi, &p) in points.iter().enumerate() {
                             let sp = self.grid_to_screen(Vec2::from_array(p), rect);
-                            painter.circle(sp, 4.0, handle_fill, handle_stroke);
+                            if sel_v == Some(vi) {
+                                painter.circle(sp, 5.8, sel_v_fill, sel_v_halo);
+                            } else {
+                                painter.circle(sp, 4.0, handle_fill, handle_stroke);
+                            }
                         }
                     }
                     ShapeKind::Rectangle {
@@ -2831,10 +2911,15 @@ impl Canvas2DState {
                         rotation_rad,
                     } => {
                         let corners = rect_corners_grid(*min, *max, *rotation_rad);
-                        for c in corners {
+                        for (ci, c) in corners.into_iter().enumerate() {
                             let sp = self.grid_to_screen(c, rect);
-                            let r = Rect::from_center_size(sp, EguiVec2::splat(8.5));
-                            painter.rect(r, 1.0, handle_fill, handle_stroke);
+                            if sel_v == Some(ci) {
+                                let r = Rect::from_center_size(sp, EguiVec2::splat(11.5));
+                                painter.rect(r, 1.5, sel_v_fill, sel_v_halo);
+                            } else {
+                                let r = Rect::from_center_size(sp, EguiVec2::splat(8.5));
+                                painter.rect(r, 1.0, handle_fill, handle_stroke);
+                            }
                         }
                     }
                     ShapeKind::Circle { center, radius, .. } => {

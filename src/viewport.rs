@@ -34,7 +34,7 @@ impl OrbitCamera {
             target: Vec3::new(grid_w_mm * 0.5, grid_h_mm * 0.5, wall_h_mm * 0.35),
             yaw: 0.55,
             pitch: 0.62,
-            distance: (diag * 1.15).clamp(80.0, 1500.0),
+            distance: (diag * 1.15).clamp(80.0, 5500.0),
         }
     }
 
@@ -53,7 +53,7 @@ impl OrbitCamera {
     }
 
     pub fn projection_matrix(&self, aspect: f32) -> Mat4 {
-        Mat4::perspective_rh_gl(40.0_f32.to_radians(), aspect.max(0.01), 1.0, 5000.0)
+        Mat4::perspective_rh_gl(40.0_f32.to_radians(), aspect.max(0.01), 1.0, 12000.0)
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32) {
@@ -207,7 +207,7 @@ uniform vec3 u_camera_pos;
 uniform vec3 u_wall_color;
 uniform vec3 u_top_color;
 uniform int u_selected_count;
-uniform float u_selected_ids[16];
+uniform float u_selected_ids[64];
 uniform float u_wireframe_tint;
 uniform float u_active_floor_z;
 uniform float u_lower_opacity;
@@ -263,7 +263,7 @@ void main() {{
     }}
 
     bool is_sel = false;
-    for (int i = 0; i < 16; i++) {{
+    for (int i = 0; i < 64; i++) {{
         if (i < u_selected_count && abs(v_object_id - u_selected_ids[i]) < 0.25) {{
             is_sel = true;
             break;
@@ -772,8 +772,8 @@ void main() {{
                 gl.uniform_1_f32(loc_floor_z.as_ref(), active_floor_z);
                 gl.uniform_1_f32(loc_lower_op.as_ref(), lower_floor_opacity.clamp(0.05, 0.90));
 
-                let mut sel_arr = [-1.0_f32; 16];
-                let count = selected_ids.len().min(16);
+                let mut sel_arr = [-1.0_f32; 64];
+                let count = selected_ids.len().min(64);
                 for (i, &id) in selected_ids.iter().take(count).enumerate() {
                     sel_arr[i] = id as f32;
                 }

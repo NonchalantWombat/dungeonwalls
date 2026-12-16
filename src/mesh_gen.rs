@@ -8,20 +8,20 @@ use lyon_tessellation::{
 };
 
 use crate::geometry_2d::{
-    build_castellation_footprints_mm, build_floor_footprints_for_scene_mm,
-    build_shape_footprints_with_thickness, build_window_spans_with_thickness,
-    clean_consecutive_dups, collect_wall_priority_footprints, compute_door_jambs_mm,
-    compute_polygon_apex_2d, compute_rock_placements, dist_point_to_segment, ensure_ccw,
-    loop_self_intersects, min_dist_to_loop, object_column_vertices_mm, offset_closed_loop,
-    point_in_polygon, rect_roof_frame_mm, sample_centerline_at_t, sample_closed_loop_evenly,
-    segments_properly_intersect, shape_centerline_points_mm, signed_area,
-    untangle_self_intersections, Footprint2D, RockPlacement,
+    build_castellation_footprints_mm, build_door_spans_with_thickness,
+    build_floor_footprints_for_scene_mm, build_shape_footprints_with_thickness,
+    build_window_spans_with_thickness, clean_consecutive_dups, collect_wall_priority_footprints,
+    compute_door_jambs_mm, compute_polygon_apex_2d, compute_rock_placements, dist_point_to_segment,
+    ensure_ccw, loop_self_intersects, min_dist_to_loop, object_column_vertices_mm,
+    offset_closed_loop, point_in_polygon, rect_roof_frame_mm, sample_centerline_at_t,
+    sample_closed_loop_evenly, segments_properly_intersect, shape_centerline_points_mm,
+    signed_area, untangle_self_intersections, Footprint2D, RockPlacement,
 };
 use crate::heightmap::Heightmap;
 use crate::model::{
     ColumnMaterial, ColumnShape, DoorFrameStyle, FloorTexture, PresetTexture, RectRoofStyle,
-    RoofTexture, SceneConfig, ShapeKind, TextureConfig, TopStyle, VectorObject, WindowFrameStyle,
-    WindowShape,
+    RoofTexture, SceneConfig, ShapeKind, TextureConfig, TopStyle, VectorObject, WallWindow,
+    WindowFrameStyle, WindowShape, MAX_OPENING_HEIGHT_PCT, MIN_OPENING_HEIGHT_PCT,
 };
 
 #[repr(C)]
@@ -84,8 +84,28 @@ fn resolve_object_heightmap<'a>(
     Some(hm_ref)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MeshBuildOptions {
+    pub geometry_only: bool,
+    pub respect_floor_visibility: bool,
+}
+
 pub fn build_scene_mesh(scene: &SceneConfig, heightmap: Option<&Heightmap>) -> WallMesh {
-    build_filtered_scene_mesh(scene, heightmap, None, false)
+    build_filtered_scene_mesh_with_options(
+        scene,
+        heightmap,
+        None,
+        false,
+        MeshBuildOptions::default(),
+    )
+}
+
+pub fn build_scene_mesh_with_options(
+    scene: &SceneConfig,
+    heightmap: Option<&Heightmap>,
+    options: MeshBuildOptions,
+) -> WallMesh {
+    build_filtered_scene_mesh_with_options(scene, heightmap, None, false, options)
 }
 
 /// Builds a combined watertight mesh for a single floor level (`floor_level`, 0-based).
@@ -100,7 +120,13 @@ pub fn build_floor_mesh(
     heightmap: Option<&Heightmap>,
     ground_to_zero: bool,
 ) -> WallMesh {
-    build_filtered_scene_mesh(scene, heightmap, Some(floor_level), ground_to_zero)
+    build_filtered_scene_mesh_with_options(
+        scene,
+        heightmap,
+        Some(floor_level),
+        ground_to_zero,
+        MeshBuildOptions::default(),
+    )
 }
 
 const PIN_HOLE_SEGMENTS: usize = 16;
@@ -232,11 +258,27 @@ fn collect_scene_underside_pin_holes(
         let win_spans = build_window_spans_with_thickness(obj, &scene.grid, wall_t);
         for ws in &win_spans {
             let win = &obj.windows[ws.window_idx];
-            let (_sill_z, head_z) = window_vertical_bounds(win.sill_height_mm, win.height_mm, wall_full_h);
+            let (_sill_z, head_z) = window_vertical_bounds_for_window(win, wall_full_h);
             if wall_full_h - head_z >= 1.2 {
                 let z_top_header = (wall_full_h - 0.03).max(head_z + 0.8);
                 let header_max_depth = z_top_header - head_z - 0.8;
                 for pin in filter_cap_pin_holes(&candidates, &ws.footprint, header_max_depth, 0.30) {
+                    if !accepted_for_obj.iter().any(|p| {
+                        p.center_mm.distance(pin.center_mm) < p.radius_mm + pin.radius_mm + 0.50
+                    }) {
+                        accepted_for_obj.push(pin);
+                    }
+                }
+            }
+        }
+        let door_spans = build_door_spans_with_thickness(obj, &scene.grid, wall_t);
+        for ds in &door_spans {
+            let door = &obj.doors[ds.door_idx];
+            let door_top_z = door_opening_top_z(door.height_pct, wall_full_h);
+            if wall_full_h - door_top_z >= 1.2 {
+                let z_top_header = (wall_full_h - 0.03).max(door_top_z + 0.8);
+                let header_max_depth = z_top_header - door_top_z - 0.8;
+                for pin in filter_cap_pin_holes(&candidates, &ds.footprint, header_max_depth, 0.30) {
                     if !accepted_for_obj.iter().any(|p| {
                         p.center_mm.distance(pin.center_mm) < p.radius_mm + pin.radius_mm + 0.50
                     }) {
@@ -409,21 +451,57 @@ fn emit_blind_pin_cavity(
     }
 }
 
-fn build_filtered_scene_mesh(
+fn strip_textures_for_geometry_preview(scene: &SceneConfig) -> SceneConfig {
+    let mut s = scene.clone();
+    s.texture.preset = PresetTexture::None;
+    s.texture.relief_depth_mm = 0.0;
+    s.texture.texture_top = false;
+    s.texture.grime_enabled = false;
+    s.texture.grime_depth_mm = 0.0;
+    s.texture.mesh_step_mm = s.texture.mesh_step_mm.max(4.0);
+    for obj in &mut s.objects {
+        if let Some(sr) = &mut obj.overrides.relief {
+            sr.preset = PresetTexture::None;
+            sr.relief_depth_mm = 0.0;
+            sr.texture_top = false;
+        }
+        if let Some(gr) = &mut obj.overrides.grime {
+            gr.enabled = false;
+            gr.depth_mm = 0.0;
+        }
+        if let Some(fl) = &mut obj.floor {
+            fl.relief_depth_mm = 0.0;
+            fl.show_grid = false;
+        }
+        obj.roof.relief_depth_mm = 0.0;
+    }
+    s
+}
+
+fn build_filtered_scene_mesh_with_options(
     scene: &SceneConfig,
     heightmap: Option<&Heightmap>,
     floor_filter: Option<u32>,
     ground_to_zero: bool,
+    options: MeshBuildOptions,
 ) -> WallMesh {
+    let stripped_scene = if options.geometry_only {
+        Some(strip_textures_for_geometry_preview(scene))
+    } else {
+        None
+    };
+    let effective_scene = stripped_scene.as_ref().unwrap_or(scene);
+    let effective_hm = if options.geometry_only { None } else { heightmap };
+
     let mut out = WallMesh::default();
 
     let mut door_zones: Vec<DoorExclusionZone> = Vec::new();
     let mut max_relief_mm = 0.0_f32;
-    for obj in &scene.objects {
-        if scene.is_object_active_in_scene(obj) {
-            collect_object_door_zones(&mut door_zones, obj, scene);
+    for obj in &effective_scene.objects {
+        if effective_scene.is_object_active_in_scene(obj) {
+            collect_object_door_zones(&mut door_zones, obj, effective_scene);
             if !obj.is_rocks() {
-                let eff_tex = obj.effective_texture_config(scene);
+                let eff_tex = obj.effective_texture_config(effective_scene);
                 if eff_tex.preset != PresetTexture::None {
                     max_relief_mm = max_relief_mm.max(eff_tex.relief_depth_mm.max(0.0));
                 }
@@ -435,31 +513,34 @@ fn build_filtered_scene_mesh(
     let mut floor_hm_cache: HashMap<PresetTexture, Heightmap> = HashMap::new();
     let mut roof_hm_cache: HashMap<RoofTexture, Heightmap> = HashMap::new();
     let scene_underside_pins =
-        collect_scene_underside_pin_holes(scene, heightmap, &mut wall_hm_cache);
+        collect_scene_underside_pin_holes(effective_scene, effective_hm, &mut wall_hm_cache);
     let wall_margin_mm = 0.45 + max_relief_mm * 0.65;
-    for obj in &scene.objects {
-        if !scene.is_object_active_in_scene(obj)
+    for obj in &effective_scene.objects {
+        if !effective_scene.is_object_active_in_scene(obj)
             || floor_filter.is_some_and(|lvl| obj.floor_level != lvl)
+            || (options.respect_floor_visibility
+                && !effective_scene.is_floor_view_visible(obj.floor_level))
         {
             continue;
         }
         append_object_mesh(
             &mut out,
             obj,
-            scene,
-            heightmap,
+            effective_scene,
+            effective_hm,
             &mut wall_hm_cache,
             &door_zones,
             &scene_underside_pins,
             &mut floor_hm_cache,
             &mut roof_hm_cache,
             wall_margin_mm,
+            options.geometry_only,
         );
     }
 
     if ground_to_zero {
         if let Some(lvl) = floor_filter {
-            let z_offset = scene.floor_base_z_mm(lvl);
+            let z_offset = effective_scene.floor_base_z_mm(lvl);
             if z_offset > 0.0 {
                 for v in &mut out.vertices {
                     v.position[2] -= z_offset;
@@ -502,6 +583,7 @@ pub fn build_single_object_mesh(
         &mut floor_hm_cache,
         &mut roof_hm_cache,
         wall_margin_mm,
+        false,
     );
     out
 }
@@ -518,12 +600,13 @@ fn append_object_mesh(
     floor_hm_cache: &mut HashMap<PresetTexture, Heightmap>,
     roof_hm_cache: &mut HashMap<RoofTexture, Heightmap>,
     wall_margin_mm: f32,
+    geometry_only: bool,
 ) {
     let z_floor_offset = scene.floor_base_z_mm(obj.floor_level);
     let start_vert = out.vertices.len();
 
     if obj.is_rocks() {
-        append_rock_cluster_mesh(out, obj, scene, wall_margin_mm);
+        append_rock_cluster_mesh(out, obj, scene, wall_margin_mm, geometry_only);
         if z_floor_offset > 0.0 {
             for v in &mut out.vertices[start_vert..] {
                 v.position[2] += z_floor_offset;
@@ -594,6 +677,7 @@ fn append_object_mesh(
             &obj_bottom_pins,
             roof_hm_cache,
             z_floor_offset,
+            geometry_only,
         );
         append_wall_columns(out, obj, scene);
         if z_floor_offset > 0.0 {
@@ -634,6 +718,18 @@ fn append_object_mesh(
         );
     }
 
+    append_door_headers(
+        out,
+        obj,
+        scene,
+        eff_hm,
+        &eff_tex,
+        top_cfg,
+        wall_body_top_cfg,
+        door_zones,
+        &obj_top_pins,
+        z_floor_offset,
+    );
     append_door_frames(out, obj, scene);
     append_window_sections_and_frames(
         out,
@@ -2368,6 +2464,30 @@ fn door_frame_half_dims(wall_t: f32) -> (f32, f32) {
     (half_w, half_d)
 }
 
+pub fn door_opening_top_z(height_pct: f32, eff_wall_h: f32) -> f32 {
+    let wall_h = eff_wall_h.max(4.0);
+    let pct = height_pct.clamp(MIN_OPENING_HEIGHT_PCT, MAX_OPENING_HEIGHT_PCT) / 100.0;
+    (wall_h * pct).clamp(2.5, wall_h)
+}
+
+pub fn window_vertical_bounds_for_window(win: &WallWindow, eff_wall_h: f32) -> (f32, f32) {
+    if let Some(pct) = win.height_pct {
+        let wall_h = eff_wall_h.max(4.5);
+        let margin = 1.5_f32.min(wall_h * 0.08);
+        let avail_bot = margin;
+        let avail_top = (wall_h - margin).max(avail_bot + 2.0);
+        let avail_h = (avail_top - avail_bot).max(2.0);
+        let mid_z = 0.5 * wall_h;
+        let h = (avail_h * (pct.clamp(MIN_OPENING_HEIGHT_PCT, MAX_OPENING_HEIGHT_PCT) / 100.0))
+            .clamp(2.0, avail_h);
+        let sill_z = (mid_z - 0.5 * h).max(avail_bot);
+        let head_z = (mid_z + 0.5 * h).min(avail_top);
+        (sill_z, head_z)
+    } else {
+        window_vertical_bounds(win.sill_height_mm, win.height_mm, eff_wall_h)
+    }
+}
+
 fn window_vertical_bounds(sill_mm: f32, win_h_mm: f32, eff_wall_h: f32) -> (f32, f32) {
     let wall_h = eff_wall_h.max(4.5);
     let sill_z = sill_mm.clamp(1.5, (wall_h - 3.0).max(1.5));
@@ -2452,6 +2572,26 @@ fn collect_object_door_zones(
         let include_lintel = obj.effective_door_lintel(door, scene);
         let center_a = jamb.left_pos + jamb.left_into_wall * (half_w * 0.72);
         let center_b = jamb.right_pos + jamb.right_into_wall * (half_w * 0.72);
+        let ha_raw = effective_rim_height(
+            center_a,
+            base_height_mm,
+            top_style,
+            jagged_amp_mm,
+            jagged_freq,
+            obj_seed,
+        );
+        let hb_raw = effective_rim_height(
+            center_b,
+            base_height_mm,
+            top_style,
+            jagged_amp_mm,
+            jagged_freq,
+            obj_seed,
+        );
+
+        let min_rim_pillar = ha_raw.min(hb_raw);
+        let door_top_z = door_opening_top_z(door.height_pct, min_rim_pillar);
+        let pillar_max_z = door_top_z.min(base_height_mm);
 
         let along_a = jamb.left_into_wall.normalize_or(Vec2::X);
         out.push(DoorExclusionZone {
@@ -2461,7 +2601,7 @@ fn collect_object_door_zones(
             half_along: half_w * 1.25,
             half_perp: half_d * 1.30,
             z_min: z_off,
-            z_max: z_off + base_height_mm + 4.0,
+            z_max: z_off + pillar_max_z + 1.0,
             fade_mm: 1.8,
         });
 
@@ -2473,42 +2613,26 @@ fn collect_object_door_zones(
             half_along: half_w * 1.25,
             half_perp: half_d * 1.30,
             z_min: z_off,
-            z_max: z_off + base_height_mm + 4.0,
+            z_max: z_off + pillar_max_z + 1.0,
             fade_mm: 1.8,
         });
 
         let span_cc = center_b.distance(center_a);
         if include_lintel && span_cc > 2.0 {
-            let ha_raw = effective_rim_height(
-                center_a,
-                base_height_mm,
-                top_style,
-                jagged_amp_mm,
-                jagged_freq,
-                obj_seed,
-            );
-            let hb_raw = effective_rim_height(
-                center_b,
-                base_height_mm,
-                top_style,
-                jagged_amp_mm,
-                jagged_freq,
-                obj_seed,
-            );
-            let h_lvl = ha_raw.max(hb_raw);
+            let h_lvl = door_top_z;
             let (ext, haunch) = match style {
                 DoorFrameStyle::None => (0.0, 0.0),
                 DoorFrameStyle::WoodenPillars => {
-                    (half_w * 1.40, (h_lvl * 0.15).clamp(4.0, 8.5))
+                    (half_w * 1.40, (h_lvl * 0.15).clamp(2.5, 8.5))
                 }
                 DoorFrameStyle::StoneColumns => {
-                    (half_w * 0.58, (h_lvl * 0.22).clamp(5.0, 11.0))
+                    (half_w * 0.58, (h_lvl * 0.22).clamp(3.0, 11.0))
                 }
                 DoorFrameStyle::StonePilasters => {
-                    (half_w * 0.72, (h_lvl * 0.16).clamp(4.2, 8.8) + 1.0)
+                    (half_w * 0.72, (h_lvl * 0.16).clamp(2.8, 8.8) + 1.0)
                 }
                 DoorFrameStyle::CavePillars => {
-                    (half_w * 0.62, (h_lvl * 0.24).clamp(5.0, 11.5) + 1.2)
+                    (half_w * 0.62, (h_lvl * 0.24).clamp(3.0, 11.5) + 1.2)
                 }
             };
             let forward = (center_b - center_a) / span_cc;
@@ -2519,7 +2643,7 @@ fn collect_object_door_zones(
                 half_along: 0.5 * span_cc + ext + 0.5,
                 half_perp: half_d * 1.30,
                 z_min: (z_off + h_lvl - haunch - 1.5).max(z_off),
-                z_max: z_off + base_height_mm + 6.0,
+                z_max: (z_off + h_lvl + 3.5).min(z_off + base_height_mm + 1.0),
                 fade_mm: 1.8,
             });
         }
@@ -2552,7 +2676,7 @@ fn collect_object_door_zones(
                 )
             })
             .fold(f32::MAX, f32::min);
-        let (sill_z, head_z) = window_vertical_bounds(win.sill_height_mm, win.height_mm, min_rim_h);
+        let (sill_z, head_z) = window_vertical_bounds_for_window(win, min_rim_h);
         let forward = delta / span;
         out.push(DoorExclusionZone {
             center: ws.left_pos.lerp(ws.right_pos, 0.5),
@@ -2561,7 +2685,7 @@ fn collect_object_door_zones(
             half_along: 0.5 * span + trim_w * 1.60,
             half_perp: frame_hd * 1.35,
             z_min: (z_off + sill_z - trim_w - 0.8).max(z_off),
-            z_max: z_off + head_z + trim_w * 1.45 + 1.0,
+            z_max: (z_off + head_z + trim_w * 1.45 + 1.0).min(z_off + min_rim_h + 0.5),
             fade_mm: 1.6,
         });
     }
@@ -2633,7 +2757,7 @@ fn append_window_sections_and_frames(
                 )
             })
             .fold(wall_full_h, f32::min);
-        let (sill_z, head_z) = window_vertical_bounds(win.sill_height_mm, win.height_mm, min_rim_h);
+        let (sill_z, head_z) = window_vertical_bounds_for_window(win, min_rim_h);
 
         // Lower wall apron below sill (Z = 0..sill_z)
         append_footprint_mesh(
@@ -2699,12 +2823,14 @@ fn append_window_sections_and_frames(
             );
         }
         if style != WindowFrameStyle::None {
+            let max_frame_z = (min_rim_h - 0.04).max(head_z + 0.15);
             emit_window_frame(
                 out,
                 ws.left_pos,
                 ws.right_pos,
                 sill_z,
                 head_z,
+                max_frame_z,
                 wall_t,
                 style,
                 shape,
@@ -2967,12 +3093,14 @@ fn emit_window_spandrel(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn emit_window_frame(
     out: &mut WallMesh,
     left_pos: Vec2,
     right_pos: Vec2,
     sill_z: f32,
     head_z: f32,
+    max_top_z: f32,
     wall_t: f32,
     style: WindowFrameStyle,
     shape: WindowShape,
@@ -3065,8 +3193,8 @@ fn emit_window_frame(
 
     match shape {
         WindowShape::Square => {
-            let head_zb = head_z - trim_w * 0.45;
-            let head_zt = (head_z + trim_w * 0.90).max(head_zb + 1.0);
+            let head_zt = (head_z + trim_w * 0.90).min(max_top_z).max(head_z + 0.35);
+            let head_zb = (head_z - trim_w * 0.45).min(head_zt - 0.8).max(sill_z + 0.5);
             emit_h_bar(
                 out,
                 -0.5 * span - trim_w * 1.35,
@@ -3077,7 +3205,7 @@ fn emit_window_frame(
                 frame_mat,
             );
 
-            let jamb_z1 = (head_z - trim_w * 0.25).max(jamb_z0 + 1.0);
+            let jamb_z1 = (head_z - trim_w * 0.25).min(head_zb + 0.2).max(jamb_z0 + 1.0);
             emit_v_post(out, -jamb_s, jamb_z0, jamb_z1, jamb_hw, frame_hd, frame_mat);
             emit_v_post(out, jamb_s, jamb_z0, jamb_z1, jamb_hw, frame_hd, frame_mat);
         }
@@ -3183,7 +3311,16 @@ fn emit_window_frame(
                     (center, n_out, hz_rad)
                 };
 
-                arch_rings.push(build_arch_ring(center_k, n_out_k, hz_k));
+                let mut clamped_center = center_k;
+                let mut clamped_hz = hz_k;
+                let nz_abs = n_out_k.z.abs();
+                if clamped_center.z + nz_abs * clamped_hz > max_top_z {
+                    let bot_z = clamped_center.z - nz_abs * clamped_hz;
+                    clamped_hz = clamped_hz
+                        .min(((max_top_z - bot_z) * 0.5).max(0.28));
+                    clamped_center.z = (max_top_z - nz_abs * clamped_hz).max(sill_z + 0.35);
+                }
+                arch_rings.push(build_arch_ring(clamped_center, n_out_k, clamped_hz));
             }
             emit_closed_tube(out, &arch_rings, frame_mat, obj_id, false);
 
@@ -3192,9 +3329,11 @@ fn emit_window_frame(
                 && matches!(shape, WindowShape::PointedArch | WindowShape::RoundArch)
             {
                 let key_hw = trim_w * 0.65;
-                let key_z0 = (head_z + rad_off - trim_w * 0.75).max(sill_z + 0.5);
-                let key_z1 = key_z0 + trim_w * 1.50;
-                emit_v_post(out, 0.0, key_z0, key_z1, key_hw, frame_hd * 1.22, frame_mat);
+                let key_z1 = (head_z + rad_off + trim_w * 0.75).min(max_top_z);
+                let key_z0 = (key_z1 - trim_w * 1.50).max(sill_z + 0.5);
+                if key_z1 - key_z0 >= 0.7 {
+                    emit_v_post(out, 0.0, key_z0, key_z1, key_hw, frame_hd * 1.22, frame_mat);
+                }
             }
         }
     }
@@ -3253,6 +3392,75 @@ fn emit_window_frame(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn append_door_headers(
+    out: &mut WallMesh,
+    obj: &VectorObject,
+    scene: &SceneConfig,
+    heightmap: Option<&Heightmap>,
+    eff_tex: &TextureConfig,
+    true_top_cfg: (TopStyle, f32, f32, f32, f32),
+    top_cfg: (TopStyle, f32, f32, f32, f32),
+    door_zones: &[DoorExclusionZone],
+    top_pin_holes: &[ResolvedPinHole],
+    z_floor_offset: f32,
+) {
+    let wall_full_h = obj.effective_height_mm(scene).max(4.0);
+    let wall_t = obj.effective_thickness_mm(scene).max(1.0);
+    let spans = build_door_spans_with_thickness(obj, &scene.grid, wall_t);
+    if spans.is_empty() {
+        return;
+    }
+    let (top_style, jagged_amp_mm, jagged_freq, _dome_h, _dome_r) = top_cfg;
+    let header_top_pins: &[ResolvedPinHole] = if true_top_cfg.0 == TopStyle::Flat {
+        top_pin_holes
+    } else {
+        &[]
+    };
+    let obj_seed = (obj.id as u32).wrapping_mul(2_654_435_761);
+
+    for ds in spans {
+        let door = &obj.doors[ds.door_idx];
+        let min_rim_h = ds
+            .footprint
+            .outer_ccw
+            .iter()
+            .map(|&p| {
+                effective_rim_height(
+                    p,
+                    wall_full_h,
+                    top_style,
+                    jagged_amp_mm,
+                    jagged_freq,
+                    obj_seed,
+                )
+            })
+            .fold(wall_full_h, f32::min);
+        let door_top_z = door_opening_top_z(door.height_pct, min_rim_h);
+        if min_rim_h - door_top_z >= 1.2 {
+            let z_top_header = (wall_full_h - 0.03).max(door_top_z + 0.8);
+            append_footprint_mesh(
+                out,
+                &ds.footprint,
+                obj,
+                wall_t,
+                top_cfg,
+                eff_tex,
+                heightmap,
+                door_zones,
+                header_top_pins,
+                &[],
+                door_top_z,
+                z_top_header,
+                wall_full_h,
+                top_style,
+                eff_tex.texture_top,
+                z_floor_offset,
+            );
+        }
+    }
+}
+
 fn append_door_frames(out: &mut WallMesh, obj: &VectorObject, scene: &SceneConfig) {
     let jambs = compute_door_jambs_mm(obj, &scene.grid);
     if jambs.is_empty() {
@@ -3299,11 +3507,15 @@ fn append_door_frames(out: &mut WallMesh, obj: &VectorObject, scene: &SceneConfi
             jagged_freq,
             obj_seed,
         );
+        let max_rim_a = (ha_raw - 0.05).max(2.5);
+        let max_rim_b = (hb_raw - 0.05).max(2.5);
+        let max_rim_min = max_rim_a.min(max_rim_b);
+        let door_top_z = door_opening_top_z(door.height_pct, max_rim_min);
         let (h_a, h_b) = if include_lintel {
-            let h = ha_raw.max(hb_raw);
+            let h = door_top_z.min(max_rim_min);
             (h, h)
         } else {
-            (ha_raw, hb_raw)
+            (door_top_z.min(max_rim_a), door_top_z.min(max_rim_b))
         };
 
         let door_seed_base = (jamb.door_id as u32).wrapping_mul(2_246_822_519);
@@ -3340,6 +3552,7 @@ fn append_door_frames(out: &mut WallMesh, obj: &VectorObject, scene: &SceneConfi
                 center_a,
                 center_b,
                 h_a,
+                max_rim_min,
                 half_w,
                 half_d,
                 style,
@@ -3368,17 +3581,18 @@ fn emit_door_pillar(
     let along = along_raw.normalize_or(Vec2::X);
     let perp = Vec2::new(-along.y, along.x);
     let ch = (half_w.min(half_d) * 0.24).clamp(0.4, 1.4);
+    let h = height_mm.max(2.5);
 
     let rings_2d: Vec<(f32, Vec<Vec2>)> = match style {
         DoorFrameStyle::None => return,
         DoorFrameStyle::WoodenPillars => {
             let z0 = 0.0_f32;
-            let z1 = (height_mm * 0.10).clamp(0.8, 5.0);
-            let z2 = z1 + (height_mm * 0.025).clamp(0.25, 0.8);
-            let z3 = (height_mm * 0.88).max(z2 + 1.0);
-            let z4 = z3 + (height_mm * 0.025).clamp(0.25, 0.8);
-            let z5 = (height_mm + 1.2).max(z4 + 0.6);
-            let z6 = z5 + 0.6;
+            let z1 = (h * 0.10).clamp(0.25, 4.8);
+            let z2 = z1 + (h * 0.03).clamp(0.12, 0.8);
+            let z6 = h;
+            let z5 = z6 - (h * 0.03).clamp(0.12, 0.6);
+            let z4 = z5 - (h * 0.09).clamp(0.25, 3.6);
+            let z3 = z4 - (h * 0.03).clamp(0.12, 0.8);
             vec![
                 (z0, chamfered_rect_2d(center, along, perp, half_w * 1.18, half_d * 1.18, ch)),
                 (z1, chamfered_rect_2d(center, along, perp, half_w * 1.18, half_d * 1.18, ch)),
@@ -3391,15 +3605,15 @@ fn emit_door_pillar(
         }
         DoorFrameStyle::StoneColumns => {
             let z0 = 0.0_f32;
-            let z1 = (height_mm * 0.09).clamp(0.8, 4.5);
-            let z2 = z1 + 0.35;
-            let z3 = z2 + (height_mm * 0.035).clamp(0.4, 1.8);
-            let z4 = z3 + (height_mm * 0.03).clamp(0.35, 1.4);
-            let z5 = (height_mm * 0.82).max(z4 + 0.8);
-            let z6 = z5 + (height_mm * 0.06).clamp(0.4, 2.5);
-            let z7 = z6 + 0.35;
-            let z8 = (height_mm + 1.2).max(z7 + 0.6);
-            let z9 = z8 + 0.6;
+            let z1 = (h * 0.09).clamp(0.22, 4.2);
+            let z2 = z1 + (h * 0.02).clamp(0.10, 0.35);
+            let z3 = z2 + (h * 0.035).clamp(0.12, 1.6);
+            let z4 = z3 + (h * 0.03).clamp(0.12, 1.3);
+            let z9 = h;
+            let z8 = z9 - (h * 0.025).clamp(0.10, 0.55);
+            let z7 = z8 - (h * 0.07).clamp(0.20, 2.2);
+            let z6 = z7 - (h * 0.02).clamp(0.10, 0.35);
+            let z5 = z6 - (h * 0.05).clamp(0.15, 2.0);
             let r_base = half_w.max(half_d * 0.92).max((wall_t * 0.5 + 0.45) / 0.78);
             vec![
                 (z0, square_16_2d(center, along, perp, half_w * 1.16, half_d * 1.16)),
@@ -3416,8 +3630,11 @@ fn emit_door_pillar(
         }
         DoorFrameStyle::StonePilasters => {
             let z0 = 0.0_f32;
-            let z_plinth = (height_mm * 0.10).clamp(0.8, 5.0);
-            let z_shaft_top = (height_mm * 0.89).max(z_plinth + 2.0);
+            let z_plinth = (h * 0.10).clamp(0.25, 4.8);
+            let z_crown = h;
+            let z_cap = z_crown - (h * 0.025).clamp(0.10, 0.55);
+            let z_neck = z_cap - (h * 0.07).clamp(0.25, 3.0);
+            let z_shaft_top = z_neck - (h * 0.02).clamp(0.10, 0.28);
             let span = z_shaft_top - z_plinth;
             let mut v = vec![
                 (z0, chamfered_rect_2d(center, along, perp, half_w * 1.18, half_d * 1.18, ch)),
@@ -3458,18 +3675,16 @@ fn emit_door_pillar(
                 }
             } else {
                 v.push((
-                    z_plinth + 0.35,
+                    z_plinth + (span * 0.18).max(0.10),
                     chamfered_rect_2d(center, along, perp, half_w, half_d, ch),
                 ));
                 v.push((
-                    z_shaft_top - 0.35,
+                    z_shaft_top - (span * 0.18).max(0.10),
                     chamfered_rect_2d(center, along, perp, half_w * 0.96, half_d * 0.96, ch),
                 ));
             }
-            let z_cap = (height_mm + 1.2).max(z_shaft_top + 0.6);
-            let z_crown = z_cap + 0.6;
             v.push((
-                z_shaft_top + 0.25,
+                z_neck,
                 chamfered_rect_2d(center, along, perp, half_w * 1.18, half_d * 1.18, ch),
             ));
             v.push((
@@ -3484,7 +3699,7 @@ fn emit_door_pillar(
         }
         DoorFrameStyle::CavePillars => {
             let steps = 7usize;
-            let top_z = height_mm + 1.4;
+            let top_z = h;
             let min_hd = wall_t * 0.5 + 0.45;
             (0..=steps)
                 .map(|k| {
@@ -3518,6 +3733,7 @@ fn emit_door_lintel(
     center_a: Vec2,
     center_b: Vec2,
     h_mm: f32,
+    max_top_z: f32,
     half_w: f32,
     half_d: f32,
     style: DoorFrameStyle,
@@ -3562,6 +3778,7 @@ fn emit_door_lintel(
             .collect()
     };
 
+    let ceil_z = max_top_z.max(h_mm.min(max_top_z)).max(2.2);
     let mut rings: Vec<Vec<Vec3>> = Vec::new();
     match style {
         DoorFrameStyle::None => return,
@@ -3572,21 +3789,21 @@ fn emit_door_lintel(
             let bev = 0.6_f32.min(ext * 0.25);
             let s1 = s0 + bev;
             let s2 = s3 - bev;
-            let beam_h = (h_mm * 0.15).clamp(4.0, 8.5);
-            let z_bot = (h_mm - beam_h).max(1.5);
-            let z_top = (h_mm + 1.45).max(z_bot + 2.0);
+            let beam_h = (h_mm * 0.16).clamp(1.6, 8.5);
+            let z_top = (h_mm + 1.35).min(ceil_z);
+            let z_bot = (z_top - beam_h).max(0.6).min(z_top - 1.2);
             let hd = half_d * 1.06;
-            rings.push(make_ring(s0, z_bot + 0.5, z_top - 0.5, hd * 0.90, 0.5));
+            rings.push(make_ring(s0, z_bot + 0.4, z_top - 0.4, hd * 0.90, 0.5));
             rings.push(make_ring(s1, z_bot, z_top, hd, 0.65));
             rings.push(make_ring(s2, z_bot, z_top, hd, 0.65));
-            rings.push(make_ring(s3, z_bot + 0.5, z_top - 0.5, hd * 0.90, 0.5));
+            rings.push(make_ring(s3, z_bot + 0.4, z_top - 0.4, hd * 0.90, 0.5));
         }
         DoorFrameStyle::StoneColumns => {
             let ext = half_w * 0.58;
             let s_min = -0.5 * span_cc - ext;
             let s_max = 0.5 * span_cc + ext;
             let stations = 10usize;
-            let haunch = (h_mm * 0.22).clamp(5.0, 11.0);
+            let haunch = (h_mm * 0.22).clamp(2.2, 11.0);
             let arch_rise = (span_cc * 0.16).min(haunch * 0.58);
             let hd = half_d * 0.94;
             for k in 0..=stations {
@@ -3594,8 +3811,10 @@ fn emit_door_lintel(
                 let s = s_min + (s_max - s_min) * f;
                 let t_arch = ((s + 0.5 * span_cc) / span_cc).clamp(0.0, 1.0);
                 let curve = (t_arch * std::f32::consts::PI).sin();
-                let z_bot = (h_mm - haunch + arch_rise * curve).max(1.5);
-                let z_top = (h_mm + 1.45 + 1.25 * curve).max(z_bot + 2.0);
+                let z_top = (h_mm + 1.35 + 1.25 * curve).min(ceil_z);
+                let z_bot = (h_mm - haunch + arch_rise * curve)
+                    .min(z_top - 1.2)
+                    .max(0.6);
                 rings.push(make_ring(s, z_bot, z_top, hd, 0.65));
             }
         }
@@ -3603,20 +3822,22 @@ fn emit_door_lintel(
             let ext = half_w * 0.72;
             let s_min = -0.5 * span_cc - ext;
             let s_max = 0.5 * span_cc + ext;
-            let haunch = (h_mm * 0.16).clamp(4.2, 8.8);
+            let haunch = (h_mm * 0.18).clamp(1.8, 8.8);
             let ks = (span_cc * 0.11).clamp(2.2, 5.5);
             let stops: [(f32, f32, f32, f32); 8] = [
-                (s_min, h_mm - haunch, h_mm + 1.45, half_d * 1.02),
-                (s_min + 0.5, h_mm - haunch, h_mm + 1.45, half_d * 1.02),
-                (-ks - 0.4, h_mm - haunch + 0.6, h_mm + 1.45, half_d * 1.02),
-                (-ks, h_mm - haunch - 0.9, h_mm + 3.25, half_d * 1.14),
-                (ks, h_mm - haunch - 0.9, h_mm + 3.25, half_d * 1.14),
-                (ks + 0.4, h_mm - haunch + 0.6, h_mm + 1.45, half_d * 1.02),
-                (s_max - 0.5, h_mm - haunch, h_mm + 1.45, half_d * 1.02),
-                (s_max, h_mm - haunch, h_mm + 1.45, half_d * 1.02),
+                (s_min, h_mm - haunch, h_mm + 1.35, half_d * 1.02),
+                (s_min + 0.5, h_mm - haunch, h_mm + 1.35, half_d * 1.02),
+                (-ks - 0.4, h_mm - haunch + 0.5, h_mm + 1.35, half_d * 1.02),
+                (-ks, h_mm - haunch - 0.8, h_mm + 2.85, half_d * 1.14),
+                (ks, h_mm - haunch - 0.8, h_mm + 2.85, half_d * 1.14),
+                (ks + 0.4, h_mm - haunch + 0.5, h_mm + 1.35, half_d * 1.02),
+                (s_max - 0.5, h_mm - haunch, h_mm + 1.35, half_d * 1.02),
+                (s_max, h_mm - haunch, h_mm + 1.35, half_d * 1.02),
             ];
             for &(s, zb, zt, hd) in &stops {
-                rings.push(make_ring(s, zb.max(1.5), zt.max(zb + 2.0), hd, 0.7));
+                let zt_c = zt.min(ceil_z);
+                let zb_c = zb.min(zt_c - 1.2).max(0.6);
+                rings.push(make_ring(s, zb_c, zt_c, hd, 0.7));
             }
         }
         DoorFrameStyle::CavePillars => {
@@ -3624,7 +3845,7 @@ fn emit_door_lintel(
             let s_min = -0.5 * span_cc - ext;
             let s_max = 0.5 * span_cc + ext;
             let stations = 10usize;
-            let haunch = (h_mm * 0.24).clamp(5.0, 11.5);
+            let haunch = (h_mm * 0.24).clamp(2.2, 11.5);
             let arch_rise = (span_cc * 0.14).min(haunch * 0.52);
             for k in 0..=stations {
                 let f = k as f32 / stations as f32;
@@ -3639,8 +3860,12 @@ fn emit_door_lintel(
                     f * 5.7,
                     seed.wrapping_add(53),
                 );
-                let z_bot = (h_mm - haunch + arch_rise * curve + (n1 - 0.5) * 2.2).max(1.5);
-                let z_top = (h_mm + 1.55 + 1.4 * curve + (n2 - 0.5) * 1.8).max(z_bot + 2.2);
+                let z_top = (h_mm + 1.45 + 1.4 * curve + (n2 - 0.5) * 1.8)
+                    .min(ceil_z)
+                    .max(1.8);
+                let z_bot = (h_mm - haunch + arch_rise * curve + (n1 - 0.5) * 2.2)
+                    .min(z_top - 1.4)
+                    .max(0.5);
                 let hd = half_d * (0.94 + 0.24 * n1);
                 let mut ring = make_ring(s, z_bot, z_top, hd, 0.85);
                 for (vi, pt) in ring.iter_mut().enumerate() {
@@ -3651,6 +3876,7 @@ fn emit_door_lintel(
                         seed.wrapping_add(97),
                     );
                     *pt += u_axis * ((nv - 0.5) * 0.85) + v_axis * ((nv - 0.5) * 0.55);
+                    pt.z = pt.z.clamp(0.2, ceil_z);
                 }
                 rings.push(ring);
             }
@@ -4951,6 +5177,7 @@ fn append_rock_cluster_mesh(
     obj: &VectorObject,
     scene: &SceneConfig,
     wall_margin_mm: f32,
+    geometry_only: bool,
 ) {
     if !obj.is_rocks() {
         return;
@@ -4961,12 +5188,20 @@ fn append_rock_cluster_mesh(
         return;
     }
 
+    let obj_id = obj.id as f32;
+    if geometry_only {
+        let coarse_tpl = build_unit_icosphere(1);
+        for rock in rocks {
+            emit_cleaved_rock(out, &coarse_tpl, rock, obj.rocks.jaggedness, 7.0, obj_id);
+        }
+        return;
+    }
+
     let templates = [
         build_unit_icosphere(1),
         build_unit_icosphere(2),
         build_unit_icosphere(3),
     ];
-    let obj_id = obj.id as f32;
     for rock in rocks {
         let r_dom = rock.rx.max(rock.ry);
         let template = if r_dom >= 7.5 {
@@ -6338,6 +6573,7 @@ struct RoofEdgeWindow {
     span: f32,
     sill_mm: f32,
     height_mm: f32,
+    height_pct: Option<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -6494,6 +6730,7 @@ fn collect_roof_windows_by_edge(
                 span: (win.width_squares * sq_mm).clamp(2.5, 4.0 * sq_mm),
                 sill_mm: win.sill_height_mm.max(1.0),
                 height_mm: win.height_mm.max(2.5),
+                height_pct: win.height_pct,
             });
         }
     }
@@ -6824,12 +7061,14 @@ fn emit_roof_window_reveals_and_trim(
         );
     }
     if style != WindowFrameStyle::None {
+        let max_roof_frame_z = (z_top_spandrel_limit + 6.0).max(head_z + 2.0);
         emit_window_frame(
             out,
             left_pos,
             right_pos,
             sill_z,
             head_z,
+            max_roof_frame_z,
             v_in,
             style,
             shape,
@@ -6921,8 +7160,19 @@ fn emit_roof_vertical_wall_with_windows(
         if head_max < 3.5 {
             continue;
         }
-        let sill_z = rw.sill_mm.min(head_max - 2.5).max(1.0);
-        let head_z = (sill_z + rw.height_mm).clamp(sill_z + 2.5, head_max);
+        let (sill_z, head_z) = if let Some(pct) = rw.height_pct {
+            let avail = (head_max - 1.0).max(2.5);
+            let mid_z = 0.5 * (1.0 + head_max);
+            let h = (avail * (pct.clamp(MIN_OPENING_HEIGHT_PCT, MAX_OPENING_HEIGHT_PCT) / 100.0))
+                .clamp(2.5, avail);
+            let sz = (mid_z - 0.5 * h).max(1.0);
+            let hz = (mid_z + 0.5 * h).clamp(sz + 2.5, head_max);
+            (sz, hz)
+        } else {
+            let sz = rw.sill_mm.min(head_max - 2.5).max(1.0);
+            let hz = (sz + rw.height_mm).clamp(sz + 2.5, head_max);
+            (sz, hz)
+        };
         prev_u_r = u_r;
 
         let bl = Vec2::new(u_l, sill_z);
@@ -7200,15 +7450,31 @@ fn emit_sloped_roof_face_with_dormers(
             }
             let max_avail_span = u_max_r - u_min_l;
             let mut span = rw.span.min(max_avail_span).max(3.0);
-            let desired_head = rw.sill_mm + rw.height_mm;
+            let desired_head = if let Some(pct) = rw.height_pct {
+                let est_top = z_top_in.max(z_eave_in + 2.0);
+                let mid = 0.5 * (1.0 + est_top);
+                mid + 0.5 * (est_top - 1.0) * (pct.clamp(20.0, 100.0) / 100.0)
+            } else {
+                rw.sill_mm + rw.height_mm
+            };
 
             // Pure eave-wall window if entire opening comfortably fits below z_eave_in
             if desired_head + 0.8 <= z_eave_in {
                 let u_c = rw.u_center.clamp(u_min_l + 0.5 * span, u_max_r - 0.5 * span);
                 let u_l = u_c - 0.5 * span;
                 let u_r = u_c + 0.5 * span;
-                let sill_z = rw.sill_mm.clamp(1.0, (z_eave_in - 3.3).max(1.0));
-                let head_z = desired_head.clamp(sill_z + 2.5, z_eave_in - 0.8);
+                let (sill_z, head_z) = if let Some(pct) = rw.height_pct {
+                    let avail = (z_eave_in - 1.8).max(2.5);
+                    let mid = 0.5 * (1.0 + z_eave_in - 0.8);
+                    let h = (avail * (pct.clamp(20.0, 100.0) / 100.0)).clamp(2.5, avail);
+                    let sz = (mid - 0.5 * h).clamp(1.0, (z_eave_in - 3.3).max(1.0));
+                    let hz = (mid + 0.5 * h).clamp(sz + 2.5, z_eave_in - 0.8);
+                    (sz, hz)
+                } else {
+                    let sz = rw.sill_mm.clamp(1.0, (z_eave_in - 3.3).max(1.0));
+                    let hz = desired_head.clamp(sz + 2.5, z_eave_in - 0.8);
+                    (sz, hz)
+                };
                 if head_z >= sill_z + 2.5 {
                     eave_windows.push(EaveWindowHole {
                         win_idx: rw.window_idx,
@@ -7268,8 +7534,18 @@ fn emit_sloped_roof_face_with_dormers(
                         continue;
                     }
 
-                    let mut sill_z = rw.sill_mm.clamp(1.0, (head_z_max - 2.5).max(1.0));
-                    let mut head_z = desired_head.clamp(sill_z + 2.5, head_z_max);
+                    let (mut sill_z, mut head_z) = if let Some(pct) = rw.height_pct {
+                        let avail = (head_z_max - 1.0).max(2.5);
+                        let mid = 0.5 * (1.0 + head_z_max);
+                        let h = (avail * (pct.clamp(20.0, 100.0) / 100.0)).clamp(2.5, avail);
+                        let sz = (mid - 0.5 * h).clamp(1.0, (head_z_max - 2.5).max(1.0));
+                        let hz = (mid + 0.5 * h).clamp(sz + 2.5, head_z_max);
+                        (sz, hz)
+                    } else {
+                        let sz = rw.sill_mm.clamp(1.0, (head_z_max - 2.5).max(1.0));
+                        let hz = desired_head.clamp(sz + 2.5, head_z_max);
+                        (sz, hz)
+                    };
                     if head_z < head_z_min {
                         head_z = head_z_min.min(head_z_max);
                         if head_z - sill_z < 2.5 {
@@ -8174,11 +8450,16 @@ fn append_roof_mesh(
     bottom_pin_holes: &[ResolvedPinHole],
     roof_hm_cache: &mut HashMap<RoofTexture, Heightmap>,
     z_floor_offset: f32,
+    geometry_only: bool,
 ) {
     let sq_mm = scene.grid.square_size_mm().max(1.0);
     let shell_t = obj.roof.wall_thickness_mm.clamp(1.2, 12.0);
     let wall_t = shell_t;
-    let step_mm = eff_tex.mesh_step_mm.clamp(0.3, 4.0);
+    let step_mm = if geometry_only {
+        16.0
+    } else {
+        eff_tex.mesh_step_mm.clamp(0.3, 4.0)
+    };
     let wall_tile_mm = (eff_tex.tile_size_in * 25.4).max(2.0);
     let wall_relief_mm = eff_tex.relief_depth_mm.max(0.0);
     let obj_id = obj.id as f32;
@@ -8186,19 +8467,27 @@ fn append_roof_mesh(
     let has_windows = !obj.windows.is_empty();
 
     let z_eave = obj.roof.eave_height_mm.max(0.8);
-    let roof_h = obj.roof.roof_height_mm.clamp(2.0, 120.0);
+    let roof_h = obj.roof.roof_height_mm.clamp(2.0, crate::model::MAX_ROOF_HEIGHT_MM);
     let z_apex = z_eave + roof_h;
 
     let roof_tile_mm = (obj.roof.tile_size_in * 25.4).max(2.0);
-    let roof_relief_mm = obj.roof.relief_depth_mm.clamp(0.0, 4.0);
+    let roof_relief_mm = if geometry_only {
+        0.0
+    } else {
+        obj.roof.relief_depth_mm.clamp(0.0, 4.0)
+    };
     let roof_mat_id = match obj.roof.texture {
         RoofTexture::Shingles => 8.0,
         RoofTexture::Stone => 9.0,
         RoofTexture::Wood => 10.0,
     };
-    let roof_hm = roof_hm_cache
-        .entry(obj.roof.texture)
-        .or_insert_with(|| Heightmap::from_roof_texture(obj.roof.texture));
+    let roof_hm = roof_hm_cache.entry(obj.roof.texture).or_insert_with(|| {
+        if geometry_only {
+            Heightmap::from_raw_luma(2, 2, vec![0.0; 4])
+        } else {
+            Heightmap::from_roof_texture(obj.roof.texture)
+        }
+    });
 
     match &obj.kind {
         ShapeKind::Circle {
@@ -10128,7 +10417,7 @@ fn append_wall_columns(out: &mut WallMesh, obj: &VectorObject, scene: &SceneConf
 
         let default_h = if obj.is_roof() {
             let z_eave = obj.roof.eave_height_mm.max(0.8);
-            let roof_h = obj.roof.roof_height_mm.clamp(2.0, 120.0);
+            let roof_h = obj.roof.roof_height_mm.clamp(2.0, crate::model::MAX_ROOF_HEIGHT_MM);
             if let ShapeKind::Rectangle {
                 min,
                 max,

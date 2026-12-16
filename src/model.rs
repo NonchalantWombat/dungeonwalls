@@ -272,6 +272,8 @@ impl BuildPlatePreset {
     }
 }
 
+pub const MAX_GRID_SQUARES: f32 = 60.0;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GridConfig {
     pub width_squares: f32,
@@ -315,8 +317,8 @@ impl GridConfig {
     pub fn apply_build_plate(&mut self, preset: BuildPlatePreset) {
         let (w_mm, h_mm) = preset.size_mm();
         let sq_mm = self.square_size_mm().max(1.0);
-        self.width_squares = (w_mm / sq_mm).clamp(1.0, 30.0);
-        self.height_squares = (h_mm / sq_mm).clamp(1.0, 30.0);
+        self.width_squares = (w_mm / sq_mm).clamp(1.0, MAX_GRID_SQUARES);
+        self.height_squares = (h_mm / sq_mm).clamp(1.0, MAX_GRID_SQUARES);
     }
 }
 
@@ -759,6 +761,13 @@ impl ShapeKind {
     }
 }
 
+pub const MIN_OPENING_HEIGHT_PCT: f32 = 20.0;
+pub const MAX_OPENING_HEIGHT_PCT: f32 = 100.0;
+
+fn default_door_height_pct() -> f32 {
+    100.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WallDoor {
     pub id: u64,
@@ -766,6 +775,9 @@ pub struct WallDoor {
     pub t: f32,
     /// Opening width in grid squares (e.g. 1.0 = 1" = 25.4 mm standard doorway).
     pub width_squares: f32,
+    /// Opening height percentage of available wall height in [20.0, 100.0], locked to the floor.
+    #[serde(default = "default_door_height_pct")]
+    pub height_pct: f32,
     #[serde(default)]
     pub custom_frame: Option<DoorFrameStyle>,
     #[serde(default)]
@@ -773,11 +785,24 @@ pub struct WallDoor {
 }
 
 impl WallDoor {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(id: u64, t: f32, width_squares: f32) -> Self {
         Self {
             id,
             t,
             width_squares,
+            height_pct: default_door_height_pct(),
+            custom_frame: None,
+            custom_lintel: None,
+        }
+    }
+
+    pub fn new_with_height_pct(id: u64, t: f32, width_squares: f32, height_pct: f32) -> Self {
+        Self {
+            id,
+            t,
+            width_squares,
+            height_pct: height_pct.clamp(MIN_OPENING_HEIGHT_PCT, MAX_OPENING_HEIGHT_PCT),
             custom_frame: None,
             custom_lintel: None,
         }
@@ -808,12 +833,15 @@ pub struct WallWindow {
     pub t: f32,
     /// Opening width in grid squares (e.g. 0.75 = 0.75" = 19.05 mm).
     pub width_squares: f32,
-    /// Clear opening height in mm.
+    /// Clear opening height in mm (used as legacy fallback when `height_pct` is `None`).
     #[serde(default = "default_window_height_mm")]
     pub height_mm: f32,
-    /// Bottom sill elevation above Z=0 in mm.
+    /// Bottom sill elevation above Z=0 in mm (used as legacy fallback when `height_pct` is `None`).
     #[serde(default = "default_window_sill_mm")]
     pub sill_height_mm: f32,
+    /// Opening height percentage of available vertical space in [20.0, 100.0], centered on the face midpoint.
+    #[serde(default)]
+    pub height_pct: Option<f32>,
     #[serde(default)]
     pub custom_frame: Option<WindowFrameStyle>,
     #[serde(default)]
@@ -821,6 +849,7 @@ pub struct WallWindow {
 }
 
 impl WallWindow {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         id: u64,
         t: f32,
@@ -834,6 +863,20 @@ impl WallWindow {
             width_squares,
             height_mm,
             sill_height_mm,
+            height_pct: None,
+            custom_frame: None,
+            custom_shape: None,
+        }
+    }
+
+    pub fn new_with_height_pct(id: u64, t: f32, width_squares: f32, height_pct: f32) -> Self {
+        Self {
+            id,
+            t,
+            width_squares,
+            height_mm: default_window_height_mm(),
+            sill_height_mm: default_window_sill_mm(),
+            height_pct: Some(height_pct.clamp(MIN_OPENING_HEIGHT_PCT, MAX_OPENING_HEIGHT_PCT)),
             custom_frame: None,
             custom_shape: None,
         }
@@ -1140,6 +1183,9 @@ impl RoofTexture {
         }
     }
 }
+
+pub const MAX_ROOF_HEIGHT_MM: f32 = 400.0;
+pub const MAX_ROOF_EAVE_HEIGHT_MM: f32 = 200.0;
 
 fn default_roof_height_mm() -> f32 {
     28.0
@@ -1457,6 +1503,8 @@ fn default_lower_floor_opacity() -> f32 {
     0.25
 }
 
+pub const MAX_FLOORS: u32 = 10;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildingFloorsConfig {
     #[serde(default)]
@@ -1467,6 +1515,8 @@ pub struct BuildingFloorsConfig {
     pub active_floor: u32,
     #[serde(default = "default_lower_floor_opacity")]
     pub lower_floor_opacity: f32,
+    #[serde(default)]
+    pub hidden_floors: Vec<u32>,
 }
 
 impl Default for BuildingFloorsConfig {
@@ -1476,7 +1526,37 @@ impl Default for BuildingFloorsConfig {
             count: default_floor_count(),
             active_floor: 0,
             lower_floor_opacity: default_lower_floor_opacity(),
+            hidden_floors: Vec::new(),
         }
+    }
+}
+
+impl BuildingFloorsConfig {
+    pub fn is_floor_visible(&self, floor_level: u32) -> bool {
+        !self.hidden_floors.contains(&floor_level)
+    }
+
+    pub fn set_floor_visible(&mut self, floor_level: u32, visible: bool) {
+        if visible {
+            self.hidden_floors.retain(|&f| f != floor_level);
+        } else if !self.hidden_floors.contains(&floor_level) {
+            self.hidden_floors.push(floor_level);
+            self.hidden_floors.sort_unstable();
+        }
+    }
+
+    pub fn show_all_floors(&mut self) {
+        self.hidden_floors.clear();
+    }
+
+    pub fn show_only_floor(&mut self, floor_level: u32) {
+        self.hidden_floors = (0..self.count.max(1))
+            .filter(|&f| f != floor_level)
+            .collect();
+    }
+
+    pub fn has_hidden_floors(&self) -> bool {
+        self.enabled && (0..self.count.max(1)).any(|f| !self.is_floor_visible(f))
     }
 }
 
@@ -1903,6 +1983,26 @@ impl SceneConfig {
 
     pub fn is_object_active_in_scene(&self, obj: &VectorObject) -> bool {
         obj.visible && self.is_object_on_active_floors(obj)
+    }
+
+    pub fn is_floor_view_visible(&self, floor_level: u32) -> bool {
+        if !self.floors.enabled {
+            floor_level == 0
+        } else {
+            floor_level < self.floors.count.max(1) && self.floors.is_floor_visible(floor_level)
+        }
+    }
+
+    pub fn active_floor_object_ids(&self) -> Vec<u64> {
+        let active_floor = self.effective_active_floor();
+        if !self.is_floor_view_visible(active_floor) {
+            return Vec::new();
+        }
+        self.objects
+            .iter()
+            .filter(|o| self.is_object_active_in_scene(o) && o.floor_level == active_floor)
+            .map(|o| o.id)
+            .collect()
     }
 
     pub fn connector_target_height_mm(&self, obj: &VectorObject) -> f32 {

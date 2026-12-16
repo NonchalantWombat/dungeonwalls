@@ -20,10 +20,10 @@ use crate::mesh_gen::{
 use crate::model::{
     BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DoorFrameStyle,
     DoorSettingsOverride, DrawTool, FillMode, FloorConfig, FloorTexture, GrimeOverride,
-    LadderConfig, PolyRoofStyle, PolygonToolMode, PresetTexture, RectRoofStyle, RocksConfig,
-    RoofConfig, RoofTexture, SceneConfig, ShapeKind, StairsConfig, SurfaceReliefOverride,
-    TopParamsOverride, TopStyle, ViewMode, WindowFrameStyle, WindowSettingsOverride, WindowShape,
-    MM_PER_INCH,
+    LadderConfig, PolyRoofStyle, PolygonToolMode, PresetTexture, RailingMaterial, RectRoofStyle,
+    RocksConfig, RoofConfig, RoofTexture, SceneConfig, ShapeKind, StairsConfig,
+    SurfaceReliefOverride, TopParamsOverride, TopStyle, ViewMode, WindowFrameStyle,
+    WindowSettingsOverride, WindowShape, MM_PER_INCH,
 };
 use crate::stl::{to_ascii_stl, to_binary_stl};
 use crate::theme::{ThemePalette, UiTheme, UI_THEME_STORAGE_KEY};
@@ -63,6 +63,11 @@ pub struct DungeonWallsApp {
     connector_facing_quadrant: u8,
     stairs_material: ConnectorMaterial,
     ladder_material: ConnectorMaterial,
+    stairs_spiral_mode: bool,
+    spiral_stairs_radius: f32,
+    spiral_stairs_width: f32,
+    spiral_stairs_sweep_deg: f32,
+    spiral_stairs_clockwise: bool,
     selected_ids: Vec<u64>,
     clipboard_objects: Vec<crate::model::VectorObject>,
     paste_serial: u32,
@@ -155,6 +160,11 @@ impl DungeonWallsApp {
             connector_facing_quadrant: 0,
             stairs_material: ConnectorMaterial::Stone,
             ladder_material: ConnectorMaterial::Wood,
+            stairs_spiral_mode: false,
+            spiral_stairs_radius: 1.5,
+            spiral_stairs_width: 1.0,
+            spiral_stairs_sweep_deg: 270.0,
+            spiral_stairs_clockwise: false,
             selected_ids: Vec::new(),
             clipboard_objects: Vec::new(),
             paste_serial: 0,
@@ -1078,6 +1088,11 @@ impl DungeonWallsApp {
                 facing_quadrant: self.connector_facing_quadrant,
                 stairs_material: self.stairs_material,
                 ladder_material: self.ladder_material,
+                stairs_spiral: self.stairs_spiral_mode,
+                spiral_radius: self.spiral_stairs_radius,
+                spiral_width: self.spiral_stairs_width,
+                spiral_sweep_deg: self.spiral_stairs_sweep_deg,
+                spiral_clockwise: self.spiral_stairs_clockwise,
             },
             self.ui_theme,
             &mut sel,
@@ -1545,13 +1560,49 @@ impl eframe::App for DungeonWallsApp {
                         }
                         if self.active_tool == DrawTool::Stairs || self.active_tool == DrawTool::Ladder {
                             ui.separator();
-                            let dir_lbl = match self.connector_facing_quadrant % 4 {
-                                0 => "East",
-                                1 => "North",
-                                2 => "West",
-                                _ => "South",
-                            };
-                            ui.label(format!("Facing: {dir_lbl}"));
+                            let is_stairs = self.active_tool == DrawTool::Stairs;
+                            if is_stairs {
+                                ui.selectable_value(&mut self.stairs_spiral_mode, false, "Straight 2×1");
+                                ui.selectable_value(&mut self.stairs_spiral_mode, true, "Spiral");
+                            }
+                            if is_stairs && self.stairs_spiral_mode {
+                                ui.label("R:");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.spiral_stairs_radius)
+                                        .range(0.5..=8.0)
+                                        .speed(0.05)
+                                        .fixed_decimals(2)
+                                        .suffix("\""),
+                                );
+                                if self.spiral_stairs_width > self.spiral_stairs_radius {
+                                    self.spiral_stairs_width = self.spiral_stairs_radius;
+                                }
+                                ui.label("W:");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.spiral_stairs_width)
+                                        .range(0.25..=self.spiral_stairs_radius)
+                                        .speed(0.05)
+                                        .fixed_decimals(2)
+                                        .suffix("\""),
+                                );
+                                ui.label("Sweep:");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.spiral_stairs_sweep_deg)
+                                        .range(45.0..=360.0)
+                                        .speed(1.0)
+                                        .fixed_decimals(0)
+                                        .suffix("°"),
+                                );
+                                ui.checkbox(&mut self.spiral_stairs_clockwise, "CW");
+                            } else {
+                                let dir_lbl = match self.connector_facing_quadrant % 4 {
+                                    0 => "East",
+                                    1 => "North",
+                                    2 => "West",
+                                    _ => "South",
+                                };
+                                ui.label(format!("Facing: {dir_lbl}"));
+                            }
                             if ui
                                 .button("Rotate 90°")
                                 .on_hover_text("Rotate placement direction 90° (or right-click canvas)")
@@ -1561,7 +1612,6 @@ impl eframe::App for DungeonWallsApp {
                                     (self.connector_facing_quadrant + 1) % 4;
                             }
                             ui.label("Material:");
-                            let is_stairs = self.active_tool == DrawTool::Stairs;
                             let mat_ref = if is_stairs {
                                 &mut self.stairs_material
                             } else {
@@ -2364,7 +2414,7 @@ impl eframe::App for DungeonWallsApp {
                                     "Control top style globally",
                                 )
                                 .on_hover_text(
-                                    "Force all objects to use the global top style and jagged/castellation/domed parameters",
+                                    "Force all objects to use the global top style and jagged/castellation/railing/domed parameters",
                                 )
                                 .changed()
                             {
@@ -2379,6 +2429,9 @@ impl eframe::App for DungeonWallsApp {
                                         }
                                         TopStyle::Castellation => {
                                             "Square-wave toothed battlements along walls & perimeters like castle ramparts"
+                                        }
+                                        TopStyle::Railing => {
+                                            "Vertical slats topped with a continuous handrail along walls & perimeters"
                                         }
                                         TopStyle::Domed => {
                                             "Rounded bubble/mound top (applies to Filled enclosed shapes)"
@@ -2474,6 +2527,86 @@ impl eframe::App for DungeonWallsApp {
                                             2.0..=25.0,
                                         )
                                         .step_by(0.5)
+                                        .suffix(" mm"),
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+                            }
+
+                            let any_railing = self.scene.wall.top_style == TopStyle::Railing
+                                || self
+                                    .scene
+                                    .objects
+                                    .iter()
+                                    .any(|o| o.custom_top_style == Some(TopStyle::Railing));
+                            if any_railing {
+                                ui.label("Railing Material");
+                                ui.horizontal_wrapped(|ui| {
+                                    for rm in RailingMaterial::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.scene.wall.railing_material,
+                                                rm,
+                                                rm.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            self.dirty_mesh = true;
+                                        }
+                                    }
+                                });
+                                ui.label("Railing Height (mm)");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.scene.wall.railing_height_mm,
+                                            4.0..=30.0,
+                                        )
+                                        .step_by(0.5)
+                                        .suffix(" mm"),
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+                                ui.label("Slat Width (mm)");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.scene.wall.railing_slat_width_mm,
+                                            1.2..=10.0,
+                                        )
+                                        .step_by(0.2)
+                                        .suffix(" mm"),
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+                                ui.label("Slat Gap (mm)");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.scene.wall.railing_slat_gap_mm,
+                                            1.5..=20.0,
+                                        )
+                                        .step_by(0.5)
+                                        .suffix(" mm"),
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty_mesh = true;
+                                }
+                                ui.label("Handrail Height (mm)");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.scene.wall.railing_rail_height_mm,
+                                            1.2..=8.0,
+                                        )
+                                        .step_by(0.2)
                                         .suffix(" mm"),
                                     )
                                     .changed()
@@ -3197,6 +3330,8 @@ impl eframe::App for DungeonWallsApp {
                                     }
                                     let badge = if obj.is_standalone_floor() {
                                         format!("[{}|Floor]", obj.kind.type_tag())
+                                    } else if obj.is_spiral_stairs() {
+                                        "[Spiral Stairs]".to_string()
                                     } else if obj.is_stairs() {
                                         "[Stairs 2x1]".to_string()
                                     } else if obj.is_ladder() {
@@ -3489,7 +3624,226 @@ impl eframe::App for DungeonWallsApp {
                         }
                         ui.add_space(6.0);
 
-                        if obj.is_stairs() {
+                        if obj.is_spiral_stairs() {
+                            let st_accent = egui::Color32::from_rgb(206, 186, 140);
+                            let st_border = blend_rgb(list_pal.list_stroke, st_accent, 0.34);
+                            let st_id = obj.id;
+                            let target_h = connector_target_h;
+                            egui::Frame::none()
+                                .fill(list_pal.list_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, st_border))
+                                .rounding(egui::Rounding::same(5.0))
+                                .inner_margin(egui::Margin::symmetric(7.0, 5.0))
+                                .outer_margin(egui::Margin::symmetric(0.0, 2.5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.colored_label(st_accent, "🌀");
+                                        ui.strong("Spiral Stairs");
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("Rotate 90°").clicked() {
+                                                    obj.stairs.spiral_start_angle_deg =
+                                                        (obj.stairs.spiral_start_angle_deg + 90.0)
+                                                            .rem_euclid(360.0);
+                                                    obj_changed = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.small(format!(
+                                        "Connects Floor {} -> Floor {} (H: {:.1} mm)",
+                                        obj.floor_level + 1,
+                                        obj.floor_level + 2,
+                                        target_h
+                                    ));
+                                    ui.horizontal(|ui| {
+                                        ui.label("Material:");
+                                        egui::ComboBox::from_id_salt(("spiral_stairs_mat", st_id))
+                                            .width(96.0)
+                                            .selected_text(obj.stairs.material.label())
+                                            .show_ui(ui, |ui| {
+                                                for mat in ConnectorMaterial::ALL {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut obj.stairs.material,
+                                                            mat,
+                                                            mat.label(),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        obj_changed = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                                    if let ShapeKind::Circle { radius, .. } = &mut obj.kind {
+                                        ui.label("Circle Radius");
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(radius, 0.5..=8.0)
+                                                    .step_by(0.05)
+                                                    .suffix(" sq"),
+                                            )
+                                            .changed()
+                                        {
+                                            obj.stairs.spiral_width_squares =
+                                                obj.stairs.spiral_width_squares.min(*radius);
+                                            obj_changed = true;
+                                        }
+                                        let r_max = radius.abs().max(0.25);
+                                        if obj.stairs.spiral_width_squares > r_max {
+                                            obj.stairs.spiral_width_squares = r_max;
+                                        }
+                                        ui.label("Stair Width (<= Radius)");
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut obj.stairs.spiral_width_squares,
+                                                    0.25_f32.min(r_max)..=r_max,
+                                                )
+                                                .step_by(0.05)
+                                                .suffix(" sq"),
+                                            )
+                                            .changed()
+                                        {
+                                            obj_changed = true;
+                                        }
+                                        let inner_r = (r_max - obj.stairs.spiral_width_squares).max(0.0);
+                                        if inner_r < 0.07 {
+                                            ui.small("Full-radius treads around central column");
+                                        } else {
+                                            ui.small(format!(
+                                                "Open inner well radius: {:.2} sq ({:.2}\")",
+                                                inner_r,
+                                                inner_r * sq_in
+                                            ));
+                                        }
+                                    }
+
+                                    ui.add_space(4.0);
+                                    ui.label("Revolution Sweep Dial (45°–360°):");
+                                    ui.horizontal(|ui| {
+                                        if draw_spiral_sweep_dial(
+                                            ui,
+                                            &mut obj.stairs.spiral_sweep_deg,
+                                            obj.stairs.spiral_start_angle_deg,
+                                            obj.stairs.spiral_clockwise,
+                                            st_accent,
+                                        ) {
+                                            obj_changed = true;
+                                        }
+                                        ui.vertical(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(
+                                                        &mut obj.stairs.spiral_sweep_deg,
+                                                    )
+                                                    .range(45.0..=360.0)
+                                                    .speed(1.0)
+                                                    .fixed_decimals(0)
+                                                    .suffix("°"),
+                                                )
+                                                .changed()
+                                            {
+                                                obj_changed = true;
+                                            }
+                                            ui.horizontal(|ui| {
+                                                for deg in [90.0_f32, 180.0, 270.0, 360.0] {
+                                                    if ui
+                                                        .small_button(format!("{deg:.0}°"))
+                                                        .clicked()
+                                                    {
+                                                        obj.stairs.spiral_sweep_deg = deg;
+                                                        obj_changed = true;
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    });
+                                    ui.label("Start Angle");
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut obj.stairs.spiral_start_angle_deg,
+                                                0.0..=360.0,
+                                            )
+                                            .step_by(5.0)
+                                            .suffix("°"),
+                                        )
+                                        .changed()
+                                    {
+                                        obj_changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut obj.stairs.spiral_clockwise,
+                                            "Turn Clockwise",
+                                        )
+                                        .changed()
+                                    {
+                                        obj_changed = true;
+                                    }
+                                    ui.label("Step Count");
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut obj.stairs.step_count, 3..=32)
+                                                .suffix(" steps"),
+                                        )
+                                        .changed()
+                                    {
+                                        obj_changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(&mut obj.stairs.solid_base, "Solid Masonry Base")
+                                        .changed()
+                                    {
+                                        obj_changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut obj.stairs.side_rails,
+                                            "Outer Handrail / Curb",
+                                        )
+                                        .changed()
+                                    {
+                                        obj_changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut obj.stairs.cut_upper_floor,
+                                            "Cut opening in floor above",
+                                        )
+                                        .changed()
+                                    {
+                                        obj_changed = true;
+                                    }
+                                    let mut custom_h_on = obj.custom_height_mm.is_some();
+                                    if ui
+                                        .checkbox(&mut custom_h_on, "Custom Rise Height")
+                                        .changed()
+                                    {
+                                        obj.custom_height_mm = if custom_h_on {
+                                            Some(target_h)
+                                        } else {
+                                            None
+                                        };
+                                        obj_changed = true;
+                                    }
+                                    if let Some(ch) = &mut obj.custom_height_mm {
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(ch, 10.0..=140.0)
+                                                    .step_by(0.5)
+                                                    .suffix(" mm"),
+                                            )
+                                            .changed()
+                                        {
+                                            obj_changed = true;
+                                        }
+                                    }
+                                });
+                        } else if obj.is_stairs() {
                             let st_accent = egui::Color32::from_rgb(206, 186, 140);
                             let st_border = blend_rgb(list_pal.list_stroke, st_accent, 0.34);
                             let st_id = obj.id;
@@ -4631,6 +4985,78 @@ impl eframe::App for DungeonWallsApp {
                                                             2.0..=25.0,
                                                         )
                                                         .step_by(0.5)
+                                                        .suffix(" mm"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                            } else if cur_ts == TopStyle::Railing {
+                                                ui.label("Railing Material");
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for rm in RailingMaterial::ALL {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut tp.railing_material,
+                                                                rm,
+                                                                rm.label(),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            obj_changed = true;
+                                                        }
+                                                    }
+                                                });
+                                                ui.label("Railing Height (mm)");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut tp.railing_height_mm,
+                                                            4.0..=30.0,
+                                                        )
+                                                        .step_by(0.5)
+                                                        .suffix(" mm"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Slat Width (mm)");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut tp.railing_slat_width_mm,
+                                                            1.2..=10.0,
+                                                        )
+                                                        .step_by(0.2)
+                                                        .suffix(" mm"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Slat Gap (mm)");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut tp.railing_slat_gap_mm,
+                                                            1.5..=20.0,
+                                                        )
+                                                        .step_by(0.5)
+                                                        .suffix(" mm"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    obj_changed = true;
+                                                }
+                                                ui.label("Handrail Height (mm)");
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut tp.railing_rail_height_mm,
+                                                            1.2..=8.0,
+                                                        )
+                                                        .step_by(0.2)
                                                         .suffix(" mm"),
                                                     )
                                                     .changed()
@@ -6189,6 +6615,87 @@ where
             }
         }
     });
+}
+
+fn draw_spiral_sweep_dial(
+    ui: &mut egui::Ui,
+    sweep_deg: &mut f32,
+    start_deg: f32,
+    clockwise: bool,
+    accent: egui::Color32,
+) -> bool {
+    let desired = egui::vec2(58.0, 58.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
+    let mut changed = false;
+
+    if (resp.clicked() || resp.dragged()) && rect.width() > 1.0 {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let c = rect.center();
+            let raw_ang_deg = (-(pos.y - c.y)).atan2(pos.x - c.x).to_degrees();
+            let dir_sign = if clockwise { -1.0_f32 } else { 1.0_f32 };
+            let mut rel = ((raw_ang_deg - start_deg) * dir_sign).rem_euclid(360.0);
+            if rel < 22.5 && *sweep_deg > 270.0 {
+                rel = 360.0;
+            }
+            let snap_step = if ui.input(|i| i.modifiers.shift) {
+                15.0
+            } else {
+                5.0
+            };
+            let snapped = (rel / snap_step).round() * snap_step;
+            let new_sweep = snapped.clamp(45.0, 360.0);
+            if (new_sweep - *sweep_deg).abs() > 1e-3 {
+                *sweep_deg = new_sweep;
+                changed = true;
+            }
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let c = rect.center();
+        let r = 24.0_f32;
+        painter.circle(
+            c,
+            r,
+            egui::Color32::from_rgb(24, 28, 36),
+            egui::Stroke::new(1.2_f32, egui::Color32::from_gray(85)),
+        );
+        for k in 0..8 {
+            let ang = ((start_deg + (k as f32) * 45.0) as f32).to_radians();
+            let d = egui::vec2(ang.cos(), -ang.sin());
+            painter.line_segment(
+                [c + d * (r - 3.5), c + d * r],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(110)),
+            );
+        }
+
+        let dir_sign = if clockwise { -1.0_f32 } else { 1.0_f32 };
+        let sweep_c = sweep_deg.clamp(45.0, 360.0);
+        let n_seg = ((sweep_c / 8.0).ceil() as usize).max(6);
+        let arc_pts: Vec<egui::Pos2> = (0..=n_seg)
+            .map(|k| {
+                let a = (start_deg + dir_sign * sweep_c * (k as f32 / n_seg as f32)).to_radians();
+                c + egui::vec2(a.cos(), -a.sin()) * (r - 5.0)
+            })
+            .collect();
+        painter.add(egui::Shape::line(arc_pts, egui::Stroke::new(3.0_f32, accent)));
+
+        let end_ang = (start_deg + dir_sign * sweep_c).to_radians();
+        let knob = c + egui::vec2(end_ang.cos(), -end_ang.sin()) * (r - 5.0);
+        painter.circle_filled(knob, 4.2, egui::Color32::from_rgb(245, 214, 112));
+        painter.text(
+            c,
+            egui::Align2::CENTER_CENTER,
+            format!("{:.0}°", *sweep_deg),
+            egui::FontId::proportional(11.0),
+            egui::Color32::WHITE,
+        );
+    }
+
+    let resp = resp.on_hover_text("Drag dial to set revolution sweep (45°–360°; Shift snaps 15°)");
+    let _ = resp;
+    changed
 }
 
 #[cfg(target_arch = "wasm32")]

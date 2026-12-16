@@ -184,6 +184,23 @@ impl Heightmap {
         a + (b - a) * ty
     }
 
+    pub fn sample_tiled_filtered(&self, u: f32, v: f32, du_tiles: f32, dv_tiles: f32) -> f32 {
+        if du_tiles <= 0.035 && dv_tiles <= 0.035 {
+            return self.sample_tiled(u, v);
+        }
+        let nx = (du_tiles / 0.035).ceil().clamp(1.0, 5.0) as usize;
+        let ny = (dv_tiles / 0.035).ceil().clamp(1.0, 5.0) as usize;
+        let mut sum = 0.0_f32;
+        for iy in 0..ny {
+            let oy = ((iy as f32 + 0.5) / ny as f32 - 0.5) * dv_tiles;
+            for ix in 0..nx {
+                let ox = ((ix as f32 + 0.5) / nx as f32 - 0.5) * du_tiles;
+                sum += self.sample_tiled(u + ox, v + oy);
+            }
+        }
+        sum / ((nx * ny) as f32)
+    }
+
     pub fn to_preview_rgba(&self, target_size: usize) -> Vec<u8> {
         let sz = target_size.max(1);
         let mut rgba = Vec::with_capacity(sz * sz * 4);

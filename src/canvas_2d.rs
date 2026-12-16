@@ -13,7 +13,8 @@ use crate::geometry_2d::{
     project_point_onto_centerline, rdp_simplify, rect_corners_grid, rect_roof_frame_mm,
     rotate_shape_from_snapshot, sample_centerline_at_t, sample_closed_loop_evenly,
     shape_centerline_points_grid, shape_holes_grid, shape_holes_mm, snap_point,
-    snap_polygon_angle, snap_scalar, split_centerline_by_openings, translate_object,
+    snap_polygon_angle, snap_scalar, spiral_stairs_projection_loops_grid,
+    split_centerline_by_openings, translate_object,
 };
 use crate::model::{
     ColumnMaterial, ColumnShape, ConnectorMaterial, DoorFrameStyle, DrawTool, FillMode,
@@ -47,6 +48,11 @@ pub struct ConnectorToolParams {
     pub facing_quadrant: u8,
     pub stairs_material: ConnectorMaterial,
     pub ladder_material: ConnectorMaterial,
+    pub stairs_spiral: bool,
+    pub spiral_radius: f32,
+    pub spiral_width: f32,
+    pub spiral_sweep_deg: f32,
+    pub spiral_clockwise: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +107,7 @@ enum DragOperation {
         pivot: Vec2,
         start_pointer_angle: f32,
         start_shape: ShapeKind,
+        start_spiral_deg: f32,
         current_delta_rad: f32,
         undo_pushed: bool,
     },
@@ -823,10 +830,21 @@ impl Canvas2DState {
                             *undo_pushed = true;
                         }
                         if let Some(obj) = scene.objects.iter_mut().find(|o| o.id == *obj_id) {
-                            if let ShapeKind::Circle { center, radius, .. } = &mut obj.kind {
+                            let is_spiral = obj.is_spiral_stairs();
+                            let new_r = if let ShapeKind::Circle { center, radius, .. } = &mut obj.kind {
                                 let c = Vec2::from_array(*center);
                                 let inc = if snap > 0.0 { snap } else { 0.05 };
-                                *radius = snap_scalar(c.distance(w_raw), inc).max(0.25);
+                                let r_min = if is_spiral { 0.5 } else { 0.25 };
+                                *radius = snap_scalar(c.distance(w_raw), inc).max(r_min);
+                                Some(*radius)
+                            } else {
+                                None
+                            };
+                            if let Some(nr) = new_r {
+                                if is_spiral {
+                                    obj.stairs.spiral_width_squares =
+                                        obj.stairs.spiral_width_squares.min(nr);
+                                }
                             }
                             action = Canvas2DAction::SceneModified {
                                 status: None,
@@ -838,6 +856,7 @@ impl Canvas2DState {
                         pivot,
                         start_pointer_angle,
                         start_shape,
+                        start_spiral_deg,
                         current_delta_rad,
                         undo_pushed,
                     } => {
@@ -855,6 +874,12 @@ impl Canvas2DState {
                                 || ui.input(|i| i.modifiers.shift);
                             let applied_delta = if snap_angles {
                                 match start_shape {
+                                    ShapeKind::Circle { .. } => {
+                                        let step = std::f32::consts::PI / 12.0;
+                                        let start_rad = start_spiral_deg.to_radians();
+                                        let snapped = ((start_rad + delta) / step).round() * step;
+                                        snapped - start_rad
+                                    }
                                     ShapeKind::Rectangle {
                                         rotation_rad: r0, ..
                                     } => {
@@ -885,12 +910,18 @@ impl Canvas2DState {
                                 }
                                 if let Some(obj) = scene.objects.iter_mut().find(|o| o.id == *obj_id)
                                 {
-                                    rotate_shape_from_snapshot(
-                                        start_shape,
-                                        &mut obj.kind,
-                                        *pivot,
-                                        applied_delta,
-                                    );
+                                    if obj.is_spiral_stairs() {
+                                        obj.stairs.spiral_start_angle_deg =
+                                            (*start_spiral_deg + applied_delta.to_degrees())
+                                                .rem_euclid(360.0);
+                                    } else {
+                                        rotate_shape_from_snapshot(
+                                            start_shape,
+                                            &mut obj.kind,
+                                            *pivot,
+                                            applied_delta,
+                                        );
+                                    }
                                 }
                                 *current_delta_rad = applied_delta;
                                 action = Canvas2DAction::SceneModified { status: None };
@@ -954,6 +985,15 @@ impl Canvas2DState {
         };
         let stem_px = 24.0_f32;
         match &obj.kind {
+            ShapeKind::Circle { center, radius, .. } if obj.is_spiral_stairs() => {
+                let pivot = Vec2::from_array(*center);
+                let ang = obj.stairs.spiral_start_angle_deg.to_radians();
+                let uy = Vec2::new(ang.cos(), ang.sin());
+                let anchor_g = pivot + uy * radius.abs().max(0.2);
+                let anchor_scr = self.grid_to_screen(anchor_g, rect);
+                let knob_scr = anchor_scr + EguiVec2::new(uy.x, -uy.y) * stem_px;
+                Some((pivot, anchor_scr, knob_scr))
+            }
             ShapeKind::Rectangle {
                 min,
                 max,
@@ -1037,6 +1077,7 @@ impl Canvas2DState {
                     pivot,
                     start_pointer_angle: start_ang,
                     start_shape: obj.kind.clone(),
+                    start_spiral_deg: obj.stairs.spiral_start_angle_deg,
                     current_delta_rad: 0.0,
                     undo_pushed: false,
                 });
@@ -1425,14 +1466,41 @@ impl Canvas2DState {
             return Canvas2DAction::RotateConnectorFacing;
         }
         if response.clicked_by(egui::PointerButton::Primary) {
+            undo_snapshot_cb(scene);
+            let n = scene.objects.len() + 1;
+            if is_stairs && params.stairs_spiral {
+                let center = snap_point(w_raw, scene.grid.snap_increment);
+                let r = params.spiral_radius.clamp(0.5, 8.0);
+                let id = scene.add_object(
+                    format!("Spiral Stairs {n}"),
+                    ShapeKind::Circle {
+                        center: [center.x, center.y],
+                        radius: r,
+                        segments: 32,
+                    },
+                    FillMode::Stairs,
+                );
+                if let Some(o) = scene.objects.iter_mut().find(|o| o.id == id) {
+                    o.stairs.material = params.stairs_material;
+                    o.stairs.step_count = 12;
+                    o.stairs.spiral_width_squares =
+                        params.spiral_width.clamp(0.25_f32.min(r), r);
+                    o.stairs.spiral_sweep_deg = params.spiral_sweep_deg.clamp(45.0, 360.0);
+                    o.stairs.spiral_start_angle_deg =
+                        ((params.facing_quadrant % 4) as f32 * 90.0) % 360.0;
+                    o.stairs.spiral_clockwise = params.spiral_clockwise;
+                }
+                *selected_ids = vec![id];
+                return Canvas2DAction::SceneModified {
+                    status: Some("Placed Spiral Stairs connecting up to next floor.".into()),
+                };
+            }
             let (min, max, rotation_rad) = Self::connector_placement_rect(
                 w_raw,
                 is_stairs,
                 params.facing_quadrant,
                 scene.grid.snap_increment,
             );
-            undo_snapshot_cb(scene);
-            let n = scene.objects.len() + 1;
             let (name, fill_mode) = if is_stairs {
                 (format!("Stairs {n}"), FillMode::Stairs)
             } else {
@@ -2287,7 +2355,25 @@ impl Canvas2DState {
                     }
                 }
 
-                if obj.is_connector() {
+                if obj.is_spiral_stairs() {
+                    if let ShapeKind::Circle { center, radius, .. } = obj.kind {
+                        self.draw_spiral_stairs_2d(
+                            painter,
+                            rect,
+                            center,
+                            radius,
+                            obj.stairs.spiral_width_squares,
+                            obj.stairs.spiral_start_angle_deg,
+                            obj.stairs.spiral_sweep_deg,
+                            obj.stairs.spiral_clockwise,
+                            obj.stairs.step_count,
+                            obj.stairs.material,
+                            sq_mm,
+                            false,
+                            alpha,
+                        );
+                    }
+                } else if obj.is_connector() {
                     self.draw_connector_2d_kind(
                         painter,
                         rect,
@@ -2506,7 +2592,25 @@ impl Canvas2DState {
                 }
             }
 
-            if obj.is_connector() {
+            if obj.is_spiral_stairs() {
+                if let ShapeKind::Circle { center, radius, .. } = obj.kind {
+                    self.draw_spiral_stairs_2d(
+                        painter,
+                        rect,
+                        center,
+                        radius,
+                        obj.stairs.spiral_width_squares,
+                        obj.stairs.spiral_start_angle_deg,
+                        obj.stairs.spiral_sweep_deg,
+                        obj.stairs.spiral_clockwise,
+                        obj.stairs.step_count,
+                        obj.stairs.material,
+                        sq_mm,
+                        is_sel,
+                        1.0,
+                    );
+                }
+            } else if obj.is_connector() {
                 self.draw_connector_2d_kind(
                     painter,
                     rect,
@@ -2651,7 +2755,7 @@ impl Canvas2DState {
 
             // 2. Draw vector centerline (distinguishing Straight/Shapes vs Freehand)
             let (pts, closed, is_freehand) = shape_centerline_points_grid(&obj.kind);
-            if pts.len() >= 2 {
+            if !obj.is_spiral_stairs() && pts.len() >= 2 {
                 let line_col = if is_sel {
                     Color32::WHITE
                 } else if is_freehand {
@@ -2853,6 +2957,8 @@ impl Canvas2DState {
                     }
                 } else if obj.is_standalone_floor() {
                     "FLOOR"
+                } else if obj.is_spiral_stairs() {
+                    ""
                 } else if obj.is_stairs() {
                     ""
                 } else if obj.is_ladder() {
@@ -2963,6 +3069,9 @@ impl Canvas2DState {
                             let piv_scr = self.grid_to_screen(pivot, rect);
                             painter.circle(piv_scr, 3.5, rot_col, handle_stroke);
                             let label = match &obj.kind {
+                                ShapeKind::Circle { .. } if obj.is_spiral_stairs() => {
+                                    format!("{:.0}°", obj.stairs.spiral_start_angle_deg)
+                                }
                                 ShapeKind::Rectangle { rotation_rad, .. } => {
                                     format!("{:.0}°", rotation_rad.to_degrees())
                                 }
@@ -3529,39 +3638,67 @@ impl Canvas2DState {
         } else if tool == DrawTool::Stairs || tool == DrawTool::Ladder {
             if let Some(w_raw) = world_raw {
                 let is_stairs = tool == DrawTool::Stairs;
-                let (min, max, rotation_rad) = Self::connector_placement_rect(
-                    w_raw,
-                    is_stairs,
-                    connector_params.facing_quadrant,
-                    scene.grid.snap_increment,
-                );
-                let ghost_kind = ShapeKind::Rectangle {
-                    min,
-                    max,
-                    rotation_rad,
-                };
-                let (count, mat) = if is_stairs {
-                    (8, connector_params.stairs_material)
+                if is_stairs && connector_params.stairs_spiral {
+                    let c = snap_point(w_raw, scene.grid.snap_increment);
+                    let r = connector_params.spiral_radius.clamp(0.5, 8.0);
+                    let start_deg = ((connector_params.facing_quadrant % 4) as f32 * 90.0) % 360.0;
+                    self.draw_spiral_stairs_2d(
+                        painter,
+                        rect,
+                        [c.x, c.y],
+                        r,
+                        connector_params.spiral_width.min(r),
+                        start_deg,
+                        connector_params.spiral_sweep_deg.clamp(45.0, 360.0),
+                        connector_params.spiral_clockwise,
+                        12,
+                        connector_params.stairs_material,
+                        scene.grid.square_size_mm().max(1.0),
+                        true,
+                        0.75,
+                    );
+                    cursor_snapped = Some(c);
+                    measure_label = Some(format!(
+                        "Spiral R={:.2}\" {:.0}° ({}) — R-click rotate",
+                        r * sq_in,
+                        connector_params.spiral_sweep_deg.clamp(45.0, 360.0),
+                        connector_params.stairs_material.label()
+                    ));
                 } else {
-                    (7, connector_params.ladder_material)
-                };
-                self.draw_connector_2d_kind(
-                    painter,
-                    rect,
-                    &ghost_kind,
-                    is_stairs,
-                    count,
-                    mat,
-                    true,
-                    0.75,
-                );
-                let center = Vec2::new(0.5 * (min[0] + max[0]), 0.5 * (min[1] + max[1]));
-                cursor_snapped = Some(center);
-                measure_label = Some(if is_stairs {
-                    format!("Stairs 2x1 ({}) — R-click rotate", mat.label())
-                } else {
-                    format!("Ladder 1x1 ({}) — R-click rotate", mat.label())
-                });
+                    let (min, max, rotation_rad) = Self::connector_placement_rect(
+                        w_raw,
+                        is_stairs,
+                        connector_params.facing_quadrant,
+                        scene.grid.snap_increment,
+                    );
+                    let ghost_kind = ShapeKind::Rectangle {
+                        min,
+                        max,
+                        rotation_rad,
+                    };
+                    let (count, mat) = if is_stairs {
+                        (8, connector_params.stairs_material)
+                    } else {
+                        (7, connector_params.ladder_material)
+                    };
+                    self.draw_connector_2d_kind(
+                        painter,
+                        rect,
+                        &ghost_kind,
+                        is_stairs,
+                        count,
+                        mat,
+                        true,
+                        0.75,
+                    );
+                    let center = Vec2::new(0.5 * (min[0] + max[0]), 0.5 * (min[1] + max[1]));
+                    cursor_snapped = Some(center);
+                    measure_label = Some(if is_stairs {
+                        format!("Stairs 2x1 ({}) — R-click rotate", mat.label())
+                    } else {
+                        format!("Ladder 1x1 ({}) — R-click rotate", mat.label())
+                    });
+                }
             }
         }
 
@@ -3696,6 +3833,134 @@ impl Canvas2DState {
             let base = g2s(u1 - 0.10, depth_v * 0.5);
             painter.line_segment([base, tip], Stroke::new(1.6_f32, stroke_col));
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_spiral_stairs_2d(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        center: [f32; 2],
+        radius: f32,
+        width_squares: f32,
+        start_angle_deg: f32,
+        sweep_deg: f32,
+        clockwise: bool,
+        step_count: u32,
+        material: ConnectorMaterial,
+        sq_mm: f32,
+        is_sel: bool,
+        alpha: f32,
+    ) {
+        let c = Vec2::from_array(center);
+        let r_out = radius.abs().max(0.2);
+        let w = width_squares.clamp(0.15_f32.min(r_out), r_out);
+        let r_in_raw = (r_out - w).max(0.0);
+        let r_in = if r_in_raw >= 0.07 { r_in_raw } else { 0.0 };
+        let sweep = sweep_deg.clamp(45.0, 360.0);
+        let steps = step_count.clamp(3, 32) as usize;
+
+        let (base_fill, line_rgb) = match material {
+            ConnectorMaterial::Wood => (
+                Color32::from_rgba_unmultiplied(156, 108, 68, 128),
+                Color32::from_rgb(232, 192, 140),
+            ),
+            ConnectorMaterial::Iron => (
+                Color32::from_rgba_unmultiplied(64, 72, 84, 148),
+                Color32::from_rgb(178, 194, 214),
+            ),
+            ConnectorMaterial::Stone => (
+                Color32::from_rgba_unmultiplied(136, 140, 146, 132),
+                Color32::from_rgb(220, 224, 232),
+            ),
+        };
+        let stroke_col = if is_sel {
+            scale_alpha(Color32::from_rgb(245, 214, 112), alpha)
+        } else {
+            scale_alpha(line_rgb, alpha)
+        };
+        let border_stroke = Stroke::new(if is_sel { 1.8_f32 } else { 1.3_f32 }, stroke_col);
+
+        let c_scr = self.grid_to_screen(c, rect);
+        let r_px = (self.grid_to_screen(c + Vec2::X * r_out, rect).x - c_scr.x).abs();
+        if sweep < 359.5 {
+            painter.circle_stroke(
+                c_scr,
+                r_px,
+                Stroke::new(0.9_f32, scale_alpha(line_rgb, alpha * 0.28)),
+            );
+        }
+
+        let (outer_grid, opt_hole_grid) = spiral_stairs_projection_loops_grid(
+            center,
+            radius,
+            width_squares,
+            start_angle_deg,
+            sweep,
+            clockwise,
+        );
+        let outer_mm: Vec<Vec2> = outer_grid.iter().map(|&p| p * sq_mm).collect();
+        let holes_mm: Vec<Vec<Vec2>> = opt_hole_grid
+            .iter()
+            .map(|h| h.iter().map(|&p| p * sq_mm).collect())
+            .collect();
+        self.paint_footprint_fill(
+            painter,
+            rect,
+            &outer_mm,
+            &holes_mm,
+            sq_mm,
+            scale_alpha(base_fill, alpha),
+        );
+
+        let outer_scr: Vec<Pos2> = outer_grid
+            .iter()
+            .map(|&p| self.grid_to_screen(p, rect))
+            .collect();
+        painter.add(egui::Shape::closed_line(outer_scr, border_stroke));
+        if let Some(h) = &opt_hole_grid {
+            let h_scr: Vec<Pos2> = h.iter().map(|&p| self.grid_to_screen(p, rect)).collect();
+            painter.add(egui::Shape::closed_line(h_scr, border_stroke));
+        }
+
+        let start_rad = start_angle_deg.to_radians();
+        let dir_sign = if clockwise { -1.0_f32 } else { 1.0_f32 };
+        let sweep_rad = sweep.to_radians();
+        let tread_stroke = Stroke::new(1.05_f32, scale_alpha(line_rgb, alpha * 0.85));
+        for k in 0..=steps {
+            let ang = start_rad + dir_sign * sweep_rad * (k as f32 / steps as f32);
+            let dir = Vec2::new(ang.cos(), ang.sin());
+            let p_in = c + dir * r_in;
+            let p_out = c + dir * r_out;
+            painter.line_segment(
+                [self.grid_to_screen(p_in, rect), self.grid_to_screen(p_out, rect)],
+                tread_stroke,
+            );
+        }
+
+        // Curved "UP" direction arc + arrowhead toward top step
+        let r_mid = (0.5 * (r_in + r_out)).max(0.18 * r_out);
+        let arc_segs = 18usize;
+        let a0 = start_rad + dir_sign * sweep_rad * 0.12;
+        let a1 = start_rad + dir_sign * sweep_rad * 0.88;
+        let arrow_pts: Vec<Pos2> = (0..=arc_segs)
+            .map(|i| {
+                let ang = a0 + (a1 - a0) * (i as f32 / arc_segs as f32);
+                let p = c + Vec2::new(ang.cos(), ang.sin()) * r_mid;
+                self.grid_to_screen(p, rect)
+            })
+            .collect();
+        let arrow_stroke = Stroke::new(1.7_f32, stroke_col);
+        painter.add(egui::Shape::line(arrow_pts, arrow_stroke));
+        let tip_g = c + Vec2::new(a1.cos(), a1.sin()) * r_mid;
+        let tan_g = Vec2::new(-a1.sin(), a1.cos()) * dir_sign;
+        let rad_g = Vec2::new(a1.cos(), a1.sin());
+        let arm_l = (0.20 * (r_out - r_in)).clamp(0.08, 0.25);
+        let tip_scr = self.grid_to_screen(tip_g, rect);
+        let w_a = self.grid_to_screen(tip_g - tan_g * arm_l * 1.4 + rad_g * arm_l, rect);
+        let w_b = self.grid_to_screen(tip_g - tan_g * arm_l * 1.4 - rad_g * arm_l, rect);
+        painter.line_segment([tip_scr, w_a], arrow_stroke);
+        painter.line_segment([tip_scr, w_b], arrow_stroke);
     }
 
     fn draw_roof_2d_overlay(

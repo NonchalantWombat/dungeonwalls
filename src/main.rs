@@ -95,11 +95,12 @@ mod tests {
     use crate::model::{
         BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DoorFrameStyle,
         DoorSettingsOverride, FillMode, FloorConfig, FloorTexture, GlobalOverrides, GridConfig,
-        GrimeOverride, LadderConfig, ObjectOverrides, PolyRoofStyle, PresetTexture, RectRoofStyle,
-        ReferenceImageConfig, RegularPolyInfo, RocksConfig, RoofConfig, RoofTexture, SceneConfig,
-        ShapeKind, StairsConfig, SurfaceReliefOverride, TopParamsOverride, TopStyle, VectorObject,
-        ViewMode, WallColumn, WallConfig, WallDoor, WallPinHole, WallWindow, WindowFrameStyle,
-        WindowSettingsOverride, WindowShape, MAX_FLOORS, MAX_GRID_SQUARES, MAX_ROOF_HEIGHT_MM,
+        GrimeOverride, LadderConfig, ObjectOverrides, PolyRoofStyle, PresetTexture, RailingMaterial,
+        RectRoofStyle, ReferenceImageConfig, RegularPolyInfo, RocksConfig, RoofConfig, RoofTexture,
+        SceneConfig, ShapeKind, StairsConfig, SurfaceReliefOverride, TopParamsOverride, TopStyle,
+        VectorObject, ViewMode, WallColumn, WallConfig, WallDoor, WallPinHole, WallWindow,
+        WindowFrameStyle, WindowSettingsOverride, WindowShape, MAX_FLOORS, MAX_GRID_SQUARES,
+        MAX_ROOF_HEIGHT_MM,
     };
     use crate::stl::{to_ascii_stl, to_binary_stl};
     use crate::viewport::{pick_object_id, OrbitCamera};
@@ -3246,6 +3247,11 @@ mod tests {
                     castellation_height_mm: 7.0,
                     castellation_tooth_mm: 8.0,
                     castellation_gap_mm: 6.0,
+                    railing_height_mm: 12.0,
+                    railing_slat_width_mm: 2.2,
+                    railing_slat_gap_mm: 4.5,
+                    railing_rail_height_mm: 2.4,
+                    railing_material: RailingMaterial::Wood,
                     dome_height_mm: 12.0,
                     dome_roundness: 0.5,
                 }),
@@ -4577,6 +4583,11 @@ mod tests {
             castellation_height_mm: 12.0,
             castellation_tooth_mm: 10.0,
             castellation_gap_mm: 5.0,
+            railing_height_mm: 12.0,
+            railing_slat_width_mm: 2.2,
+            railing_slat_gap_mm: 4.5,
+            railing_rail_height_mm: 2.4,
+            railing_material: RailingMaterial::Wood,
             dome_height_mm: 15.0,
             dome_roundness: 0.5,
         });
@@ -4598,6 +4609,278 @@ mod tests {
         assert_eq!(legacy_wall.castellation_height_mm, 7.0);
         assert_eq!(legacy_wall.castellation_tooth_mm, 8.0);
         assert_eq!(legacy_wall.castellation_gap_mm, 6.0);
+        assert_eq!(legacy_wall.railing_height_mm, 12.0);
+        assert_eq!(legacy_wall.railing_slat_width_mm, 2.2);
+        assert_eq!(legacy_wall.railing_slat_gap_mm, 4.5);
+        assert_eq!(legacy_wall.railing_rail_height_mm, 2.4);
+        assert_eq!(legacy_wall.railing_material, RailingMaterial::Wood);
+    }
+
+    #[test]
+    fn railing_top_style_all_shapes_materials_and_overrides_are_watertight() {
+        let mut flat_scene = SceneConfig::empty();
+        flat_scene.texture.preset = PresetTexture::None;
+        flat_scene.texture.relief_depth_mm = 0.0;
+        flat_scene.wall.height_mm = 30.0;
+        flat_scene.wall.thickness_mm = 6.35;
+        flat_scene.wall.top_style = TopStyle::Railing;
+        flat_scene.wall.railing_height_mm = 12.0;
+        flat_scene.wall.railing_slat_width_mm = 2.2;
+        flat_scene.wall.railing_slat_gap_mm = 5.0;
+        flat_scene.wall.railing_rail_height_mm = 2.4;
+        flat_scene.wall.railing_material = RailingMaterial::Wood;
+
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+        let mut tex_scene = flat_scene.clone();
+        tex_scene.texture.preset = PresetTexture::StoneBrick;
+        tex_scene.texture.relief_depth_mm = 1.2;
+        tex_scene.texture.mesh_step_mm = 2.0;
+
+        // 1. Open StraightPolyline: verify handrail top at 42mm, deck at 30mm, open gaps between slats & continuous rail
+        let line_obj = VectorObject {
+            id: 701,
+            name: "BalustradeLine".into(),
+            visible: true,
+            floor_level: 0,
+            kind: ShapeKind::StraightPolyline {
+                points: vec![[1.0, 2.0], [6.0, 2.0]],
+                closed: false,
+            },
+            fill_mode: FillMode::Hollow,
+            custom_height_mm: None,
+            custom_thickness_mm: None,
+            custom_top_style: None,
+            overrides: ObjectOverrides::default(),
+            doors: Vec::new(),
+            windows: Vec::new(),
+            floor: None,
+            rocks: RocksConfig::default(),
+            roof: RoofConfig::default(),
+            columns: Vec::new(),
+            pin_holes: Vec::new(),
+            stairs: StairsConfig::default(),
+            ladder: LadderConfig::default(),
+        };
+        assert!(!line_obj.pin_holes_top_eligible(&flat_scene));
+
+        let line_flat = build_single_object_mesh(&flat_scene, &line_obj, None);
+        assert_watertight_2_manifold(&line_flat, "railing_line_flat");
+        let max_z = line_flat
+            .vertices
+            .iter()
+            .map(|v| v.position[2])
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (max_z - 42.0).abs() < 0.05,
+            "handrail top should reach wall_h + railing_h (42.0 mm), got {max_z}"
+        );
+        assert!(
+            line_flat
+                .vertices
+                .iter()
+                .any(|v| (v.position[2] - 30.0).abs() < 0.05),
+            "wall deck beneath slats should remain at wall_h (30.0 mm)"
+        );
+
+        // Sweep horizontal rays across Y=2.0" (50.8mm) at slat mid-height Z=34.5mm and handrail height Z=40.8mm
+        let y_mid = 2.0 * 25.4;
+        let mut saw_slat_hit = false;
+        let mut saw_gap_x: Option<f32> = None;
+        for step in 0..80 {
+            let x = 35.0 + (step as f32) * 1.1;
+            let slat_hits = ray_triangle_hit_count(
+                &line_flat,
+                glam::Vec3::new(x, y_mid - 20.0, 34.5),
+                glam::Vec3::Y,
+                40.0,
+            );
+            if slat_hits >= 2 {
+                saw_slat_hit = true;
+            } else if slat_hits == 0 {
+                saw_gap_x.get_or_insert(x);
+            }
+        }
+        assert!(saw_slat_hit, "railing should have solid slats at Z=34.5mm");
+        let gap_x = saw_gap_x.expect("railing should have open gaps between slats at Z=34.5mm");
+        let rail_hits_above_gap = ray_triangle_hit_count(
+            &line_flat,
+            glam::Vec3::new(gap_x, y_mid - 20.0, 40.8),
+            glam::Vec3::Y,
+            40.0,
+        );
+        assert!(
+            rail_hits_above_gap >= 2,
+            "continuous handrail at Z=40.8mm must span across slat gap at x={gap_x:.2}"
+        );
+
+        let line_tex = build_single_object_mesh(&tex_scene, &line_obj, Some(&hm));
+        assert_watertight_2_manifold(&line_tex, "railing_line_textured");
+
+        // 2. Open FreehandSquiggle curve
+        let freehand_obj = VectorObject {
+            id: 702,
+            name: "BalustradeCurve".into(),
+            kind: ShapeKind::FreehandSquiggle {
+                points: vec![[1.0, 4.0], [2.5, 4.8], [4.2, 3.6], [6.0, 4.4]],
+                closed: false,
+                smooth_passes: 2,
+                snap_points: false,
+            },
+            ..line_obj.clone()
+        };
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&flat_scene, &freehand_obj, None),
+            "railing_freehand_flat",
+        );
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&tex_scene, &freehand_obj, Some(&hm)),
+            "railing_freehand_textured",
+        );
+
+        // 3. Hollow Rectangle with Door AND Window: doorway stops railing at door break
+        let rect_hollow = VectorObject {
+            id: 703,
+            name: "BalconyRoom".into(),
+            kind: ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [5.0, 5.0],
+                rotation_rad: 0.0,
+            },
+            fill_mode: FillMode::Hollow,
+            doors: vec![WallDoor {
+                id: 801,
+                t: 0.125,
+                width_squares: 1.0,
+                height_pct: 100.0,
+                custom_frame: None,
+                custom_lintel: None,
+            }],
+            windows: vec![WallWindow {
+                id: 802,
+                t: 0.625,
+                width_squares: 0.8,
+                height_mm: 10.0,
+                sill_height_mm: 10.0,
+                height_pct: None,
+                custom_frame: None,
+                custom_shape: None,
+            }],
+            ..line_obj.clone()
+        };
+        let rect_door_mesh = build_single_object_mesh(&flat_scene, &rect_hollow, None);
+        assert_watertight_2_manifold(&rect_door_mesh, "railing_rect_hollow_door_window_flat");
+        let door_mid_x = 3.0 * 25.4;
+        let door_y = 1.0 * 25.4;
+        let hits_at_door_rail = ray_triangle_hit_count(
+            &rect_door_mesh,
+            glam::Vec3::new(door_mid_x, door_y - 20.0, 40.8),
+            glam::Vec3::Y,
+            40.0,
+        );
+        assert_eq!(
+            hits_at_door_rail, 0,
+            "railing handrail must break cleanly at doorway"
+        );
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&tex_scene, &rect_hollow, Some(&hm)),
+            "railing_rect_hollow_door_window_textured",
+        );
+
+        // 4. Hollow Circle Tower
+        let circle_hollow = VectorObject {
+            id: 704,
+            name: "BalconyCircle".into(),
+            kind: ShapeKind::Circle {
+                center: [4.0, 4.0],
+                radius: 1.6,
+                segments: 24,
+            },
+            fill_mode: FillMode::Hollow,
+            ..line_obj.clone()
+        };
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&tex_scene, &circle_hollow, Some(&hm)),
+            "railing_circle_hollow_textured",
+        );
+
+        // 5. Filled Rectangle Keep & Filled Circle Platform with perimeter railing
+        let rect_filled = VectorObject {
+            id: 705,
+            name: "PlatformRect".into(),
+            kind: ShapeKind::Rectangle {
+                min: [1.5, 1.5],
+                max: [4.5, 4.5],
+                rotation_rad: 0.0,
+            },
+            fill_mode: FillMode::Filled,
+            ..line_obj.clone()
+        };
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&tex_scene, &rect_filled, Some(&hm)),
+            "railing_rect_filled_textured",
+        );
+        let circle_filled = VectorObject {
+            id: 706,
+            name: "PlatformCircle".into(),
+            fill_mode: FillMode::Filled,
+            ..circle_hollow.clone()
+        };
+        assert_watertight_2_manifold(
+            &build_single_object_mesh(&tex_scene, &circle_filled, Some(&hm)),
+            "railing_circle_filled_textured",
+        );
+
+        // 6. All RailingMaterial variants emit expected material_ids and stay watertight
+        for (rm, expected_mat) in [
+            (RailingMaterial::Wall, 1.0_f32),
+            (RailingMaterial::Wood, 2.0_f32),
+            (RailingMaterial::Stone, 3.0_f32),
+            (RailingMaterial::Iron, 4.0_f32),
+        ] {
+            let mut s = flat_scene.clone();
+            s.wall.railing_material = rm;
+            let m = build_single_object_mesh(&s, &line_obj, None);
+            assert_watertight_2_manifold(&m, &format!("railing_mat_{}", rm.label()));
+            assert!(
+                m.vertices
+                    .iter()
+                    .any(|v| v.position[2] > 35.0 && (v.material_id - expected_mat).abs() < 0.1),
+                "RailingMaterial::{:?} should emit material_id {expected_mat} on railing geometry",
+                rm
+            );
+        }
+
+        // 7. Per-object TopParamsOverride works accurately
+        let mut ov_scene = flat_scene.clone();
+        ov_scene.global_overrides.top_style = false;
+        let mut custom_line = line_obj.clone();
+        custom_line.custom_top_style = Some(TopStyle::Railing);
+        custom_line.overrides.top_params = Some(TopParamsOverride {
+            jagged_amplitude_mm: 6.0,
+            jagged_frequency: 1.0,
+            castellation_height_mm: 7.0,
+            castellation_tooth_mm: 8.0,
+            castellation_gap_mm: 6.0,
+            railing_height_mm: 18.0,
+            railing_slat_width_mm: 3.0,
+            railing_slat_gap_mm: 6.0,
+            railing_rail_height_mm: 3.2,
+            railing_material: RailingMaterial::Iron,
+            dome_height_mm: 15.0,
+            dome_roundness: 0.5,
+        });
+        let custom_mesh = build_single_object_mesh(&ov_scene, &custom_line, None);
+        assert_watertight_2_manifold(&custom_mesh, "railing_per_object_override");
+        let custom_max_z = custom_mesh
+            .vertices
+            .iter()
+            .map(|v| v.position[2])
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (custom_max_z - 48.0).abs() < 0.05,
+            "per-object railing override should reach 48.0 mm, got {custom_max_z}"
+        );
     }
 
     #[test]
@@ -4685,6 +4968,7 @@ mod tests {
                 solid_base: true,
                 side_rails: true,
                 cut_upper_floor: true,
+                ..StairsConfig::default()
             },
             ..floor_base.clone()
         };
@@ -6478,5 +6762,467 @@ mod tests {
         long_gable.roof.relief_depth_mm = relief_mm;
         let m_long_gable = build_single_object_mesh(&scene, &long_gable, None);
         assert_watertight_2_manifold(&m_long_gable, "elongated_gable_roof");
+    }
+
+    #[test]
+    fn test_spiral_stairs_all_modes_watertight_and_exact_floor_projection() {
+        let mut scene = SceneConfig::default();
+        scene.floors.enabled = true;
+        scene.floors.count = 2;
+        scene.wall.height_mm = 38.0;
+        let sq_mm = scene.grid.square_size_mm();
+
+        // 1. Legacy JSON deserialization of StairsConfig without spiral fields
+        let legacy_json = r#"{"material":"Stone","step_count":8,"solid_base":true,"side_rails":true,"cut_upper_floor":true}"#;
+        let parsed: StairsConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.spiral_width_squares, 1.0);
+        assert_eq!(parsed.spiral_sweep_deg, 270.0);
+        assert_eq!(parsed.spiral_start_angle_deg, 0.0);
+        assert!(!parsed.spiral_clockwise);
+
+        let st_id = scene.add_object(
+            "SpiralStairs".to_string(),
+            ShapeKind::Circle {
+                center: [4.0, 4.0],
+                radius: 2.0,
+                segments: 32,
+            },
+            FillMode::Stairs,
+        );
+        let base_spiral = scene.objects.iter().find(|o| o.id == st_id).unwrap().clone();
+        assert!(base_spiral.is_spiral_stairs());
+
+        // 2. Watertight 2-manifold verification across width, sweep (45..360), CW/CCW, solid/open, rails, step counts
+        for &width in &[1.0_f32, 2.0_f32] {
+            for &sweep in &[45.0_f32, 90.0_f32, 180.0_f32, 270.0_f32, 360.0_f32] {
+                for &cw in &[false, true] {
+                    for &solid in &[true, false] {
+                        for &rails in &[true, false] {
+                            let mut st = base_spiral.clone();
+                            st.stairs.spiral_width_squares = width;
+                            st.stairs.spiral_sweep_deg = sweep;
+                            st.stairs.spiral_start_angle_deg = if cw { 90.0 } else { 0.0 };
+                            st.stairs.spiral_clockwise = cw;
+                            st.stairs.solid_base = solid;
+                            st.stairs.side_rails = rails;
+                            st.stairs.step_count = if sweep <= 90.0 {
+                                4
+                            } else if sweep >= 360.0 {
+                                16
+                            } else {
+                                12
+                            };
+
+                            let mesh = build_single_object_mesh(&scene, &st, None);
+                            let label = format!(
+                                "spiral_w{width}_s{sweep}_cw{cw}_solid{solid}_rails{rails}"
+                            );
+                            assert_watertight_2_manifold(&mesh, &label);
+
+                            let min_z = mesh
+                                .vertices
+                                .iter()
+                                .map(|v| v.position[2])
+                                .fold(f32::MAX, f32::min);
+                            let max_z = mesh
+                                .vertices
+                                .iter()
+                                .map(|v| v.position[2])
+                                .fold(f32::MIN, f32::max);
+                            let target_h = scene.connector_target_height_mm(&st);
+                            assert!(
+                                min_z.abs() <= 0.05 && max_z >= target_h - 0.05,
+                                "{label}: should span floor (0) to ceiling ({target_h}), got [{min_z}, {max_z}]"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Variable step count stress check (min=3, high=24)
+        for &steps in &[3u32, 24u32] {
+            let mut st = base_spiral.clone();
+            st.stairs.step_count = steps;
+            st.stairs.solid_base = false;
+            st.stairs.spiral_width_squares = 1.25;
+            let mesh = build_single_object_mesh(&scene, &st, None);
+            assert_watertight_2_manifold(&mesh, &format!("spiral_steps_{steps}"));
+        }
+
+        // 3. Exact 2D projection floor-above cutout checks on Floor 2 slab [0..8] x [0..8]
+        let fl_id = scene.add_object(
+            "Floor2Slab".to_string(),
+            ShapeKind::Rectangle {
+                min: [0.0, 0.0],
+                max: [8.0, 8.0],
+                rotation_rad: 0.0,
+            },
+            FillMode::Floor,
+        );
+        if let Some(fl) = scene.objects.iter_mut().find(|o| o.id == fl_id) {
+            fl.floor_level = 1;
+        }
+        let point_in_floor2 = |sc: &SceneConfig, x_sq: f32, y_sq: f32| -> bool {
+            let fl_obj = sc.objects.iter().find(|o| o.id == fl_id).unwrap();
+            let fps = build_floor_footprints_for_scene_mm(fl_obj, sc);
+            let p_mm = glam::Vec2::new(x_sq * sq_mm, y_sq * sq_mm);
+            fps.iter().any(|fp| point_in_footprint(p_mm, fp))
+        };
+
+        // 3a. 180 deg full-radius sector (start=0 deg CCW -> upper semicircle y > 4 cut, lower y < 4 solid)
+        if let Some(st) = scene.objects.iter_mut().find(|o| o.id == st_id) {
+            st.stairs.spiral_width_squares = 2.0;
+            st.stairs.spiral_sweep_deg = 180.0;
+            st.stairs.spiral_start_angle_deg = 0.0;
+            st.stairs.spiral_clockwise = false;
+        }
+        assert!(
+            !point_in_floor2(&scene, 4.0, 5.2),
+            "180-deg spiral upper semicircle must cut floor above"
+        );
+        assert!(
+            point_in_floor2(&scene, 4.0, 2.8),
+            "Opposite 180-deg half must remain solid floor above"
+        );
+        let full_mesh_180 = build_scene_mesh(&scene, None);
+        assert_watertight_2_manifold(&full_mesh_180, "scene_spiral_180_floor2_cutout");
+
+        // 3b. 270 deg annular spiral (R=2, W=1 -> r in [1..2] for 0..270 deg CCW; inner well r < 1 and 270..360 quadrant stay solid)
+        if let Some(st) = scene.objects.iter_mut().find(|o| o.id == st_id) {
+            st.stairs.spiral_width_squares = 1.0;
+            st.stairs.spiral_sweep_deg = 270.0;
+            st.stairs.spiral_start_angle_deg = 0.0;
+            st.stairs.spiral_clockwise = false;
+        }
+        assert!(
+            !point_in_floor2(&scene, 4.0, 5.5),
+            "270-deg annular band must be cut from floor above"
+        );
+        assert!(
+            point_in_floor2(&scene, 4.0, 4.0),
+            "Inner open well center must remain solid on floor above for W < R"
+        );
+        assert!(
+            point_in_floor2(&scene, 5.1, 2.9),
+            "Uncovered 90-deg quadrant (315 deg) must remain solid on floor above"
+        );
+        let full_mesh_270 = build_scene_mesh(&scene, None);
+        assert_watertight_2_manifold(&full_mesh_270, "scene_spiral_270_annular_floor2_cutout");
+
+        // 3c. 360 deg annular spiral (ring r in [1..2] cut, center r=0 preserved as solid disk)
+        if let Some(st) = scene.objects.iter_mut().find(|o| o.id == st_id) {
+            st.stairs.spiral_sweep_deg = 360.0;
+        }
+        assert!(
+            !point_in_floor2(&scene, 4.0, 5.5),
+            "360-deg annular ring must be cut from floor above"
+        );
+        assert!(
+            point_in_floor2(&scene, 4.0, 4.0),
+            "360-deg annular center well must remain solid on floor above"
+        );
+        let full_mesh_360 = build_scene_mesh(&scene, None);
+        assert_watertight_2_manifold(&full_mesh_360, "scene_spiral_360_annular_floor2_cutout");
+    }
+
+    #[test]
+    fn test_long_aspect_gambrel_roof_no_aliasing_and_uniform_struts() {
+        let mut scene = SceneConfig::default();
+        scene.texture.mesh_step_mm = 0.8;
+        let sq_mm = scene.grid.square_size_mm();
+
+        let id = scene.add_object(
+            "LongGambrel4x40".to_string(),
+            ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [41.0, 5.0],
+                rotation_rad: 0.0,
+            },
+            FillMode::Roof,
+        );
+        let mut roof = scene.objects.iter().find(|o| o.id == id).unwrap().clone();
+        roof.roof.rect_style = RectRoofStyle::Gambrel;
+        roof.roof.texture = RoofTexture::Shingles;
+        roof.roof.eave_height_mm = 2.5;
+        roof.roof.roof_height_mm = 28.0;
+        roof.roof.relief_depth_mm = 1.5;
+        roof.roof.stone_struts = true;
+        roof.roof.strut_width_mm = 3.6;
+
+        let mesh = build_single_object_mesh(&scene, &roof, None);
+        assert_watertight_2_manifold(&mesh, "long_aspect_gambrel_4x40");
+
+        // 1. Verify dense, uniform X sampling (no coarse 2mm Moire aliasing along 40" length)
+        let x0 = 1.0 * sq_mm;
+        let x1 = 41.0 * sq_mm;
+        let y0 = 1.0 * sq_mm;
+        let d_mm = 4.0 * sq_mm;
+        let z_eave = 2.5_f32;
+        let z_knee = z_eave + 0.66 * 28.0;
+        let dy_low = 0.22 * d_mm;
+        let dz_low = z_knee - z_eave;
+        let slope_low_len = dy_low.hypot(dz_low);
+        // Outward normal of the south lower slope in (Y, Z)
+        let ny_out = -dz_low / slope_low_len;
+        let nz_out = dy_low / slope_low_len;
+
+        let mut x_bins_1mm = std::collections::HashSet::<i32>::new();
+        let mut band_disps = [
+            Vec::<f32>::new(), // 10%
+            Vec::<f32>::new(), // 50%
+            Vec::<f32>::new(), // 90%
+        ];
+        let x_len = x1 - x0;
+        for v in &mesh.vertices {
+            if (v.material_id - 8.0).abs() > 0.25 {
+                continue;
+            }
+            let x = v.position[0];
+            let y = v.position[1];
+            let z = v.position[2];
+            x_bins_1mm.insert(x.round() as i32);
+
+            // Inspect interior of south lower slope
+            if y > y0 + 4.0 && y < y0 + dy_low - 4.0 && z > z_eave + 2.0 && z < z_knee - 2.0 {
+                let disp = (y - y0) * ny_out + (z - z_eave) * nz_out;
+                let xf = (x - x0) / x_len;
+                if (0.08..=0.14).contains(&xf) {
+                    band_disps[0].push(disp);
+                } else if (0.47..=0.53).contains(&xf) {
+                    band_disps[1].push(disp);
+                } else if (0.86..=0.92).contains(&xf) {
+                    band_disps[2].push(disp);
+                }
+            }
+        }
+        assert!(
+            x_bins_1mm.len() >= 900,
+            "40\" Gambrel roof should have fine horizontal sampling along all 1016mm (got {} 1mm bins)",
+            x_bins_1mm.len()
+        );
+        for (bi, disps) in band_disps.iter().enumerate() {
+            let min_d = disps.iter().copied().fold(f32::MAX, f32::min);
+            let max_d = disps.iter().copied().fold(f32::MIN, f32::max);
+            let spread = max_d - min_d;
+            assert!(
+                disps.len() >= 30 && spread >= 0.45 && spread <= 2.2,
+                "40\" Gambrel shingle band {bi} has inconsistent relief (count={}, spread={spread:.3})",
+                disps.len()
+            );
+        }
+
+        // 2. Verify stone strut block lengths along the 40" ridge match end-face strut blocks
+        let strut_verts: Vec<usize> = mesh
+            .vertices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| (v.material_id - 3.0).abs() < 0.25)
+            .map(|(idx, _)| idx)
+            .collect();
+        assert!(
+            !strut_verts.is_empty(),
+            "Long Gambrel roof with stone_struts must emit stone strut blocks"
+        );
+        let mut vert_to_comp = std::collections::HashMap::<usize, usize>::new();
+        let mut adj = std::collections::HashMap::<usize, Vec<usize>>::new();
+        for tri in mesh.indices.chunks_exact(3) {
+            let a = tri[0] as usize;
+            let b = tri[1] as usize;
+            let c = tri[2] as usize;
+            if (mesh.vertices[a].material_id - 3.0).abs() < 0.25 {
+                adj.entry(a).or_default().extend([b, c]);
+                adj.entry(b).or_default().extend([a, c]);
+                adj.entry(c).or_default().extend([a, b]);
+            }
+        }
+        let mut ridge_block_lens = Vec::new();
+        let mut end_block_lens = Vec::new();
+        let mut comp_id = 0usize;
+        for &start in &strut_verts {
+            if vert_to_comp.contains_key(&start) {
+                continue;
+            }
+            let mut stack = vec![start];
+            vert_to_comp.insert(start, comp_id);
+            let mut min_p = glam::Vec3::splat(f32::MAX);
+            let mut max_p = glam::Vec3::splat(f32::MIN);
+            while let Some(u) = stack.pop() {
+                let p = glam::Vec3::from_array(mesh.vertices[u].position);
+                min_p = min_p.min(p);
+                max_p = max_p.max(p);
+                if let Some(nbrs) = adj.get(&u) {
+                    for &w in nbrs {
+                        if !vert_to_comp.contains_key(&w) {
+                            vert_to_comp.insert(w, comp_id);
+                            stack.push(w);
+                        }
+                    }
+                }
+            }
+            comp_id += 1;
+            let ext = max_p - min_p;
+            let major = ext.x.max(ext.y).max(ext.z);
+            if min_p.z > 28.0 && ext.x > ext.y {
+                ridge_block_lens.push(major);
+            } else if max_p.z < 27.0 && (min_p.x < x0 + 8.0 || max_p.x > x1 - 8.0) {
+                end_block_lens.push(major);
+            }
+        }
+        assert!(
+            ridge_block_lens.len() >= 100 && !end_block_lens.is_empty(),
+            "Expected >=100 blocks along 40\" ridge (got {}) and end-face blocks (got {})",
+            ridge_block_lens.len(),
+            end_block_lens.len()
+        );
+        let avg_ridge = ridge_block_lens.iter().sum::<f32>() / ridge_block_lens.len() as f32;
+        let avg_end = end_block_lens.iter().sum::<f32>() / end_block_lens.len() as f32;
+        let ratio = (avg_ridge / avg_end).max(avg_end / avg_ridge);
+        assert!(
+            avg_ridge < 10.0 && ratio < 1.35,
+            "40\" ridge stone strut blocks should match end-face block length (ridge={avg_ridge:.2}mm, end={avg_end:.2}mm, ratio={ratio:.2})"
+        );
+    }
+
+    #[test]
+    fn test_dome_roof_dormer_windows_at_default_eave_watertight_and_open() {
+        let mut scene = SceneConfig::default();
+        scene.texture.mesh_step_mm = 1.6;
+        let sq_mm = scene.grid.square_size_mm();
+
+        let id = scene.add_object(
+            "CircleDomeDormer".to_string(),
+            ShapeKind::Circle {
+                center: [4.0, 4.0],
+                radius: 2.0,
+                segments: 24,
+            },
+            FillMode::Roof,
+        );
+        let mut dome = scene.objects.iter().find(|o| o.id == id).unwrap().clone();
+        dome.roof.poly_style = PolyRoofStyle::Dome;
+        dome.roof.texture = RoofTexture::Shingles;
+        dome.roof.eave_height_mm = 2.5;
+        dome.roof.roof_height_mm = 30.0;
+        dome.roof.wall_thickness_mm = 3.0;
+        dome.roof.relief_depth_mm = 1.0;
+        dome.roof.stone_struts = true;
+        dome.roof.circle_strut_count = 6;
+
+        // Window on +X rim (t=0.0 for Circle centerline)
+        let mut win = WallWindow::new_with_height_pct(1, 0.0, 0.85, 65.0);
+        win.custom_frame = Some(WindowFrameStyle::None);
+        win.custom_shape = Some(WindowShape::Square);
+        dome.windows.push(win.clone());
+
+        let m_open = build_single_object_mesh(&scene, &dome, None);
+        assert_watertight_2_manifold(&m_open, "circle_dome_dormer_default_eave_open");
+
+        let c_mm = glam::Vec2::new(4.0 * sq_mm, 4.0 * sq_mm);
+        let r_mm = 2.0 * sq_mm;
+        // Locate the secant dormer front chord plane near +X rim
+        let front_x = m_open
+            .vertices
+            .iter()
+            .filter(|v| {
+                v.material_id < 0.5
+                    && v.position[0] > c_mm.x + r_mm * 0.5
+                    && (v.position[1] - c_mm.y).abs() < 3.0
+                    && v.position[2] <= 2.6
+            })
+            .map(|v| v.position[0])
+            .fold(0.0_f32, f32::max);
+        assert!(front_x > c_mm.x + r_mm * 0.7);
+        // Verify protruding dormer front/roof geometry rises above z_eave = 2.5mm near front_x
+        let dormer_max_z = m_open
+            .vertices
+            .iter()
+            .filter(|v| (v.position[0] - front_x).abs() < 2.0 && (v.position[1] - c_mm.y).abs() < 6.0)
+            .map(|v| v.position[2])
+            .fold(0.0_f32, f32::max);
+        assert!(
+            dormer_max_z > 10.0,
+            "Circle dome at eave=2.5mm must generate protruding dormer above eave (got max z={dormer_max_z:.2})"
+        );
+
+        // Compute the midpoint of the open window cavity at the perimeter and raycast straight into dome interior
+        let mut z_below = Vec::new();
+        let mut z_above = Vec::new();
+        for v in &m_open.vertices {
+            if (v.position[0] - front_x).abs() < 2.0 && (v.position[1] - c_mm.y).abs() < 3.0 {
+                if v.position[2] < 12.0 {
+                    z_below.push(v.position[2]);
+                } else if v.position[2] < dormer_max_z - 0.5 {
+                    z_above.push(v.position[2]);
+                }
+            }
+        }
+        let sill_est = z_below.into_iter().fold(0.0_f32, f32::max);
+        let head_est = z_above.into_iter().fold(f32::MAX, f32::min);
+        assert!(
+            head_est > sill_est + 2.0 && head_est < dormer_max_z,
+            "Dormer opening interval should be cleanly bounded: sill≈{sill_est:.2}, head≈{head_est:.2}"
+        );
+        let z_mid = 0.5 * (sill_est + head_est);
+        let hits = ray_triangle_hit_count(
+            &m_open,
+            glam::Vec3::new(front_x + 15.0, c_mm.y, z_mid),
+            -glam::Vec3::X,
+            35.0,
+        );
+        assert_eq!(
+            hits, 0,
+            "Ray straight through Circle dome dormer opening (Z={z_mid:.2}) must enter hollow dome unobstructed, got {hits} hits"
+        );
+
+        // Test all WindowShape variants + WoodenFrame/StoneFrame on Circle Dome at default eave=2.5mm
+        for shape in WindowShape::ALL {
+            for frame in [WindowFrameStyle::WoodenFrame, WindowFrameStyle::StoneFrame] {
+                let mut d_var = dome.clone();
+                d_var.windows[0].custom_shape = Some(shape);
+                d_var.windows[0].custom_frame = Some(frame);
+                let m_var = build_single_object_mesh(&scene, &d_var, None);
+                assert_watertight_2_manifold(
+                    &m_var,
+                    &format!("dome_dormer_{}_{}", shape.short_label(), frame.short_label()),
+                );
+            }
+        }
+
+        // Test Hexagon Polygon Dome with dormer window at default eave = 2.5mm
+        let hex_info = RegularPolyInfo {
+            center: [4.0, 4.0],
+            radius: 2.0,
+            sides: 6,
+            rotation_rad: 0.0,
+        };
+        let mut hex_dome = dome.clone();
+        hex_dome.id = 202;
+        hex_dome.kind = ShapeKind::Polygon {
+            points: hex_info.compute_points(),
+            holes: Vec::new(),
+            regular_info: Some(hex_info),
+        };
+        hex_dome.roof.texture = RoofTexture::Stone;
+        hex_dome.windows = vec![win.clone()];
+        let m_hex = build_single_object_mesh(&scene, &hex_dome, None);
+        assert_watertight_2_manifold(&m_hex, "hexagon_dome_dormer_default_eave");
+        let hex_max_front_z = m_hex
+            .vertices
+            .iter()
+            .filter(|v| v.position[2] > 6.0)
+            .count();
+        assert!(hex_max_front_z > 50);
+
+        // Test Circle Dome with tall eave (eave=8.0mm) straddling eave + pure eave window
+        let mut straddle_dome = dome.clone();
+        straddle_dome.id = 203;
+        straddle_dome.roof.eave_height_mm = 8.0;
+        straddle_dome.windows = vec![
+            WallWindow::new(10, 0.0, 0.85, 11.5, 3.5),
+            WallWindow::new(11, 0.5, 0.65, 4.0, 2.0),
+        ];
+        let m_straddle = build_single_object_mesh(&scene, &straddle_dome, None);
+        assert_watertight_2_manifold(&m_straddle, "circle_dome_straddle_and_eave_windows");
     }
 }

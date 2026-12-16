@@ -1215,6 +1215,80 @@ pub fn build_floor_footprint_mm(obj: &VectorObject, grid: &GridConfig) -> Option
     })
 }
 
+/// Exact 2D projection of a spiral staircase onto the XY plane in grid units:
+/// returns `(outer_ccw, optional_inner_hole_cw)`.
+/// - `sweep >= 359.5°` with `r_in > 0` returns a full outer CCW circle and a CW inner-well hole.
+/// - `sweep >= 359.5°` with `r_in == 0` returns a full outer CCW disk.
+/// - `sweep < 359.5°` returns a single closed CCW sector or annular C-sector polygon.
+pub fn spiral_stairs_projection_loops_grid(
+    center: [f32; 2],
+    radius: f32,
+    width_squares: f32,
+    start_angle_deg: f32,
+    sweep_deg: f32,
+    clockwise: bool,
+) -> (Vec<Vec2>, Option<Vec<Vec2>>) {
+    let c = Vec2::from_array(center);
+    let r_out = radius.abs().max(0.2);
+    let w = width_squares.clamp(0.15_f32.min(r_out), r_out);
+    let r_in_raw = (r_out - w).max(0.0);
+    let has_hole = r_in_raw >= 0.07;
+    let sweep = sweep_deg.clamp(45.0, 360.0);
+    let start_rad = start_angle_deg.to_radians();
+
+    if sweep >= 359.5 {
+        let n = 36usize;
+        let outer_ccw: Vec<Vec2> = (0..n)
+            .map(|k| {
+                let ang = start_rad + (k as f32 / n as f32) * std::f32::consts::TAU;
+                c + Vec2::new(ang.cos(), ang.sin()) * r_out
+            })
+            .collect();
+        let inner_hole_cw = if has_hole {
+            Some(
+                (0..n)
+                    .map(|k| {
+                        let ang = start_rad - (k as f32 / n as f32) * std::f32::consts::TAU;
+                        c + Vec2::new(ang.cos(), ang.sin()) * r_in_raw
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        (outer_ccw, inner_hole_cw)
+    } else {
+        let sweep_rad = sweep.to_radians();
+        let (a_start, a_end) = if clockwise {
+            (start_rad - sweep_rad, start_rad)
+        } else {
+            (start_rad, start_rad + sweep_rad)
+        };
+        let n_arc = ((sweep / 10.0).ceil() as usize).clamp(8, 36);
+        let mut outer_ccw = Vec::with_capacity(if has_hole { 2 * (n_arc + 1) } else { n_arc + 2 });
+        if has_hole {
+            for k in 0..=n_arc {
+                let t = k as f32 / n_arc as f32;
+                let ang = a_start + (a_end - a_start) * t;
+                outer_ccw.push(c + Vec2::new(ang.cos(), ang.sin()) * r_out);
+            }
+            for k in 0..=n_arc {
+                let t = 1.0 - (k as f32 / n_arc as f32);
+                let ang = a_start + (a_end - a_start) * t;
+                outer_ccw.push(c + Vec2::new(ang.cos(), ang.sin()) * r_in_raw);
+            }
+        } else {
+            outer_ccw.push(c);
+            for k in 0..=n_arc {
+                let t = k as f32 / n_arc as f32;
+                let ang = a_start + (a_end - a_start) * t;
+                outer_ccw.push(c + Vec2::new(ang.cos(), ang.sin()) * r_out);
+            }
+        }
+        (outer_ccw, None)
+    }
+}
+
 pub fn build_floor_footprints_for_scene_mm(
     obj: &VectorObject,
     scene: &SceneConfig,
@@ -1245,6 +1319,39 @@ pub fn build_floor_footprints_for_scene_mm(
             {
                 continue;
             }
+        }
+        if other.is_spiral_stairs() {
+            if let ShapeKind::Circle { center, radius, .. } = other.kind {
+                let (mut c_outer, opt_hole) = spiral_stairs_projection_loops_grid(
+                    center,
+                    radius,
+                    other.stairs.spiral_width_squares,
+                    other.stairs.spiral_start_angle_deg,
+                    other.stairs.spiral_sweep_deg,
+                    other.stairs.spiral_clockwise,
+                );
+                if c_outer.len() >= 3 && signed_area(&c_outer).abs() > 1e-5 {
+                    ensure_ccw(&mut c_outer);
+                    let holes = if let Some(mut h_cw) = opt_hole {
+                        ensure_ccw(&mut h_cw);
+                        h_cw.reverse();
+                        vec![h_cw
+                            .into_iter()
+                            .map(|p| glam::DVec2::new(p.x as f64, p.y as f64))
+                            .collect()]
+                    } else {
+                        Vec::new()
+                    };
+                    cutters.push(Region2D {
+                        outer: c_outer
+                            .into_iter()
+                            .map(|p| glam::DVec2::new(p.x as f64, p.y as f64))
+                            .collect(),
+                        holes,
+                    });
+                }
+            }
+            continue;
         }
         let (c_raw, c_closed, _) = shape_centerline_points_grid(&other.kind);
         let mut c_outer = clean_consecutive_dups(&c_raw, c_closed, 1e-4);
@@ -1632,9 +1739,9 @@ fn append_merlon_footprints_for_chain(
         return;
     }
 
-    let tooth = tooth_mm.clamp(1.5, 60.0);
+    let tooth = tooth_mm.clamp(1.0, 60.0);
     let gap = gap_mm.clamp(1.0, 60.0);
-    let pitch = (tooth + gap).max(2.5);
+    let pitch = (tooth + gap).max(2.0);
 
     let mut spans: Vec<(f32, f32)> = Vec::new();
     if closed {
@@ -1704,7 +1811,7 @@ fn append_merlon_footprints_for_chain(
         outer = clean_consecutive_dups(&outer, true, 0.05);
 
         let valid = outer.len() >= 3
-            && signed_area(&outer).abs() >= 0.5
+            && signed_area(&outer).abs() >= 0.25
             && !loop_self_intersects(&outer);
         if valid {
             ensure_ccw(&mut outer);
@@ -1719,7 +1826,7 @@ fn append_merlon_footprints_for_chain(
                 untangle_self_intersections(&mut fallback);
                 fallback = clean_consecutive_dups(&fallback, true, 0.05);
                 if fallback.len() >= 3
-                    && signed_area(&fallback).abs() >= 0.5
+                    && signed_area(&fallback).abs() >= 0.25
                     && !loop_self_intersects(&fallback)
                 {
                     ensure_ccw(&mut fallback);
@@ -1834,6 +1941,224 @@ pub fn build_castellation_footprints_mm(
                 half_t_merlon,
                 tooth_mm,
                 gap_mm,
+                &mut out,
+            );
+        }
+    }
+
+    out
+}
+
+pub struct RailingFootprints {
+    pub slats: Vec<Footprint2D>,
+    pub rails: Vec<Footprint2D>,
+}
+
+fn append_railing_for_chain(
+    raw_pts: &[Vec2],
+    closed: bool,
+    is_freehand: bool,
+    half_slat_d: f32,
+    half_rail_w: f32,
+    slat_width_mm: f32,
+    slat_gap_mm: f32,
+    out: &mut RailingFootprints,
+) {
+    append_merlon_footprints_for_chain(
+        raw_pts,
+        closed,
+        half_slat_d,
+        slat_width_mm,
+        slat_gap_mm,
+        &mut out.slats,
+    );
+
+    let mut pts = clean_consecutive_dups(raw_pts, closed, 0.05);
+    if !closed {
+        if pts.len() < 2 {
+            return;
+        }
+        let mut outer = if is_freehand {
+            offset_open_polyline_rounded(&pts, half_rail_w)
+        } else {
+            offset_open_polyline_miter(&pts, half_rail_w)
+        };
+        untangle_self_intersections(&mut outer);
+        outer = clean_consecutive_dups(&outer, true, 0.05);
+        if outer.len() >= 3
+            && signed_area(&outer).abs() >= 0.25
+            && !loop_self_intersects(&outer)
+        {
+            ensure_ccw(&mut outer);
+            out.rails.push(Footprint2D {
+                outer_ccw: outer,
+                holes_cw: Vec::new(),
+                warning: None,
+            });
+        }
+    } else {
+        if pts.len() < 3 || signed_area(&pts).abs() <= 1.0 {
+            return;
+        }
+        ensure_ccw(&mut pts);
+        if let Some((outer_ccw, mut inner_ccw)) =
+            build_hollow_loop_pair(&pts, half_rail_w, is_freehand)
+        {
+            inner_ccw.reverse();
+            out.rails.push(Footprint2D {
+                outer_ccw,
+                holes_cw: vec![inner_ccw],
+                warning: None,
+            });
+        } else {
+            let mut outer = offset_closed_loop(&pts, half_rail_w, is_freehand);
+            untangle_self_intersections(&mut outer);
+            outer = clean_consecutive_dups(&outer, true, 0.05);
+            if outer.len() >= 3
+                && signed_area(&outer).abs() >= 0.25
+                && !loop_self_intersects(&outer)
+            {
+                ensure_ccw(&mut outer);
+                out.rails.push(Footprint2D {
+                    outer_ccw: outer,
+                    holes_cw: Vec::new(),
+                    warning: None,
+                });
+            }
+        }
+    }
+}
+
+pub fn build_railing_footprints_mm(
+    obj: &VectorObject,
+    grid: &GridConfig,
+    thickness_mm: f32,
+    slat_width_mm: f32,
+    slat_gap_mm: f32,
+) -> RailingFootprints {
+    let mut out = RailingFootprints {
+        slats: Vec::new(),
+        rails: Vec::new(),
+    };
+    if obj.is_rocks() || obj.is_roof() || obj.is_standalone_floor() || obj.is_connector() {
+        return out;
+    }
+    let square_mm = grid.square_size_mm().max(1.0);
+    let thickness = thickness_mm.max(0.8);
+    let half_t = thickness * 0.5;
+    let rail_w = (thickness * 0.88)
+        .min(7.5)
+        .clamp(0.6, (thickness - 0.02).max(0.6));
+    let slat_d = (thickness * 0.56)
+        .min(4.5)
+        .clamp(0.5, (rail_w - 0.35).max(0.5));
+    let half_rail_w = rail_w * 0.5;
+    let half_slat_d = slat_d * 0.5;
+
+    let (raw_pts, closed_flag, is_freehand) = shape_centerline_points_mm(&obj.kind, square_mm);
+    let mut pts = clean_consecutive_dups(&raw_pts, closed_flag, 0.05);
+    let enclosed = closed_flag && pts.len() >= 3 && signed_area(&pts).abs() > 1.0;
+
+    if !enclosed || obj.fill_mode == FillMode::Hollow {
+        if obj.supports_doors() && !obj.doors.is_empty() {
+            let openings: Vec<(f32, f32)> = obj.doors.iter().map(|d| (d.t, d.width_squares)).collect();
+            let split_chains = split_centerline_by_openings(&pts, enclosed, &openings, square_mm);
+            for chain in split_chains {
+                append_railing_for_chain(
+                    &chain,
+                    false,
+                    is_freehand,
+                    half_slat_d,
+                    half_rail_w,
+                    slat_width_mm,
+                    slat_gap_mm,
+                    &mut out,
+                );
+            }
+        } else {
+            append_railing_for_chain(
+                &pts,
+                enclosed,
+                is_freehand,
+                half_slat_d,
+                half_rail_w,
+                slat_width_mm,
+                slat_gap_mm,
+                &mut out,
+            );
+        }
+
+        if enclosed {
+            for h in collect_clean_holes_ccw_mm(&obj.kind, square_mm) {
+                append_railing_for_chain(
+                    &h,
+                    true,
+                    is_freehand,
+                    half_slat_d,
+                    half_rail_w,
+                    slat_width_mm,
+                    slat_gap_mm,
+                    &mut out,
+                );
+            }
+        }
+        return out;
+    }
+
+    // Filled enclosed shapes: place railing balustrade along inset perimeter parapet & any interior holes
+    ensure_ccw(&mut pts);
+    let mut parapet = offset_closed_loop(&pts, -half_t, is_freehand);
+    untangle_self_intersections(&mut parapet);
+    parapet = clean_consecutive_dups(&parapet, true, 0.05);
+    let mut eff_half_t = (half_t - 0.02).max(0.2);
+
+    let parapet_valid = parapet.len() >= 3
+        && signed_area(&parapet) > 1.0
+        && !loop_self_intersects(&parapet)
+        && parapet.iter().all(|&p| point_in_polygon(p, &pts));
+    if !parapet_valid {
+        let half_narrow = half_t * 0.5;
+        parapet = offset_closed_loop(&pts, -half_narrow, is_freehand);
+        untangle_self_intersections(&mut parapet);
+        parapet = clean_consecutive_dups(&parapet, true, 0.05);
+        eff_half_t = (half_narrow - 0.02).max(0.2);
+    }
+
+    let eff_half_rail = half_rail_w.min(eff_half_t.max(0.3));
+    let eff_half_slat = half_slat_d.min((eff_half_rail - 0.15).max(0.25));
+
+    if parapet.len() >= 3 && signed_area(&parapet) > 1.0 && !loop_self_intersects(&parapet) {
+        ensure_ccw(&mut parapet);
+        append_railing_for_chain(
+            &parapet,
+            true,
+            is_freehand,
+            eff_half_slat,
+            eff_half_rail,
+            slat_width_mm,
+            slat_gap_mm,
+            &mut out,
+        );
+    }
+
+    for h in collect_clean_holes_ccw_mm(&obj.kind, square_mm) {
+        let mut h_parapet = offset_closed_loop(&h, half_t, is_freehand);
+        untangle_self_intersections(&mut h_parapet);
+        h_parapet = clean_consecutive_dups(&h_parapet, true, 0.05);
+        if h_parapet.len() >= 3
+            && signed_area(&h_parapet) > 1.0
+            && !loop_self_intersects(&h_parapet)
+            && h_parapet.iter().all(|&p| point_in_polygon(p, &pts))
+        {
+            ensure_ccw(&mut h_parapet);
+            append_railing_for_chain(
+                &h_parapet,
+                true,
+                is_freehand,
+                half_slat_d,
+                half_rail_w,
+                slat_width_mm,
+                slat_gap_mm,
                 &mut out,
             );
         }

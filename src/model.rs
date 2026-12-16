@@ -108,7 +108,7 @@ impl DrawTool {
             DrawTool::Window => "Click any non-filled wall to add a window cutout; right-click a window to remove it (W)",
             DrawTool::Column => "Click any wall vertex to add a stone or wood accent column; right-click a column to remove it (K)",
             DrawTool::PinHole => "Click a wall midline to place a 2.5mm × 3mm floor-alignment pin hole (Flat untextured top only); right-click to remove (H)",
-            DrawTool::Stairs => "Click on the grid to place 2x1 Stairs connecting up to the next floor; right-click to rotate 90° (S)",
+            DrawTool::Stairs => "Click on the grid to place 2x1 Straight or Circular Spiral Stairs connecting up to the next floor; right-click to rotate 90° (S)",
             DrawTool::Ladder => "Click on the grid to place a 1x1 Ladder connecting up to the next floor; right-click to rotate 90° (E)",
         }
     }
@@ -328,14 +328,16 @@ pub enum TopStyle {
     Flat,
     Jagged,
     Castellation,
+    Railing,
     Domed,
 }
 
 impl TopStyle {
-    pub const ALL: [TopStyle; 4] = [
+    pub const ALL: [TopStyle; 5] = [
         TopStyle::Flat,
         TopStyle::Jagged,
         TopStyle::Castellation,
+        TopStyle::Railing,
         TopStyle::Domed,
     ];
 
@@ -344,7 +346,35 @@ impl TopStyle {
             TopStyle::Flat => "Flat",
             TopStyle::Jagged => "Jagged",
             TopStyle::Castellation => "Castellation",
+            TopStyle::Railing => "Railing",
             TopStyle::Domed => "Domed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RailingMaterial {
+    Wall,
+    #[default]
+    Wood,
+    Stone,
+    Iron,
+}
+
+impl RailingMaterial {
+    pub const ALL: [RailingMaterial; 4] = [
+        RailingMaterial::Wall,
+        RailingMaterial::Wood,
+        RailingMaterial::Stone,
+        RailingMaterial::Iron,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RailingMaterial::Wall => "Wall",
+            RailingMaterial::Wood => "Wood",
+            RailingMaterial::Stone => "Stone",
+            RailingMaterial::Iron => "Iron",
         }
     }
 }
@@ -490,6 +520,18 @@ fn default_castellation_tooth() -> f32 {
 fn default_castellation_gap() -> f32 {
     6.0
 }
+fn default_railing_height() -> f32 {
+    12.0
+}
+fn default_railing_slat_width() -> f32 {
+    2.2
+}
+fn default_railing_slat_gap() -> f32 {
+    4.5
+}
+fn default_railing_rail_height() -> f32 {
+    2.4
+}
 fn default_dome_height() -> f32 {
     15.0
 }
@@ -513,6 +555,16 @@ pub struct WallConfig {
     pub castellation_tooth_mm: f32,
     #[serde(default = "default_castellation_gap")]
     pub castellation_gap_mm: f32,
+    #[serde(default = "default_railing_height")]
+    pub railing_height_mm: f32,
+    #[serde(default = "default_railing_slat_width")]
+    pub railing_slat_width_mm: f32,
+    #[serde(default = "default_railing_slat_gap")]
+    pub railing_slat_gap_mm: f32,
+    #[serde(default = "default_railing_rail_height")]
+    pub railing_rail_height_mm: f32,
+    #[serde(default)]
+    pub railing_material: RailingMaterial,
     #[serde(default = "default_dome_height")]
     pub dome_height_mm: f32,
     #[serde(default = "default_dome_roundness")]
@@ -538,6 +590,11 @@ impl Default for WallConfig {
             castellation_height_mm: default_castellation_height(),
             castellation_tooth_mm: default_castellation_tooth(),
             castellation_gap_mm: default_castellation_gap(),
+            railing_height_mm: default_railing_height(),
+            railing_slat_width_mm: default_railing_slat_width(),
+            railing_slat_gap_mm: default_railing_slat_gap(),
+            railing_rail_height_mm: default_railing_rail_height(),
+            railing_material: RailingMaterial::default(),
             dome_height_mm: default_dome_height(),
             dome_roundness: default_dome_roundness(),
             door_frame_style: DoorFrameStyle::None,
@@ -1022,6 +1079,12 @@ fn default_stairs_steps() -> u32 {
 fn default_true() -> bool {
     true
 }
+fn default_spiral_width_squares() -> f32 {
+    1.0
+}
+fn default_spiral_sweep_deg() -> f32 {
+    270.0
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StairsConfig {
@@ -1035,6 +1098,14 @@ pub struct StairsConfig {
     pub side_rails: bool,
     #[serde(default = "default_true")]
     pub cut_upper_floor: bool,
+    #[serde(default = "default_spiral_width_squares")]
+    pub spiral_width_squares: f32,
+    #[serde(default = "default_spiral_sweep_deg")]
+    pub spiral_sweep_deg: f32,
+    #[serde(default)]
+    pub spiral_start_angle_deg: f32,
+    #[serde(default)]
+    pub spiral_clockwise: bool,
 }
 
 impl Default for StairsConfig {
@@ -1045,6 +1116,10 @@ impl Default for StairsConfig {
             solid_base: true,
             side_rails: true,
             cut_upper_floor: true,
+            spiral_width_squares: default_spiral_width_squares(),
+            spiral_sweep_deg: default_spiral_sweep_deg(),
+            spiral_start_angle_deg: 0.0,
+            spiral_clockwise: false,
         }
     }
 }
@@ -1387,6 +1462,16 @@ pub struct TopParamsOverride {
     pub castellation_tooth_mm: f32,
     #[serde(default = "default_castellation_gap")]
     pub castellation_gap_mm: f32,
+    #[serde(default = "default_railing_height")]
+    pub railing_height_mm: f32,
+    #[serde(default = "default_railing_slat_width")]
+    pub railing_slat_width_mm: f32,
+    #[serde(default = "default_railing_slat_gap")]
+    pub railing_slat_gap_mm: f32,
+    #[serde(default = "default_railing_rail_height")]
+    pub railing_rail_height_mm: f32,
+    #[serde(default)]
+    pub railing_material: RailingMaterial,
     pub dome_height_mm: f32,
     pub dome_roundness: f32,
 }
@@ -1399,6 +1484,11 @@ impl TopParamsOverride {
             castellation_height_mm: wall.castellation_height_mm,
             castellation_tooth_mm: wall.castellation_tooth_mm,
             castellation_gap_mm: wall.castellation_gap_mm,
+            railing_height_mm: wall.railing_height_mm,
+            railing_slat_width_mm: wall.railing_slat_width_mm,
+            railing_slat_gap_mm: wall.railing_slat_gap_mm,
+            railing_rail_height_mm: wall.railing_rail_height_mm,
+            railing_material: wall.railing_material,
             dome_height_mm: wall.dome_height_mm,
             dome_roundness: wall.dome_roundness,
         }
@@ -1625,6 +1715,10 @@ impl VectorObject {
         self.kind.is_enclosed() && self.fill_mode == FillMode::Stairs
     }
 
+    pub fn is_spiral_stairs(&self) -> bool {
+        self.is_stairs() && matches!(self.kind, ShapeKind::Circle { .. })
+    }
+
     pub fn is_ladder(&self) -> bool {
         self.kind.is_enclosed() && self.fill_mode == FillMode::Ladder
     }
@@ -1798,6 +1892,37 @@ impl VectorObject {
                 scene.wall.castellation_height_mm,
                 scene.wall.castellation_tooth_mm,
                 scene.wall.castellation_gap_mm,
+            )
+        }
+    }
+
+    pub fn effective_railing_params(
+        &self,
+        scene: &SceneConfig,
+    ) -> (f32, f32, f32, f32, RailingMaterial) {
+        if scene.global_overrides.top_style {
+            (
+                scene.wall.railing_height_mm,
+                scene.wall.railing_slat_width_mm,
+                scene.wall.railing_slat_gap_mm,
+                scene.wall.railing_rail_height_mm,
+                scene.wall.railing_material,
+            )
+        } else if let Some(tp) = &self.overrides.top_params {
+            (
+                tp.railing_height_mm,
+                tp.railing_slat_width_mm,
+                tp.railing_slat_gap_mm,
+                tp.railing_rail_height_mm,
+                tp.railing_material,
+            )
+        } else {
+            (
+                scene.wall.railing_height_mm,
+                scene.wall.railing_slat_width_mm,
+                scene.wall.railing_slat_gap_mm,
+                scene.wall.railing_rail_height_mm,
+                scene.wall.railing_material,
             )
         }
     }

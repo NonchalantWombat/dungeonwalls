@@ -1302,6 +1302,9 @@ fn default_roof_circle_struts() -> u32 {
 fn default_roof_wall_thickness_mm() -> f32 {
     3.0
 }
+fn default_roof_dormer_stone_struts() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoofConfig {
@@ -1323,6 +1326,8 @@ pub struct RoofConfig {
     pub tile_size_in: f32,
     #[serde(default)]
     pub stone_struts: bool,
+    #[serde(default = "default_roof_dormer_stone_struts")]
+    pub dormer_stone_struts: bool,
     #[serde(default = "default_roof_strut_width_mm")]
     pub strut_width_mm: f32,
     #[serde(default = "default_roof_circle_struts")]
@@ -1343,6 +1348,7 @@ impl Default for RoofConfig {
             relief_depth_mm: default_roof_relief_mm(),
             tile_size_in: default_roof_tile_in(),
             stone_struts: false,
+            dormer_stone_struts: default_roof_dormer_stone_struts(),
             strut_width_mm: default_roof_strut_width_mm(),
             circle_strut_count: default_roof_circle_struts(),
             wall_thickness_mm: default_roof_wall_thickness_mm(),

@@ -8786,6 +8786,97 @@ fn emit_roof_vertical_wall_with_windows(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_dormer_stone_struts(
+    out: &mut WallMesh,
+    d: &DormerGeom,
+    e_dir3: Vec3,
+    n_out_wall: Vec3,
+    n_roof_out: Vec3,
+    pt3_out_uz: &impl Fn(f32, f32, f32) -> Vec3,
+    curved_valleys: Option<(Vec<(Vec3, Vec3)>, Vec<(Vec3, Vec3)>)>,
+    strut_width_mm: f32,
+    obj_seed: u32,
+    win_idx: usize,
+    obj_id: f32,
+) {
+    let bw = (strut_width_mm * 0.72).clamp(1.6, 4.5);
+    let seed = obj_seed ^ ((win_idx as u32).wrapping_mul(0x9E37_79B9));
+
+    let p_fl_top = pt3_out_uz(d.u_out_l, 0.0, d.z_de_out);
+    let p_fp_top = pt3_out_uz(d.u_mid, 0.0, d.z_dp_out);
+    let p_fr_top = pt3_out_uz(d.u_out_r, 0.0, d.z_de_out);
+    let p_bl_eave = pt3_out_uz(d.u_out_l, d.v_eave_out, d.z_de_out);
+    let p_br_eave = pt3_out_uz(d.u_out_r, d.v_eave_out, d.z_de_out);
+    let p_bp_top = pt3_out_uz(d.u_mid, d.v_peak_out, d.z_dp_out);
+
+    let z_bot = 0.25_f32.min(d.z_de_out * 0.25);
+    let p_fl_bot = pt3_out_uz(d.u_out_l, 0.0, z_bot);
+    let p_fr_bot = pt3_out_uz(d.u_out_r, 0.0, z_bot);
+
+    let mut struts = vec![
+        // Front gable rakes
+        (
+            p_fl_top,
+            p_fp_top,
+            (n_out_wall - e_dir3 + Vec3::Z * 0.85).normalize_or(Vec3::Z),
+        ),
+        (
+            p_fp_top,
+            p_fr_top,
+            (n_out_wall + e_dir3 + Vec3::Z * 0.85).normalize_or(Vec3::Z),
+        ),
+        // Dormer mini-ridge
+        (p_fp_top, p_bp_top, Vec3::Z),
+        // Cheek eaves
+        (
+            p_fl_top,
+            p_bl_eave,
+            (-e_dir3 + Vec3::Z * 0.85).normalize_or(Vec3::Z),
+        ),
+        (
+            p_fr_top,
+            p_br_eave,
+            (e_dir3 + Vec3::Z * 0.85).normalize_or(Vec3::Z),
+        ),
+        // Front vertical corner quoins
+        (
+            p_fl_bot,
+            p_fl_top,
+            (n_out_wall - e_dir3 * 0.45).normalize_or(n_out_wall),
+        ),
+        (
+            p_fr_bot,
+            p_fr_top,
+            (n_out_wall + e_dir3 * 0.45).normalize_or(n_out_wall),
+        ),
+    ];
+
+    if let Some((left_curve, right_curve)) = curved_valleys {
+        emit_stone_strut_blocks(out, &struts, bw, seed, obj_id);
+        emit_curved_stone_strut_blocks(
+            out,
+            &[left_curve, right_curve],
+            bw,
+            seed.wrapping_add(17),
+            obj_id,
+        );
+    } else {
+        // Straight valleys on sloped roof face
+        struts.push((
+            p_bl_eave,
+            p_bp_top,
+            (n_roof_out - e_dir3 * 0.6).normalize_or(Vec3::Z),
+        ));
+        struts.push((
+            p_br_eave,
+            p_bp_top,
+            (n_roof_out + e_dir3 * 0.6).normalize_or(Vec3::Z),
+        ));
+        emit_stone_strut_blocks(out, &struts, bw, seed, obj_id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_sloped_roof_face_with_dormers(
     out: &mut WallMesh,
     p_a: Vec2,
@@ -9835,6 +9926,24 @@ fn emit_sloped_roof_face_with_dormers(
             obj_id,
             z_floor_offset,
         );
+
+        // 4h. Optional stone accent blocks along dormer edges
+        if obj.roof.stone_struts && obj.roof.dormer_stone_struts {
+            let n_roof_out = (n_out_wall * slope_tan_out + Vec3::Z).normalize_or(Vec3::Z);
+            emit_dormer_stone_struts(
+                out,
+                d,
+                e_dir3,
+                n_out_wall,
+                n_roof_out,
+                &pt3_out_uz,
+                None,
+                obj.roof.strut_width_mm,
+                (obj.id as u32).wrapping_mul(2_654_435_761),
+                d.win_idx,
+                obj_id,
+            );
+        }
     }
 }
 
@@ -11052,6 +11161,43 @@ fn emit_dome_roof_face_with_dormers(
             obj_id,
             z_floor_offset,
         );
+
+        // 4h. Optional stone accent blocks along dormer edges and curved valleys
+        if obj.roof.stone_struts && obj.roof.dormer_stone_struts {
+            let mut left_curve = Vec::with_capacity(DOME_VALLEY_SEGS + 1);
+            let mut right_curve = Vec::with_capacity(DOME_VALLEY_SEGS + 1);
+            for k in 0..=DOME_VALLEY_SEGS {
+                let t = k as f32 / DOME_VALLEY_SEGS as f32;
+                let z = d.z_de_out + (d.z_dp_out - d.z_de_out) * t;
+                let u_l = d.u_out_l + (d.u_mid - d.u_out_l) * t;
+                let u_r = d.u_out_r + (d.u_mid - d.u_out_r) * t;
+                let v = v_out_at_z(z);
+                let phi = phi_out_at_z(z);
+                let n_dome = (n_out_wall * (roof_h * phi.cos()) + Vec3::Z * (v_apex * phi.sin()))
+                    .normalize_or(Vec3::Z);
+                left_curve.push((
+                    pt3_out_uz(u_l, v, z),
+                    (n_dome - e_dir3 * 0.6).normalize_or(Vec3::Z),
+                ));
+                right_curve.push((
+                    pt3_out_uz(u_r, v, z),
+                    (n_dome + e_dir3 * 0.6).normalize_or(Vec3::Z),
+                ));
+            }
+            emit_dormer_stone_struts(
+                out,
+                d,
+                e_dir3,
+                n_out_wall,
+                Vec3::Z,
+                &pt3_out_uz,
+                Some((left_curve, right_curve)),
+                obj.roof.strut_width_mm,
+                (obj.id as u32).wrapping_mul(2_654_435_761),
+                d.win_idx,
+                obj_id,
+            );
+        }
     }
 }
 

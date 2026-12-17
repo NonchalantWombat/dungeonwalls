@@ -4486,6 +4486,18 @@ impl eframe::App for DungeonWallsApp {
                                             obj_changed = true;
                                         }
                                         if obj.roof.stone_struts {
+                                            if ui
+                                                .checkbox(
+                                                    &mut obj.roof.dormer_stone_struts,
+                                                    "Stone Accents on Dormer Edges",
+                                                )
+                                                .on_hover_text(
+                                                    "Add matching carved stone accent blocks around dormer gable rakes, valleys, and corners",
+                                                )
+                                                .changed()
+                                            {
+                                                obj_changed = true;
+                                            }
                                             ui.horizontal(|ui| {
                                                 ui.label("Strut W:");
                                                 if ui

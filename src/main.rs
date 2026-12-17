@@ -7225,4 +7225,131 @@ mod tests {
         let m_straddle = build_single_object_mesh(&scene, &straddle_dome, None);
         assert_watertight_2_manifold(&m_straddle, "circle_dome_straddle_and_eave_windows");
     }
+
+    #[test]
+    fn test_dormer_stone_struts_toggle_sloped_and_domed_watertight() {
+        // Legacy RoofConfig JSON without dormer_stone_struts defaults to true
+        let legacy: RoofConfig = serde_json::from_str("{}").expect("legacy RoofConfig JSON parses");
+        assert!(
+            legacy.dormer_stone_struts,
+            "Legacy RoofConfig must default dormer_stone_struts to true"
+        );
+
+        let mut scene = SceneConfig::default();
+        scene.texture.mesh_step_mm = 1.6;
+        let sq_mm = scene.grid.square_size_mm();
+
+        let mat3_count = |m: &WallMesh| -> usize {
+            m.vertices
+                .iter()
+                .filter(|v| (v.material_id - 3.0).abs() < 0.1)
+                .count()
+        };
+
+        // 1. Sloped Rectangular Pyramidal roof with dormer window on bottom (S) edge (t ≈ 0.125)
+        let rect_id = scene.add_object(
+            "PyramidalDormerStruts".to_string(),
+            ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [5.0, 4.0],
+                rotation_rad: 0.0,
+            },
+            FillMode::Roof,
+        );
+        let mut rect = scene.objects.iter().find(|o| o.id == rect_id).unwrap().clone();
+        rect.roof.rect_style = RectRoofStyle::Pyramidal;
+        rect.roof.texture = RoofTexture::Shingles;
+        rect.roof.eave_height_mm = 3.0;
+        rect.roof.roof_height_mm = 28.0;
+        rect.roof.wall_thickness_mm = 3.0;
+        rect.roof.relief_depth_mm = 0.0;
+        rect.roof.stone_struts = false;
+        rect.roof.dormer_stone_struts = false;
+
+        let mut win_rect = WallWindow::new_with_height_pct(1, 0.125, 0.9, 65.0);
+        win_rect.custom_frame = Some(WindowFrameStyle::None);
+        win_rect.custom_shape = Some(WindowShape::Square);
+        rect.windows.push(win_rect);
+
+        let m_none = build_single_object_mesh(&scene, &rect, None);
+        assert_watertight_2_manifold(&m_none, "dormer_struts_none");
+        assert_eq!(mat3_count(&m_none), 0);
+
+        rect.roof.stone_struts = true;
+        rect.roof.dormer_stone_struts = false;
+        let m_roof_only = build_single_object_mesh(&scene, &rect, None);
+        assert_watertight_2_manifold(&m_roof_only, "dormer_struts_roof_only");
+        let c_roof_only = mat3_count(&m_roof_only);
+        assert!(c_roof_only > 0, "Expected main roof stone struts");
+
+        rect.roof.dormer_stone_struts = true;
+        let m_both = build_single_object_mesh(&scene, &rect, None);
+        assert_watertight_2_manifold(&m_both, "dormer_struts_sloped_enabled");
+        let c_both = mat3_count(&m_both);
+        assert!(
+            c_both > c_roof_only,
+            "Enabling dormer_stone_struts should emit extra stone blocks on dormer edges (both={c_both} vs roof_only={c_roof_only})"
+        );
+
+        // Verify the dormer window center stays unobstructed along +Y through S face (X=3.0 in grid, Y=1.0*sq_mm)
+        let wx = 3.0 * sq_mm;
+        let wy = 1.0 * sq_mm;
+        let dormer_max_z = m_both
+            .vertices
+            .iter()
+            .filter(|v| (v.position[0] - wx).abs() < 3.0 && (v.position[1] - wy).abs() < 2.0)
+            .map(|v| v.position[2])
+            .fold(0.0_f32, f32::max);
+        assert!(dormer_max_z > 8.0);
+        let hits_rect = ray_triangle_hit_count(
+            &m_both,
+            glam::Vec3::new(wx, wy - 12.0, 0.5 * dormer_max_z),
+            glam::Vec3::Y,
+            30.0,
+        );
+        assert_eq!(
+            hits_rect, 0,
+            "Dormer stone accents must not block window opening on sloped roof"
+        );
+
+        // 2. Circle Dome roof with dormer window at default eave = 2.5mm
+        let dome_id = scene.add_object(
+            "DomeDormerStruts".to_string(),
+            ShapeKind::Circle {
+                center: [4.0, 4.0],
+                radius: 2.0,
+                segments: 24,
+            },
+            FillMode::Roof,
+        );
+        let mut dome = scene.objects.iter().find(|o| o.id == dome_id).unwrap().clone();
+        dome.roof.poly_style = PolyRoofStyle::Dome;
+        dome.roof.texture = RoofTexture::Shingles;
+        dome.roof.eave_height_mm = 2.5;
+        dome.roof.roof_height_mm = 30.0;
+        dome.roof.wall_thickness_mm = 3.0;
+        dome.roof.relief_depth_mm = 0.0;
+        dome.roof.stone_struts = true;
+        dome.roof.circle_strut_count = 6;
+        dome.roof.dormer_stone_struts = false;
+
+        let mut win_dome = WallWindow::new_with_height_pct(2, 0.0, 0.85, 65.0);
+        win_dome.custom_frame = Some(WindowFrameStyle::None);
+        win_dome.custom_shape = Some(WindowShape::Square);
+        dome.windows.push(win_dome);
+
+        let m_dome_roof_only = build_single_object_mesh(&scene, &dome, None);
+        assert_watertight_2_manifold(&m_dome_roof_only, "dome_dormer_struts_roof_only");
+        let c_dome_roof_only = mat3_count(&m_dome_roof_only);
+        assert!(c_dome_roof_only > 0);
+
+        dome.roof.dormer_stone_struts = true;
+        let m_dome_both = build_single_object_mesh(&scene, &dome, None);
+        assert_watertight_2_manifold(&m_dome_both, "dome_dormer_struts_enabled");
+        let c_dome_both = mat3_count(&m_dome_both);
+        assert!(
+            c_dome_both > c_dome_roof_only,
+            "Enabling dormer_stone_struts on Dome roof should add curved valley & gable stone blocks (both={c_dome_both} vs roof_only={c_dome_roof_only})"
+        );
+    }
 }

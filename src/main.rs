@@ -83,8 +83,9 @@ mod tests {
     use crate::geometry_2d::{
         boolean_enclosed_objects, build_floor_footprints_for_scene_mm, build_shape_footprints,
         compute_rock_placements, delete_object_vertex, hit_test_object, merge_enclosed_objects,
-        merge_open_lines, point_in_footprint, rect_corners_grid, rotate_shape_from_snapshot,
-        signed_area, snap_point, snap_polygon_angle, BooleanOp,
+        merge_open_lines, point_in_footprint, project_point_onto_centerline_with_midpoint,
+        rect_corners_grid, rotate_shape_from_snapshot, set_rect_dimensions_centered, signed_area,
+        snap_point, snap_polygon_angle, BooleanOp,
     };
     use crate::heightmap::{Heightmap, ReferenceImageData};
     use crate::mesh_gen::{
@@ -93,17 +94,17 @@ mod tests {
         MeshBuildOptions, WallMesh,
     };
     use crate::model::{
-        BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DoorFrameStyle,
-        DoorSettingsOverride, FillMode, FloorConfig, FloorTexture, GlobalOverrides, GridConfig,
-        GrimeOverride, LadderConfig, ObjectOverrides, PolyRoofStyle, PresetTexture, RailingMaterial,
-        RectRoofStyle, ReferenceImageConfig, RegularPolyInfo, RocksConfig, RoofConfig, RoofTexture,
-        SceneConfig, ShapeKind, StairsConfig, SurfaceReliefOverride, TopParamsOverride, TopStyle,
-        VectorObject, ViewMode, WallColumn, WallConfig, WallDoor, WallPinHole, WallWindow,
-        WindowFrameStyle, WindowSettingsOverride, WindowShape, MAX_FLOORS, MAX_GRID_SQUARES,
-        MAX_ROOF_HEIGHT_MM,
+        BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DetailTextureMode,
+        DoorFrameStyle, DoorSettingsOverride, FillMode, FloorConfig, FloorTexture, GlobalOverrides,
+        GridConfig, GrimeOverride, LadderConfig, ObjectOverrides, PolyRoofStyle, PresetTexture,
+        RailingMaterial, RectRoofStyle, ReferenceImageConfig, RegularPolyInfo, RocksConfig,
+        RoofConfig, RoofTexture, SceneConfig, ShapeKind, StairsConfig, SurfaceReliefOverride,
+        TopParamsOverride, TopStyle, VectorObject, ViewMode, WallColumn, WallConfig, WallDoor,
+        WallPinHole, WallWindow, WindowFrameStyle, WindowSettingsOverride, WindowShape, MAX_FLOORS,
+        MAX_GRID_SQUARES, MAX_ROOF_HEIGHT_MM,
     };
     use crate::stl::{to_ascii_stl, to_binary_stl};
-    use crate::viewport::{pick_object_id, OrbitCamera};
+    use crate::viewport::{build_wireframe_edge_indices, pick_object_id, OrbitCamera};
 
     fn assert_watertight_2_manifold(mesh: &WallMesh, label: &str) {
         let q = |p: [f32; 3]| -> (i64, i64, i64) {
@@ -825,6 +826,7 @@ mod tests {
             height_squares: 8.0,
             square_size_in: 1.0,
             snap_increment: 0.25,
+            midpoint_snap: true,
         };
         let mut cfg = ReferenceImageConfig::default();
         cfg.fit_to_grid(&grid, ref_data.width, ref_data.height);
@@ -1724,11 +1726,11 @@ mod tests {
 
         use crate::theme::UiTheme;
 
-        assert_eq!(UiTheme::default(), UiTheme::SlateBlue);
-        let default_pal = UiTheme::SlateBlue.palette();
-        assert_eq!(default_pal.board_fill, Color32::from_rgb(30, 35, 46));
-        assert_eq!(default_pal.line_straight, Color32::from_rgb(107, 200, 255));
-        assert_eq!(default_pal.icon_dark, Color32::from_rgb(36, 68, 118));
+        assert_eq!(UiTheme::default(), UiTheme::AmethystDusk);
+        let default_pal = UiTheme::AmethystDusk.palette();
+        assert_eq!(default_pal.board_fill, Color32::from_rgb(32, 29, 44));
+        assert_eq!(default_pal.line_straight, Color32::from_rgb(168, 148, 242));
+        assert_eq!(default_pal.icon_accent, Color32::from_rgb(244, 212, 116));
 
         let empty_scene = SceneConfig::empty();
         assert_eq!(empty_scene.wall_color, default_pal.default_wall_color);
@@ -2132,6 +2134,7 @@ mod tests {
                 height_pct: 100.0,
                 custom_frame: Some(DoorFrameStyle::StoneColumns),
                 custom_lintel: Some(true),
+                custom_texture: None,
             }],
             windows: Vec::new(), floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
@@ -2421,6 +2424,7 @@ mod tests {
         tex_scene.texture.grime_enabled = true;
         tex_scene.texture.grime_depth_mm = 1.0;
         tex_scene.wall.window_frame_style = WindowFrameStyle::WoodenMullions;
+        tex_scene.wall.window_texture_suppression_pct = 100.0;
 
         let tex_mesh = build_single_object_mesh(&tex_scene, &wall, Some(&hm));
         assert_watertight_2_manifold(&tex_mesh, "window_textured_watertight");
@@ -2438,13 +2442,34 @@ mod tests {
                 let d = ((y - y_mid).abs() - half_t).abs();
                 assert!(
                     d < 0.04,
-                    "wall relief beside framed window should be suppressed (x={x:.2}, z={z:.2}, d={d:.4})"
+                    "wall relief beside framed window should be suppressed at 100% (x={x:.2}, z={z:.2}, d={d:.4})"
                 );
             } else if (x - mid_x).abs() > 35.0 && z > 10.0 && z < 40.0 {
                 far_max_disp = far_max_disp.max(((y - y_mid).abs() - half_t).abs());
             }
         }
         assert!(far_max_disp > 0.8, "far wall should retain texture relief ({far_max_disp:.4})");
+
+        // Verify 0% default allows texture relief right up to the window edge
+        tex_scene.wall.window_texture_suppression_pct = 0.0;
+        let tex_mesh_0 = build_single_object_mesh(&tex_scene, &wall, Some(&hm));
+        assert_watertight_2_manifold(&tex_mesh_0, "window_textured_0pct_suppression");
+        let near_max_disp_0 = tex_mesh_0
+            .vertices
+            .iter()
+            .filter(|v| {
+                v.material_id < 0.5
+                    && (v.position[0] - mid_x).abs() < 12.5
+                    && v.position[2] > 16.5
+                    && v.position[2] < 33.5
+                    && (v.position[1] - y_mid).abs() >= half_t - 0.1
+            })
+            .map(|v| ((v.position[1] - y_mid).abs() - half_t).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            near_max_disp_0 > 0.25,
+            "at 0% suppression, wall relief should extend near window edge ({near_max_disp_0:.4})"
+        );
 
         // 5. Filled shapes ignore windows
         let filled = VectorObject {
@@ -2490,7 +2515,7 @@ mod tests {
         let mut base_scene = SceneConfig::empty();
         base_scene.texture.preset = PresetTexture::None;
 
-        let mut room = VectorObject {
+        let room = VectorObject {
             id: 1,
             name: "FlooredRoom".into(),
             visible: true,
@@ -2509,23 +2534,43 @@ mod tests {
             windows: vec![WallWindow::new(102, 0.625, 1.0, 18.0, 16.0)],
             floor: None, rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
-        assert!(room.supports_floor());
+        // Hollow walls no longer support attached floor components
+        assert!(!room.supports_floor());
+        assert!(!room.has_floor());
+        let mut room_with_legacy_floor = room.clone();
+        room_with_legacy_floor.floor = Some(FloorConfig::default());
+        assert!(!room_with_legacy_floor.supports_floor());
+        assert!(!room_with_legacy_floor.has_floor());
+        let legacy_attached_mesh = build_single_object_mesh(&base_scene, &room_with_legacy_floor, None);
+        assert_watertight_2_manifold(&legacy_attached_mesh, "hollow_ignores_legacy_attached_floor");
+        assert!(
+            !legacy_attached_mesh.vertices.iter().any(|v| v.material_id >= 4.5),
+            "Hollow walls must not emit attached floor geometry even if legacy floor JSON is present"
+        );
 
         let no_floor_mesh = build_single_object_mesh(&base_scene, &room, None);
         assert_watertight_2_manifold(&no_floor_mesh, "room_without_floor");
-        let no_floor_tris = no_floor_mesh.triangle_count();
         assert!(!no_floor_mesh.vertices.iter().any(|v| v.material_id >= 4.5));
 
-        // 2. Test all FloorTexture variants with 1" engraved grid enabled
+        // 2. Test standalone FillMode::Floor objects across all FloorTexture variants with 1" engraved grid enabled
+        let mut floor_obj = room.clone();
+        floor_obj.id = 10;
+        floor_obj.name = "StandaloneFloor".into();
+        floor_obj.fill_mode = FillMode::Floor;
+        floor_obj.doors.clear();
+        floor_obj.windows.clear();
+        assert!(floor_obj.supports_floor());
+        assert!(floor_obj.has_floor());
+
         for ft in FloorTexture::ALL {
             let mut fc = FloorConfig::default();
             fc.texture = ft;
             fc.show_grid = true;
-            room.floor = Some(fc.clone());
+            floor_obj.floor = Some(fc.clone());
 
-            let m = build_single_object_mesh(&base_scene, &room, None);
-            assert_watertight_2_manifold(&m, &format!("room_floor_{:?}", ft));
-            assert!(m.triangle_count() > no_floor_tris, "{:?} should add floor geometry", ft);
+            let m = build_single_object_mesh(&base_scene, &floor_obj, None);
+            assert_watertight_2_manifold(&m, &format!("standalone_floor_{:?}", ft));
+            assert!(m.triangle_count() > 0, "{:?} should add floor geometry", ft);
 
             let expected_mat = match ft {
                 FloorTexture::WoodPlanks => 6.0_f32,
@@ -2577,16 +2622,10 @@ mod tests {
             );
         }
 
-        // 3. Removing floor restores exact unfloored triangle count & clears floor material
-        room.floor = None;
-        let removed_mesh = build_single_object_mesh(&base_scene, &room, None);
-        assert_eq!(removed_mesh.triangle_count(), no_floor_tris);
-        assert!(!removed_mesh.vertices.iter().any(|v| v.material_id >= 4.5));
-
-        // 4. Hollow circle with floor is watertight
-        let floored_circle = VectorObject {
+        // 3. Standalone circular floor is watertight
+        let circular_floor = VectorObject {
             id: 2,
-            name: "FlooredTower".into(),
+            name: "CircularFloor".into(),
             visible: true,
             floor_level: 0,
             kind: ShapeKind::Circle {
@@ -2594,7 +2633,7 @@ mod tests {
                 radius: 1.5,
                 segments: 32,
             },
-            fill_mode: FillMode::Hollow,
+            fill_mode: FillMode::Floor,
             custom_height_mm: None,
             custom_thickness_mm: None,
             custom_top_style: None,
@@ -2604,8 +2643,16 @@ mod tests {
             floor: Some(FloorConfig::default()),
             rocks: RocksConfig::default(), roof: RoofConfig::default(), columns: Vec::new(), pin_holes: Vec::new(), stairs: StairsConfig::default(), ladder: LadderConfig::default(),
         };
-        let circle_mesh = build_single_object_mesh(&base_scene, &floored_circle, None);
-        assert_watertight_2_manifold(&circle_mesh, "hollow_circle_with_floor");
+        let circle_mesh = build_single_object_mesh(&base_scene, &circular_floor, None);
+        assert_watertight_2_manifold(&circle_mesh, "standalone_circle_floor");
+
+        // 4. Hollow circle ignores attached floor
+        let mut hollow_circle = circular_floor;
+        hollow_circle.fill_mode = FillMode::Hollow;
+        assert!(!hollow_circle.supports_floor());
+        let hollow_circle_mesh = build_single_object_mesh(&base_scene, &hollow_circle, None);
+        assert_watertight_2_manifold(&hollow_circle_mesh, "hollow_circle_ignores_floor");
+        assert!(!hollow_circle_mesh.vertices.iter().any(|v| v.material_id >= 4.5));
 
         // 5. Filled shape ignores floor component cleanly
         let mut filled_rect = room;
@@ -3123,6 +3170,7 @@ mod tests {
             names,
             vec![
                 "Guard Room",
+                "Guard Room Floor",
                 "Stone Pillar",
                 "Wall Line 3",
                 "Freehand Wall 4",
@@ -3280,6 +3328,7 @@ mod tests {
                 windows: Some(WindowSettingsOverride {
                     frame_style: WindowFrameStyle::StoneFrame,
                     shape: WindowShape::PointedArch,
+                    texture_suppression_pct: 0.0,
                 }),
             };
         }
@@ -3773,6 +3822,7 @@ mod tests {
                             material,
                             size_mm: 14.0,
                             custom_height_mm: Some(50.0),
+                            custom_texture: None,
                         },
                     ],
                     pin_holes: Vec::new(),
@@ -4219,11 +4269,15 @@ mod tests {
         );
 
         torus_obj.fill_mode = FillMode::Hollow;
+        let m_torus_hollow = build_single_object_mesh(&scene, &torus_obj, Some(&hm));
+        assert_watertight_2_manifold(&m_torus_hollow, "torus_hollow_textured");
+        assert!(!m_torus_hollow.vertices.iter().any(|v| v.material_id >= 4.5));
+
+        torus_obj.fill_mode = FillMode::Floor;
         torus_obj.floor = Some(FloorConfig::default());
-        assert_watertight_2_manifold(
-            &build_single_object_mesh(&scene, &torus_obj, Some(&hm)),
-            "torus_hollow_floor_textured",
-        );
+        let m_torus_floor = build_single_object_mesh(&scene, &torus_obj, Some(&hm));
+        assert_watertight_2_manifold(&m_torus_floor, "torus_standalone_floor");
+        assert!(m_torus_floor.vertices.iter().any(|v| v.material_id >= 4.5));
 
         torus_obj.floor = None;
         torus_obj.fill_mode = FillMode::Rocks;
@@ -4500,6 +4554,7 @@ mod tests {
                 height_pct: 100.0,
                 custom_frame: None,
                 custom_lintel: None,
+                custom_texture: None,
             }],
             windows: vec![WallWindow {
                 id: 602,
@@ -4755,6 +4810,7 @@ mod tests {
                 height_pct: 100.0,
                 custom_frame: None,
                 custom_lintel: None,
+                custom_texture: None,
             }],
             windows: vec![WallWindow {
                 id: 802,
@@ -7351,5 +7407,638 @@ mod tests {
             c_dome_both > c_dome_roof_only,
             "Enabling dormer_stone_struts on Dome roof should add curved valley & gable stone blocks (both={c_dome_both} vs roof_only={c_dome_roof_only})"
         );
+    }
+
+    #[test]
+    fn test_freehand_door_cutouts_have_flat_jambs_and_no_wall_inside_door() {
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::StoneBrick;
+        scene.texture.relief_depth_mm = 2.6;
+        scene.texture.mesh_step_mm = 1.0;
+        scene.wall.thickness_mm = 6.35;
+        scene.wall.height_mm = 40.0;
+        scene.wall.door_frame_style = DoorFrameStyle::None;
+        let sq = scene.grid.square_size_mm();
+
+        // 1. Open straight freehand wall with unframed door + heavy texture
+        let id_straight = scene.add_object(
+            "FreehandStraightDoor".into(),
+            ShapeKind::FreehandSquiggle {
+                points: vec![[1.0, 2.0], [5.0, 2.0]],
+                closed: false,
+                smooth_passes: 2,
+                snap_points: false,
+            },
+            FillMode::Hollow,
+        );
+        let mut fh_straight = scene.objects.iter().find(|o| o.id == id_straight).unwrap().clone();
+        fh_straight.doors.push(WallDoor::new(1, 0.5, 1.0));
+
+        let m_straight = build_single_object_mesh(&scene, &fh_straight, Some(&hm));
+        assert_watertight_2_manifold(&m_straight, "freehand_straight_door_unframed");
+
+        // Door opening is centered at x = 3.0", width = 1.0" => interior void is (2.5", 3.5")
+        let x_l = 2.5 * sq;
+        let x_r = 3.5 * sq;
+        let y_c = 2.0 * sq;
+        let door_top_z = door_opening_top_z(fh_straight.doors[0].height_pct, scene.wall.height_mm);
+        for v in &m_straight.vertices {
+            if v.material_id < 0.5 && v.position[2] < door_top_z - 0.5 {
+                let in_x = v.position[0] > x_l + 0.05 && v.position[0] < x_r - 0.05;
+                let in_y = (v.position[1] - y_c).abs() < scene.wall.thickness_mm * 0.6;
+                assert!(
+                    !(in_x && in_y),
+                    "Freehand wall vertex intrudes into doorway negative space: {:?}",
+                    v.position
+                );
+            }
+        }
+        // Check natural free ends (x ≈ 1.0" and x ≈ 5.0") retain rounded cap vertices extending beyond endpoint
+        let min_x = m_straight.vertices.iter().map(|v| v.position[0]).fold(f32::MAX, f32::min);
+        let max_x = m_straight.vertices.iter().map(|v| v.position[0]).fold(f32::MIN, f32::max);
+        assert!(min_x < 1.0 * sq - 1.5, "Natural start cap should remain rounded (min_x={min_x:.2})");
+        assert!(max_x > 5.0 * sq + 1.5, "Natural end cap should remain rounded (max_x={max_x:.2})");
+
+        // 2. Curved wavy freehand wall with framed door
+        let id_wavy = scene.add_object(
+            "FreehandWavyDoor".into(),
+            ShapeKind::FreehandSquiggle {
+                points: vec![[1.0, 2.0], [2.2, 2.8], [3.5, 1.5], [4.8, 2.7], [6.0, 2.0]],
+                closed: false,
+                smooth_passes: 2,
+                snap_points: false,
+            },
+            FillMode::Hollow,
+        );
+        let mut fh_wavy = scene.objects.iter().find(|o| o.id == id_wavy).unwrap().clone();
+        fh_wavy.doors.push(WallDoor::new_with_height_pct(2, 0.5, 1.0, 75.0));
+        let mut framed_scene = scene.clone();
+        framed_scene.wall.door_frame_style = DoorFrameStyle::WoodenPillars;
+        framed_scene.wall.door_frame_lintel = true;
+        let m_wavy = build_single_object_mesh(&framed_scene, &fh_wavy, Some(&hm));
+        assert_watertight_2_manifold(&m_wavy, "freehand_wavy_door_framed");
+
+        // 3. Closed freehand loop with door (including seam-crossing door at t = 0.0)
+        let id_closed = scene.add_object(
+            "FreehandClosedDoor".into(),
+            ShapeKind::FreehandSquiggle {
+                points: vec![[1.0, 1.0], [5.0, 1.0], [5.0, 5.0], [1.0, 5.0]],
+                closed: true,
+                smooth_passes: 2,
+                snap_points: false,
+            },
+            FillMode::Hollow,
+        );
+        let mut fh_closed = scene.objects.iter().find(|o| o.id == id_closed).unwrap().clone();
+        fh_closed.doors.push(WallDoor::new(3, 0.0, 1.0));
+        let m_closed = build_single_object_mesh(&scene, &fh_closed, Some(&hm));
+        assert_watertight_2_manifold(&m_closed, "freehand_closed_door_unframed");
+    }
+
+    #[test]
+    fn test_midpoint_snapping_priority_over_grid_and_toggle() {
+        // Legacy GridConfig without midpoint_snap defaults to true
+        let legacy_grid: GridConfig = serde_json::from_str(
+            r#"{"width_squares":8,"height_squares":8,"square_size_in":1.0,"snap_increment":0.25}"#,
+        )
+        .expect("legacy GridConfig deserializes");
+        assert!(legacy_grid.midpoint_snap);
+
+        // Non-grid-aligned straight segment from 0.0 to 2.7 -> exact midpoint is 1.35
+        let poly = ShapeKind::StraightPolyline {
+            points: vec![[0.0, 2.0], [2.7, 2.0]],
+            closed: false,
+        };
+        let probe = glam::Vec2::new(1.30, 2.02);
+
+        // Midpoint snap ON overrides 0.25 grid snap (would otherwise hit 1.25)
+        let (_, pos_mid, _, _, hit_mid) =
+            project_point_onto_centerline_with_midpoint(probe, &poly, 0.25, true, 0.25)
+                .expect("poly projection with midpoint");
+        assert!(hit_mid);
+        assert!((pos_mid.x - 1.35).abs() < 1e-4, "expected 1.35, got {}", pos_mid.x);
+
+        // Midpoint snap OFF falls back to grid snap (1.25)
+        let (_, pos_grid, _, _, hit_mid_off) =
+            project_point_onto_centerline_with_midpoint(probe, &poly, 0.25, false, 0.25)
+                .expect("poly projection without midpoint");
+        assert!(!hit_mid_off);
+        assert!((pos_grid.x - 1.25).abs() < 1e-4, "expected 1.25, got {}", pos_grid.x);
+
+        // Rectangle edge midpoint snapping
+        let rect = ShapeKind::Rectangle {
+            min: [1.0, 1.0],
+            max: [3.7, 3.0],
+            rotation_rad: 0.0,
+        };
+        let (_, rpos, _, _, rhit) = project_point_onto_centerline_with_midpoint(
+            glam::Vec2::new(2.30, 1.01),
+            &rect,
+            0.25,
+            true,
+            0.25,
+        )
+        .expect("rect projection");
+        assert!(rhit);
+        assert!((rpos.x - 2.35).abs() < 1e-4);
+
+        // Polygon edge midpoint snapping
+        let tri = ShapeKind::Polygon {
+            points: vec![[0.0, 0.0], [3.0, 0.0], [1.5, 2.6]],
+            regular_info: None,
+            holes: Vec::new(),
+        };
+        let (_, tpos, _, _, thit) = project_point_onto_centerline_with_midpoint(
+            glam::Vec2::new(1.48, 0.02),
+            &tri,
+            0.25,
+            true,
+            0.25,
+        )
+        .expect("poly tri projection");
+        assert!(thit);
+        assert!((tpos.x - 1.50).abs() < 1e-4);
+
+        // Circle & Freehand ignore segment midpoint snapping
+        let circle = ShapeKind::Circle {
+            center: [4.0, 4.0],
+            radius: 2.0,
+            segments: 24,
+        };
+        let (_, _, _, _, chit) = project_point_onto_centerline_with_midpoint(
+            glam::Vec2::new(6.0, 4.0),
+            &circle,
+            0.25,
+            true,
+            0.5,
+        )
+        .expect("circle projection");
+        assert!(!chit);
+
+        let fh = ShapeKind::FreehandSquiggle {
+            points: vec![[0.0, 2.0], [2.7, 2.0]],
+            closed: false,
+            smooth_passes: 2,
+            snap_points: false,
+        };
+        let (_, _, _, _, fhit) = project_point_onto_centerline_with_midpoint(
+            glam::Vec2::new(1.35, 2.0),
+            &fh,
+            0.25,
+            true,
+            0.5,
+        )
+        .expect("freehand projection");
+        assert!(!fhit);
+    }
+
+    #[test]
+    fn test_wireframe_edge_indices_deduplicated_and_valid() {
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::None;
+        let id = scene.add_object(
+            "WireCube".into(),
+            ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [3.0, 3.0],
+                rotation_rad: 0.0,
+            },
+            FillMode::Filled,
+        );
+        let mesh = build_single_object_mesh(&scene, &scene.objects[0], None);
+        let _ = id;
+        let wire = build_wireframe_edge_indices(&mesh.indices);
+        assert!(!wire.is_empty());
+        assert_eq!(wire.len() % 2, 0);
+
+        let mut seen = std::collections::HashSet::new();
+        for pair in wire.chunks_exact(2) {
+            let a = pair[0];
+            let b = pair[1];
+            assert!((a as usize) < mesh.vertices.len());
+            assert!((b as usize) < mesh.vertices.len());
+            let key = (a.min(b), a.max(b));
+            assert!(seen.insert(key), "Duplicate wireframe edge detected: {:?}", key);
+        }
+        // Split-normal hard seams on a 12-triangle box yield 20 (sides) + 5 (top) + 5 (bottom) = 30 unique index edges
+        assert_eq!(seen.len(), 30);
+
+        // Closed welded 2-manifold triangle list satisfies exact Euler edge count E = 3F / 2
+        let welded_cube: [u32; 36] = [
+            0, 1, 2, 0, 2, 3, // bottom
+            4, 6, 5, 4, 7, 6, // top
+            0, 4, 5, 0, 5, 1, // front
+            1, 5, 6, 1, 6, 2, // right
+            2, 6, 7, 2, 7, 3, // back
+            3, 7, 4, 3, 4, 0, // left
+        ];
+        let cube_wire = build_wireframe_edge_indices(&welded_cube);
+        assert_eq!(cube_wire.len(), 18 * 2);
+    }
+
+    #[test]
+    fn test_window_texture_suppression_slider_0_50_100_percent() {
+        let legacy_wall: WallConfig = serde_json::from_str(
+            r#"{"thickness_mm":6.35,"height_mm":50.8,"top_style":"Flat","jagged_amplitude_mm":6.0,"jagged_frequency":1.0,"dome_height_mm":15.0,"dome_roundness":0.5}"#,
+        )
+        .expect("legacy WallConfig deserializes");
+        assert!((legacy_wall.window_texture_suppression_pct - 0.0).abs() < 1e-4);
+
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::StoneBrick;
+        scene.texture.relief_depth_mm = 3.0;
+        scene.texture.mesh_step_mm = 1.0;
+        scene.wall.window_frame_style = WindowFrameStyle::WoodenFrame;
+
+        let wall_id = scene.add_object(
+            "WinSuppWall".into(),
+            ShapeKind::StraightPolyline {
+                points: vec![[1.0, 2.0], [5.0, 2.0]],
+                closed: false,
+            },
+            FillMode::Hollow,
+        );
+        scene.objects[0].windows.push(WallWindow::new(1, 0.5, 1.0, 18.0, 16.0));
+        let half_t = scene.wall.thickness_mm * 0.5;
+        let mid_x = 3.0 * 25.4;
+        let y_mid = 2.0 * 25.4;
+
+        let max_near_disp = |m: &WallMesh| -> f32 {
+            m.vertices
+                .iter()
+                .filter(|v| {
+                    v.material_id < 0.5
+                        && (v.position[0] - mid_x).abs() < 12.0
+                        && v.position[2] > 16.5
+                        && v.position[2] < 33.5
+                        && (v.position[1] - y_mid).abs() >= half_t - 0.1
+                })
+                .map(|v| ((v.position[1] - y_mid).abs() - half_t).abs())
+                .fold(0.0_f32, f32::max)
+        };
+
+        scene.wall.window_texture_suppression_pct = 0.0;
+        let d0 = max_near_disp(&build_single_object_mesh(&scene, &scene.objects[0], Some(&hm)));
+
+        scene.wall.window_texture_suppression_pct = 50.0;
+        let d50 = max_near_disp(&build_single_object_mesh(&scene, &scene.objects[0], Some(&hm)));
+
+        scene.wall.window_texture_suppression_pct = 100.0;
+        let d100 = max_near_disp(&build_single_object_mesh(&scene, &scene.objects[0], Some(&hm)));
+
+        assert!(
+            d0 > d50 && d50 > d100 && d100 < 0.04,
+            "Expected monotonically decreasing displacement near window (d0={d0:.3}, d50={d50:.3}, d100={d100:.3})"
+        );
+
+        // Per-object override when global_overrides.windows is false
+        scene.global_overrides.windows = false;
+        scene.objects[0].overrides.windows = Some(WindowSettingsOverride {
+            frame_style: WindowFrameStyle::WoodenFrame,
+            shape: WindowShape::Square,
+            texture_suppression_pct: 0.0,
+        });
+        let _ = wall_id;
+        let d_override = max_near_disp(&build_single_object_mesh(&scene, &scene.objects[0], Some(&hm)));
+        assert!(
+            (d_override - d0).abs() < 0.01,
+            "Per-object 0% override should override global 100% ({d_override:.3} vs {d0:.3})"
+        );
+    }
+
+    #[test]
+    fn test_duplicate_floor_objects_copies_all_elements_with_unique_ids_watertight() {
+        use std::collections::HashSet;
+
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::None;
+
+        // Build Floor 0 with a hollow room containing door, window, column, pin hole + standalone floor slab
+        let room_id = scene.add_object(
+            "Keep Room".into(),
+            ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [5.0, 4.0],
+                rotation_rad: 0.0,
+            },
+            FillMode::Hollow,
+        );
+        let d_id = scene.alloc_id();
+        let w_id = scene.alloc_id();
+        let c_id = scene.alloc_id();
+        let p_id = scene.alloc_id();
+        if let Some(o) = scene.objects.iter_mut().find(|o| o.id == room_id) {
+            o.doors.push(WallDoor::new(d_id, 0.125, 1.0));
+            o.windows.push(WallWindow::new(w_id, 0.625, 0.75, 18.0, 16.0));
+            o.columns
+                .push(WallColumn::new(c_id, 0, ColumnShape::Cylinder, ColumnMaterial::Stone, 10.0));
+            o.pin_holes.push(WallPinHole::new(p_id, 0.375, 2.5, 3.0));
+        }
+
+        let floor_id = scene.add_object(
+            "Keep Floor".into(),
+            ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [5.0, 4.0],
+                rotation_rad: 0.0,
+            },
+            FillMode::Floor,
+        );
+        if let Some(o) = scene.objects.iter_mut().find(|o| o.id == floor_id) {
+            o.floor = Some(FloorConfig::default());
+        }
+
+        let f0_ids: HashSet<u64> = scene
+            .objects
+            .iter()
+            .flat_map(|o| {
+                std::iter::once(o.id)
+                    .chain(o.doors.iter().map(|d| d.id))
+                    .chain(o.windows.iter().map(|w| w.id))
+                    .chain(o.columns.iter().map(|c| c.id))
+                    .chain(o.pin_holes.iter().map(|p| p.id))
+            })
+            .collect();
+
+        scene.floors.enabled = true;
+        scene.floors.count = 2;
+        scene.floors.active_floor = 1;
+        let new_ids = scene.duplicate_floor_objects(0, 1);
+        assert_eq!(new_ids.len(), 2);
+
+        let f1_objs: Vec<&VectorObject> = scene.objects.iter().filter(|o| o.floor_level == 1).collect();
+        assert_eq!(f1_objs.len(), 2);
+        for o in &f1_objs {
+            assert!(!f0_ids.contains(&o.id));
+            for d in &o.doors {
+                assert!(!f0_ids.contains(&d.id));
+            }
+            for w in &o.windows {
+                assert!(!f0_ids.contains(&w.id));
+            }
+            for c in &o.columns {
+                assert!(!f0_ids.contains(&c.id));
+            }
+            for p in &o.pin_holes {
+                assert!(!f0_ids.contains(&p.id));
+            }
+        }
+        assert_eq!(
+            serde_json::to_value(&f1_objs[0].kind).unwrap(),
+            serde_json::to_value(&scene.objects[0].kind).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&f1_objs[1].kind).unwrap(),
+            serde_json::to_value(&scene.objects[1].kind).unwrap()
+        );
+
+        let mesh = build_scene_mesh(&scene, None);
+        assert_watertight_2_manifold(&mesh, "duplicated_two_story_floor");
+    }
+
+    #[test]
+    fn test_straight_stairs_direct_length_and_width_editing_watertight() {
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::None;
+        let sq_mm = scene.grid.square_size_mm();
+
+        let id = scene.add_object(
+            "EditableStairs".into(),
+            ShapeKind::Rectangle {
+                min: [2.0, 2.0],
+                max: [4.0, 3.0],
+                rotation_rad: 0.4,
+            },
+            FillMode::Stairs,
+        );
+        let obj = scene.objects.iter_mut().find(|o| o.id == id).unwrap();
+        assert!(set_rect_dimensions_centered(&mut obj.kind, 3.5, 1.75));
+        if let ShapeKind::Rectangle {
+            min,
+            max,
+            rotation_rad,
+        } = obj.kind
+        {
+            let cx = 0.5 * (min[0] + max[0]);
+            let cy = 0.5 * (min[1] + max[1]);
+            assert!((cx - 3.0).abs() < 1e-4);
+            assert!((cy - 2.5).abs() < 1e-4);
+            assert!((max[0] - min[0] - 3.5).abs() < 1e-4);
+            assert!((max[1] - min[1] - 1.75).abs() < 1e-4);
+            assert!((rotation_rad - 0.4).abs() < 1e-4);
+        } else {
+            panic!("Expected Rectangle");
+        }
+
+        let mesh = build_single_object_mesh(&scene, &scene.objects[0], None);
+        assert_watertight_2_manifold(&mesh, "resized_straight_stairs");
+        let max_x = mesh.vertices.iter().map(|v| v.position[0]).fold(f32::MIN, f32::max);
+        let min_x = mesh.vertices.iter().map(|v| v.position[0]).fold(f32::MAX, f32::min);
+        assert!(
+            max_x - min_x > 3.2 * sq_mm,
+            "Resized stairs mesh should span new rotated footprint ({:.1} mm)",
+            max_x - min_x
+        );
+    }
+
+    #[test]
+    fn test_detail_texturing_door_frames_columns_and_stairs_with_no_texture_option() {
+        // 1. Legacy JSON deserializes cleanly to MatchWall / None override / 0.75mm relief
+        let legacy_wall: WallConfig = serde_json::from_str(
+            r#"{"thickness_mm":6.35,"height_mm":50.8,"top_style":"Flat","jagged_amplitude_mm":6.0,"jagged_frequency":1.0,"dome_height_mm":15.0,"dome_roundness":0.5}"#,
+        )
+        .expect("legacy WallConfig");
+        assert_eq!(legacy_wall.door_frame_texture, DetailTextureMode::MatchWall);
+        assert_eq!(legacy_wall.column_texture, DetailTextureMode::MatchWall);
+        assert!((legacy_wall.detail_relief_mm - 0.75).abs() < 1e-4);
+
+        let legacy_door: WallDoor = serde_json::from_str(r#"{"id":1,"t":0.5,"width_squares":1.0}"#)
+            .expect("legacy WallDoor");
+        assert_eq!(legacy_door.custom_texture, None);
+
+        let legacy_col: WallColumn =
+            serde_json::from_str(r#"{"id":1,"vertex_idx":0}"#).expect("legacy WallColumn");
+        assert_eq!(legacy_col.custom_texture, None);
+
+        let legacy_stairs: StairsConfig =
+            serde_json::from_str(r#"{}"#).expect("legacy StairsConfig");
+        assert_eq!(legacy_stairs.texture, DetailTextureMode::MatchWall);
+        assert!((legacy_stairs.relief_depth_mm - 0.75).abs() < 1e-4);
+
+        let mut hm = Heightmap::from_preset(PresetTexture::StoneBrick).unwrap();
+        hm.apply_processing(1.0, false, 0);
+
+        let mut scene = SceneConfig::empty();
+        scene.texture.preset = PresetTexture::StoneBrick;
+        scene.texture.relief_depth_mm = 1.4;
+        scene.texture.mesh_step_mm = 1.5;
+        scene.wall.detail_relief_mm = 0.85;
+        scene.wall.door_frame_lintel = true;
+
+        // 2. Door frames: MatchWall, explicit WoodPlanks, and None ("No Texture")
+        let wall_id = scene.add_object(
+            "TexturedFrameWall".into(),
+            ShapeKind::StraightPolyline {
+                points: vec![[1.0, 2.0], [5.0, 2.0]],
+                closed: false,
+            },
+            FillMode::Hollow,
+        );
+        if let Some(o) = scene.objects.iter_mut().find(|o| o.id == wall_id) {
+            o.doors.push(WallDoor::new(10, 0.5, 1.0));
+            o.columns
+                .push(WallColumn::new(20, 0, ColumnShape::Cylinder, ColumnMaterial::Stone, 12.0));
+        }
+
+        for style in [DoorFrameStyle::WoodenPillars, DoorFrameStyle::StoneColumns] {
+            scene.wall.door_frame_style = style;
+            let expected_mat = if style == DoorFrameStyle::WoodenPillars {
+                2.0_f32
+            } else {
+                3.0_f32
+            };
+            let count_mat = |m: &WallMesh, mat: f32| -> usize {
+                m.indices
+                    .chunks_exact(3)
+                    .filter(|t| (m.vertices[t[0] as usize].material_id - mat).abs() < 0.1)
+                    .count()
+            };
+
+            scene.wall.door_frame_texture = DetailTextureMode::None;
+            scene.wall.column_texture = DetailTextureMode::None;
+            let m_none = build_single_object_mesh(&scene, &scene.objects[0], Some(&hm));
+            assert_watertight_2_manifold(&m_none, &format!("door_frame_no_tex_{}", style.short_label()));
+            let tris_none = count_mat(&m_none, expected_mat);
+
+            scene.wall.door_frame_texture = DetailTextureMode::MatchWall;
+            scene.wall.column_texture = DetailTextureMode::MatchWall;
+            let m_match = build_single_object_mesh(&scene, &scene.objects[0], Some(&hm));
+            assert_watertight_2_manifold(&m_match, &format!("door_frame_match_{}", style.short_label()));
+            let tris_match = count_mat(&m_match, expected_mat);
+            assert!(
+                tris_match > tris_none,
+                "{style:?}: MatchWall textured door frame should subdivide beyond No Texture ({tris_match} vs {tris_none})"
+            );
+
+            scene.wall.door_frame_texture = DetailTextureMode::WoodPlanks;
+            let m_wood = build_single_object_mesh(&scene, &scene.objects[0], Some(&hm));
+            assert_watertight_2_manifold(&m_wood, &format!("door_frame_wood_{}", style.short_label()));
+            assert!(count_mat(&m_wood, expected_mat) > tris_none);
+        }
+
+        // Verify geometry_only preview strips detail textures
+        let m_fast = build_scene_mesh_with_options(
+            &scene,
+            Some(&hm),
+            MeshBuildOptions {
+                geometry_only: true,
+                respect_floor_visibility: true,
+            },
+        );
+        let m_full = build_scene_mesh(&scene, Some(&hm));
+        assert_watertight_2_manifold(&m_fast, "detail_tex_geometry_only_preview");
+        assert!(
+            m_fast.triangle_count() < m_full.triangle_count(),
+            "geometry_only preview must strip detail textures ({} vs {})",
+            m_fast.triangle_count(),
+            m_full.triangle_count()
+        );
+
+        // 3. Straight & Spiral stairs texturing vs No Texture
+        for &solid in &[true, false] {
+            for &rails in &[true, false] {
+                let mut st = VectorObject {
+                    id: 50,
+                    name: "TexStairs".into(),
+                    visible: true,
+                    floor_level: 0,
+                    kind: ShapeKind::Rectangle {
+                        min: [1.0, 1.0],
+                        max: [3.0, 2.0],
+                        rotation_rad: 0.0,
+                    },
+                    fill_mode: FillMode::Stairs,
+                    custom_height_mm: None,
+                    custom_thickness_mm: None,
+                    custom_top_style: None,
+                    overrides: ObjectOverrides::default(),
+                    doors: Vec::new(),
+                    windows: Vec::new(),
+                    floor: None,
+                    rocks: RocksConfig::default(),
+                    roof: RoofConfig::default(),
+                    columns: Vec::new(),
+                    pin_holes: Vec::new(),
+                    stairs: StairsConfig {
+                        solid_base: solid,
+                        side_rails: rails,
+                        texture: DetailTextureMode::None,
+                        ..StairsConfig::default()
+                    },
+                    ladder: LadderConfig::default(),
+                };
+                let ms_none = build_single_object_mesh(&scene, &st, Some(&hm));
+                assert_watertight_2_manifold(&ms_none, "stairs_no_tex");
+
+                st.stairs.texture = DetailTextureMode::Cobblestone;
+                st.stairs.relief_depth_mm = 0.8;
+                let ms_tex = build_single_object_mesh(&scene, &st, Some(&hm));
+                assert_watertight_2_manifold(&ms_tex, "stairs_cobble_tex");
+                assert!(
+                    ms_tex.triangle_count() > ms_none.triangle_count(),
+                    "Textured stairs should subdivide beyond No Texture ({} vs {})",
+                    ms_tex.triangle_count(),
+                    ms_none.triangle_count()
+                );
+                assert!(
+                    ms_tex.vertices.iter().any(|v| v.position[2].abs() < 0.01),
+                    "Textured stairs must keep bottom resting flush at Z=0"
+                );
+            }
+        }
+
+        for &sweep in &[270.0_f32, 360.0_f32] {
+            let mut sp = VectorObject {
+                id: 60,
+                name: "TexSpiral".into(),
+                visible: true,
+                floor_level: 0,
+                kind: ShapeKind::Circle {
+                    center: [4.0, 4.0],
+                    radius: 1.8,
+                    segments: 24,
+                },
+                fill_mode: FillMode::Stairs,
+                custom_height_mm: None,
+                custom_thickness_mm: None,
+                custom_top_style: None,
+                overrides: ObjectOverrides::default(),
+                doors: Vec::new(),
+                windows: Vec::new(),
+                floor: None,
+                rocks: RocksConfig::default(),
+                roof: RoofConfig::default(),
+                columns: Vec::new(),
+                pin_holes: Vec::new(),
+                stairs: StairsConfig {
+                    spiral_sweep_deg: sweep,
+                    texture: DetailTextureMode::MatchWall,
+                    relief_depth_mm: 0.7,
+                    ..StairsConfig::default()
+                },
+                ladder: LadderConfig::default(),
+            };
+            let m_sp = build_single_object_mesh(&scene, &sp, Some(&hm));
+            assert_watertight_2_manifold(&m_sp, &format!("spiral_tex_{sweep:.0}"));
+            sp.stairs.texture = DetailTextureMode::None;
+            let m_sp_none = build_single_object_mesh(&scene, &sp, Some(&hm));
+            assert_watertight_2_manifold(&m_sp_none, &format!("spiral_no_tex_{sweep:.0}"));
+            assert!(m_sp.triangle_count() > m_sp_none.triangle_count());
+        }
     }
 }

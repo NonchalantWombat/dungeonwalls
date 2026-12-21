@@ -4,11 +4,11 @@ pub const UI_THEME_STORAGE_KEY: &str = "dungeonwalls_ui_theme";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiTheme {
-    #[default]
     SlateBlue,
     ObsidianGold,
     ForestMoss,
     CrimsonKeep,
+    #[default]
     AmethystDusk,
     WarmEspresso,
 }
@@ -111,21 +111,21 @@ fn build_tinted_visuals(spec: ChromeSpec) -> egui::Visuals {
 
 impl UiTheme {
     pub const ALL: [UiTheme; 6] = [
+        UiTheme::AmethystDusk,
         UiTheme::SlateBlue,
         UiTheme::ObsidianGold,
         UiTheme::ForestMoss,
         UiTheme::CrimsonKeep,
-        UiTheme::AmethystDusk,
         UiTheme::WarmEspresso,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            UiTheme::SlateBlue => "Slate Blue (Default)",
+            UiTheme::SlateBlue => "Slate Blue",
             UiTheme::ObsidianGold => "Obsidian & Gold",
             UiTheme::ForestMoss => "Forest Moss",
             UiTheme::CrimsonKeep => "Crimson Keep",
-            UiTheme::AmethystDusk => "Amethyst Dusk",
+            UiTheme::AmethystDusk => "Amethyst Dusk (Default)",
             UiTheme::WarmEspresso => "Warm Espresso",
         }
     }

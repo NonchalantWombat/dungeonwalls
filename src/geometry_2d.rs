@@ -624,6 +624,18 @@ pub fn project_point_onto_centerline(
     kind: &ShapeKind,
     snap_increment: f32,
 ) -> Option<(f32, Vec2, Vec2, f32)> {
+    let (t, pos, tan, dist, _) =
+        project_point_onto_centerline_with_midpoint(pt_grid, kind, snap_increment, false, 0.0)?;
+    Some((t, pos, tan, dist))
+}
+
+pub fn project_point_onto_centerline_with_midpoint(
+    pt_grid: Vec2,
+    kind: &ShapeKind,
+    snap_increment: f32,
+    midpoint_snap: bool,
+    midpoint_tol_grid: f32,
+) -> Option<(f32, Vec2, Vec2, f32, bool)> {
     let (pts, closed, _) = shape_centerline_points_grid(kind);
     let n = pts.len();
     if n < 2 {
@@ -664,9 +676,22 @@ pub fn project_point_onto_centerline(
     let b = pts[(best_i + 1) % n];
     let seg_start_s = cum[best_i];
     let seg_len = cum[best_i + 1] - seg_start_s;
-    let mut s = seg_start_s + best_u * seg_len;
+    let s_raw = seg_start_s + best_u * seg_len;
+    let mut s = s_raw;
+    let mut snapped_to_midpoint = false;
 
-    if snap_increment > 0.0 {
+    let supports_seg_midpoint =
+        !matches!(kind, ShapeKind::Circle { .. } | ShapeKind::FreehandSquiggle { .. });
+    if midpoint_snap && supports_seg_midpoint && seg_len >= 0.25 && midpoint_tol_grid > 0.0 {
+        let mid_s = seg_start_s + 0.5 * seg_len;
+        let eff_tol = midpoint_tol_grid.min(seg_len * 0.30);
+        if (s_raw - mid_s).abs() <= eff_tol {
+            s = mid_s;
+            snapped_to_midpoint = true;
+        }
+    }
+
+    if !snapped_to_midpoint && snap_increment > 0.0 {
         if (b.y - a.y).abs() < 1e-4 {
             let x_min = a.x.min(b.x);
             let x_max = a.x.max(b.x);
@@ -688,7 +713,7 @@ pub fn project_point_onto_centerline(
         (s / total_len).clamp(0.0, 1.0)
     };
     let (pos, tan) = sample_centerline_at_t(&pts, closed, t_norm)?;
-    Some((t_norm, pos, tan, best_dist))
+    Some((t_norm, pos, tan, best_dist, snapped_to_midpoint))
 }
 
 fn eval_centerline_at_s(pts: &[Vec2], cum: &[f32], s: f32) -> (usize, Vec2) {
@@ -735,12 +760,30 @@ fn extract_centerline_span(
     out
 }
 
+pub struct SplitChain2D {
+    pub pts: Vec<Vec2>,
+    pub cut_start: bool,
+    pub cut_end: bool,
+}
+
 pub fn split_centerline_by_openings(
     pts: &[Vec2],
     closed: bool,
     openings: &[(f32, f32)],
     unit_scale: f32,
 ) -> Vec<Vec<Vec2>> {
+    split_centerline_by_openings_with_caps(pts, closed, openings, unit_scale)
+        .into_iter()
+        .map(|c| c.pts)
+        .collect()
+}
+
+pub fn split_centerline_by_openings_with_caps(
+    pts: &[Vec2],
+    closed: bool,
+    openings: &[(f32, f32)],
+    unit_scale: f32,
+) -> Vec<SplitChain2D> {
     if pts.len() < 2 {
         return Vec::new();
     }
@@ -753,9 +796,17 @@ pub fn split_centerline_by_openings(
         if closed {
             let mut full = pts.to_vec();
             full.push(pts[0]);
-            return vec![full];
+            return vec![SplitChain2D {
+                pts: full,
+                cut_start: false,
+                cut_end: false,
+            }];
         } else {
-            return vec![pts.to_vec()];
+            return vec![SplitChain2D {
+                pts: pts.to_vec(),
+                cut_start: false,
+                cut_end: false,
+            }];
         }
     }
 
@@ -803,6 +854,7 @@ pub fn split_centerline_by_openings(
         merged.push((a, b));
     }
 
+    let has_cuts = !merged.is_empty();
     let mut spans: Vec<(f32, f32)> = Vec::new();
     let mut cursor = 0.0_f32;
     for (c0, c1) in merged {
@@ -820,7 +872,7 @@ pub fn split_centerline_by_openings(
         && spans[0].0 <= eps_dup
         && spans.last().unwrap().1 >= total_len - eps_dup;
 
-    let mut result: Vec<Vec<Vec2>> = Vec::with_capacity(spans.len());
+    let mut result: Vec<SplitChain2D> = Vec::with_capacity(spans.len());
     if joins_seam {
         let first_span = spans[0];
         let last_span = spans[spans.len() - 1];
@@ -835,14 +887,22 @@ pub fn split_centerline_by_openings(
             let start_i = if skip { 1 } else { 0 };
             joined.extend_from_slice(&head[start_i..]);
             if joined.len() >= 2 {
-                result.push(joined);
+                result.push(SplitChain2D {
+                    pts: joined,
+                    cut_start: true,
+                    cut_end: true,
+                });
             }
         }
         for &(s0, s1) in &spans[1..(spans.len() - 1)] {
             if s1 - s0 >= min_span {
                 let seg = extract_centerline_span(pts, &cum, s0, s1, eps_dup);
                 if seg.len() >= 2 {
-                    result.push(seg);
+                    result.push(SplitChain2D {
+                        pts: seg,
+                        cut_start: true,
+                        cut_end: true,
+                    });
                 }
             }
         }
@@ -851,7 +911,16 @@ pub fn split_centerline_by_openings(
             if s1 - s0 >= min_span {
                 let seg = extract_centerline_span(pts, &cum, s0, s1, eps_dup);
                 if seg.len() >= 2 {
-                    result.push(seg);
+                    let (cut_start, cut_end) = if closed {
+                        (has_cuts, has_cuts)
+                    } else {
+                        (s0 > eps_dup, s1 < total_len - eps_dup)
+                    };
+                    result.push(SplitChain2D {
+                        pts: seg,
+                        cut_start,
+                        cut_end,
+                    });
                 }
             }
         }
@@ -976,7 +1045,7 @@ pub fn build_window_spans_with_thickness(
         }
 
         let mut outer = if is_freehand {
-            offset_open_polyline_rounded(&chain, half_t_win)
+            offset_open_polyline_rounded_caps(&chain, half_t_win, false, false)
         } else {
             offset_open_polyline_miter(&chain, half_t_win)
         };
@@ -1092,7 +1161,7 @@ pub fn build_door_spans_with_thickness(
         }
 
         let mut outer = if is_freehand {
-            offset_open_polyline_rounded(&chain, half_t_door)
+            offset_open_polyline_rounded_caps(&chain, half_t_door, false, false)
         } else {
             offset_open_polyline_miter(&chain, half_t_door)
         };
@@ -1558,16 +1627,21 @@ pub fn build_shape_footprints_with_thickness(
         // Keep unflipped pts ordering so normalized door/window `t` matches 2D centerline projection
         let mut openings: Vec<(f32, f32)> = obj.doors.iter().map(|d| (d.t, d.width_squares)).collect();
         openings.extend(obj.windows.iter().map(|w| (w.t, w.width_squares)));
-        let split_chains = split_centerline_by_openings(&pts, enclosed, &openings, square_mm);
+        let split_chains = split_centerline_by_openings_with_caps(&pts, enclosed, &openings, square_mm);
         let mut out = Vec::with_capacity(split_chains.len());
         for chain in split_chains {
-            if chain.len() < 2 {
+            if chain.pts.len() < 2 {
                 continue;
             }
             let mut outer = if is_freehand {
-                offset_open_polyline_rounded(&chain, half_t)
+                offset_open_polyline_rounded_caps(
+                    &chain.pts,
+                    half_t,
+                    !chain.cut_start,
+                    !chain.cut_end,
+                )
             } else {
-                offset_open_polyline_miter(&chain, half_t)
+                offset_open_polyline_miter(&chain.pts, half_t)
             };
             untangle_self_intersections(&mut outer);
             outer = clean_consecutive_dups(&outer, true, 0.05);
@@ -1580,6 +1654,120 @@ pub fn build_shape_footprints_with_thickness(
                 holes_cw: Vec::new(),
                 warning: None,
             });
+        }
+        // Safeguard for tightly curved/hairpin freehand walls: subtract each door negative-space quad
+        if is_freehand && !obj.doors.is_empty() && !out.is_empty() {
+            let jambs = compute_door_jambs_mm(obj, grid);
+            let mut door_voids: Vec<Vec<Vec2>> = Vec::with_capacity(jambs.len());
+            for (_door_idx, jamb) in jambs {
+                let delta = jamb.right_pos - jamb.left_pos;
+                let span = delta.length();
+                if span < 1.5 {
+                    continue;
+                }
+                let dir = delta / span;
+                let perp = Vec2::new(-dir.y, dir.x);
+                let mid = 0.5 * (jamb.left_pos + jamb.right_pos);
+                let half_along = (0.5 * span - 0.04).max(0.2);
+                let half_perp = half_t * 1.15;
+                door_voids.push(vec![
+                    mid - dir * half_along - perp * half_perp,
+                    mid + dir * half_along - perp * half_perp,
+                    mid + dir * half_along + perp * half_perp,
+                    mid - dir * half_along + perp * half_perp,
+                ]);
+            }
+            if !door_voids.is_empty() {
+                let mut clipped_out: Vec<Footprint2D> = Vec::with_capacity(out.len());
+                for fp in out {
+                    let mut cur_polys: Vec<(Vec<Vec2>, Vec<Vec<Vec2>>)> =
+                        vec![(fp.outer_ccw, fp.holes_cw)];
+                    for void_q in &door_voids {
+                        let void_region = Region2D {
+                            outer: void_q
+                                .iter()
+                                .map(|p| DVec2::new(p.x as f64, p.y as f64))
+                                .collect(),
+                            holes: Vec::new(),
+                        };
+                        let mut next_polys: Vec<(Vec<Vec2>, Vec<Vec<Vec2>>)> =
+                            Vec::with_capacity(cur_polys.len());
+                        for (outer, holes) in cur_polys {
+                            let overlaps = outer.iter().any(|&v| point_in_polygon(v, void_q))
+                                || void_q.iter().any(|&v| point_in_polygon(v, &outer))
+                                || (0..outer.len()).any(|i| {
+                                    let a0 = outer[i];
+                                    let a1 = outer[(i + 1) % outer.len()];
+                                    (0..4).any(|j| {
+                                        segments_properly_intersect(
+                                            a0,
+                                            a1,
+                                            void_q[j],
+                                            void_q[(j + 1) % 4],
+                                        )
+                                    })
+                                });
+                            if !overlaps {
+                                next_polys.push((outer, holes));
+                                continue;
+                            }
+                            let wall_region = Region2D {
+                                outer: outer
+                                    .iter()
+                                    .map(|p| DVec2::new(p.x as f64, p.y as f64))
+                                    .collect(),
+                                holes: holes
+                                    .iter()
+                                    .map(|h| {
+                                        h.iter()
+                                            .map(|p| DVec2::new(p.x as f64, p.y as f64))
+                                            .collect()
+                                    })
+                                    .collect(),
+                            };
+                            let results = boolean_regions_2d(
+                                &[wall_region, void_region.clone()],
+                                BooleanOp::Subtract,
+                            );
+                            for res in results {
+                                let mut ro: Vec<Vec2> =
+                                    res.outer.into_iter().map(Vec2::from_array).collect();
+                                ro = clean_consecutive_dups(&ro, true, 0.05);
+                                if ro.len() < 3 || signed_area(&ro).abs() < 0.5 {
+                                    continue;
+                                }
+                                ensure_ccw(&mut ro);
+                                let rh: Vec<Vec<Vec2>> = res
+                                    .holes
+                                    .into_iter()
+                                    .filter_map(|h| {
+                                        let mut hv: Vec<Vec2> =
+                                            h.into_iter().map(Vec2::from_array).collect();
+                                        hv = clean_consecutive_dups(&hv, true, 0.05);
+                                        if hv.len() >= 3 && signed_area(&hv).abs() >= 0.5 {
+                                            ensure_ccw(&mut hv);
+                                            hv.reverse();
+                                            Some(hv)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect();
+                                next_polys.push((ro, rh));
+                            }
+                        }
+                        cur_polys = next_polys;
+                    }
+                    for (outer_ccw, holes_cw) in cur_polys {
+                        clipped_out.push(Footprint2D {
+                            outer_ccw,
+                            holes_cw,
+                            warning: fp.warning.clone(),
+                        });
+                    }
+                }
+                out = clipped_out;
+            }
         }
         let holes_ccw = collect_clean_holes_ccw_mm(&obj.kind, square_mm);
         for h in holes_ccw {
@@ -1958,6 +2146,8 @@ fn append_railing_for_chain(
     raw_pts: &[Vec2],
     closed: bool,
     is_freehand: bool,
+    round_start: bool,
+    round_end: bool,
     half_slat_d: f32,
     half_rail_w: f32,
     slat_width_mm: f32,
@@ -1979,7 +2169,7 @@ fn append_railing_for_chain(
             return;
         }
         let mut outer = if is_freehand {
-            offset_open_polyline_rounded(&pts, half_rail_w)
+            offset_open_polyline_rounded_caps(&pts, half_rail_w, round_start, round_end)
         } else {
             offset_open_polyline_miter(&pts, half_rail_w)
         };
@@ -2062,12 +2252,15 @@ pub fn build_railing_footprints_mm(
     if !enclosed || obj.fill_mode == FillMode::Hollow {
         if obj.supports_doors() && !obj.doors.is_empty() {
             let openings: Vec<(f32, f32)> = obj.doors.iter().map(|d| (d.t, d.width_squares)).collect();
-            let split_chains = split_centerline_by_openings(&pts, enclosed, &openings, square_mm);
+            let split_chains =
+                split_centerline_by_openings_with_caps(&pts, enclosed, &openings, square_mm);
             for chain in split_chains {
                 append_railing_for_chain(
-                    &chain,
+                    &chain.pts,
                     false,
                     is_freehand,
+                    !chain.cut_start,
+                    !chain.cut_end,
                     half_slat_d,
                     half_rail_w,
                     slat_width_mm,
@@ -2080,6 +2273,8 @@ pub fn build_railing_footprints_mm(
                 &pts,
                 enclosed,
                 is_freehand,
+                true,
+                true,
                 half_slat_d,
                 half_rail_w,
                 slat_width_mm,
@@ -2094,6 +2289,8 @@ pub fn build_railing_footprints_mm(
                     &h,
                     true,
                     is_freehand,
+                    true,
+                    true,
                     half_slat_d,
                     half_rail_w,
                     slat_width_mm,
@@ -2133,6 +2330,8 @@ pub fn build_railing_footprints_mm(
             &parapet,
             true,
             is_freehand,
+            true,
+            true,
             eff_half_slat,
             eff_half_rail,
             slat_width_mm,
@@ -2155,6 +2354,8 @@ pub fn build_railing_footprints_mm(
                 &h_parapet,
                 true,
                 is_freehand,
+                true,
+                true,
                 half_slat_d,
                 half_rail_w,
                 slat_width_mm,
@@ -2246,6 +2447,15 @@ fn append_join_miter_or_bevel(
 }
 
 fn offset_open_polyline_rounded(pts: &[Vec2], half_t: f32) -> Vec<Vec2> {
+    offset_open_polyline_rounded_caps(pts, half_t, true, true)
+}
+
+fn offset_open_polyline_rounded_caps(
+    pts: &[Vec2],
+    half_t: f32,
+    round_start: bool,
+    round_end: bool,
+) -> Vec<Vec2> {
     let n = pts.len();
     if n < 2 {
         return Vec::new();
@@ -2274,27 +2484,31 @@ fn offset_open_polyline_rounded(pts: &[Vec2], half_t: f32) -> Vec<Vec2> {
     right_chain.push(pts[n - 1] + normals[n - 2] * half_t);
     left_chain.push(pts[n - 1] - normals[n - 2] * half_t);
 
-    // Semicircular endcap at pts[n - 1] from +normals[n-2] around to -normals[n-2]
     let mut loop_pts = right_chain;
-    let end_p = pts[n - 1];
-    let a_start = normals[n - 2].y.atan2(normals[n - 2].x);
     let cap_segs = 6usize;
-    for s in 1..cap_segs {
-        let t = s as f32 / cap_segs as f32;
-        let ang = a_start + t * std::f32::consts::PI;
-        loop_pts.push(end_p + Vec2::new(ang.cos(), ang.sin()) * half_t);
+    if round_end {
+        // Semicircular endcap at pts[n - 1] from +normals[n-2] around to -normals[n-2]
+        let end_p = pts[n - 1];
+        let a_start = normals[n - 2].y.atan2(normals[n - 2].x);
+        for s in 1..cap_segs {
+            let t = s as f32 / cap_segs as f32;
+            let ang = a_start + t * std::f32::consts::PI;
+            loop_pts.push(end_p + Vec2::new(ang.cos(), ang.sin()) * half_t);
+        }
     }
 
     left_chain.reverse();
     loop_pts.extend(left_chain);
 
-    // Semicircular startcap at pts[0] from -normals[0] around to +normals[0]
-    let start_p = pts[0];
-    let a0 = (-normals[0]).y.atan2((-normals[0]).x);
-    for s in 1..cap_segs {
-        let t = s as f32 / cap_segs as f32;
-        let ang = a0 + t * std::f32::consts::PI;
-        loop_pts.push(start_p + Vec2::new(ang.cos(), ang.sin()) * half_t);
+    if round_start {
+        // Semicircular startcap at pts[0] from -normals[0] around to +normals[0]
+        let start_p = pts[0];
+        let a0 = (-normals[0]).y.atan2((-normals[0]).x);
+        for s in 1..cap_segs {
+            let t = s as f32 / cap_segs as f32;
+            let ang = a0 + t * std::f32::consts::PI;
+            loop_pts.push(start_p + Vec2::new(ang.cos(), ang.sin()) * half_t);
+        }
     }
 
     loop_pts
@@ -3901,5 +4115,25 @@ pub fn delete_object_vertex(obj: &mut VectorObject, vertex_idx: usize) -> Result
         ShapeKind::Circle { .. } => {
             Err("Circles do not have editable vertices to delete.".into())
         }
+    }
+}
+
+/// Updates a `ShapeKind::Rectangle`'s width (`length_sq` along local X) and depth
+/// (`width_sq` along local Y) while keeping its center and rotation unchanged.
+pub fn set_rect_dimensions_centered(
+    kind: &mut ShapeKind,
+    length_sq: f32,
+    width_sq: f32,
+) -> bool {
+    if let ShapeKind::Rectangle { min, max, .. } = kind {
+        let l = length_sq.clamp(0.5, 20.0);
+        let w = width_sq.clamp(0.25, 12.0);
+        let cx = 0.5 * (min[0] + max[0]);
+        let cy = 0.5 * (min[1] + max[1]);
+        *min = [cx - 0.5 * l, cy - 0.5 * w];
+        *max = [cx + 0.5 * l, cy + 0.5 * w];
+        true
+    } else {
+        false
     }
 }

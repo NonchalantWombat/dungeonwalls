@@ -274,12 +274,18 @@ impl BuildPlatePreset {
 
 pub const MAX_GRID_SQUARES: f32 = 60.0;
 
+fn default_midpoint_snap() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GridConfig {
     pub width_squares: f32,
     pub height_squares: f32,
     pub square_size_in: f32,
     pub snap_increment: f32,
+    #[serde(default = "default_midpoint_snap")]
+    pub midpoint_snap: bool,
 }
 
 impl Default for GridConfig {
@@ -289,6 +295,7 @@ impl Default for GridConfig {
             height_squares: 8.0,
             square_size_in: 1.0,
             snap_increment: 0.25,
+            midpoint_snap: default_midpoint_snap(),
         }
     }
 }
@@ -539,6 +546,64 @@ fn default_dome_roundness() -> f32 {
     0.5
 }
 
+fn default_detail_relief_mm() -> f32 {
+    0.75
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DetailTextureMode {
+    #[default]
+    MatchWall,
+    None,
+    StoneBrick,
+    Cobblestone,
+    WoodPlanks,
+    CaveRock,
+}
+
+impl DetailTextureMode {
+    pub const ALL: [DetailTextureMode; 6] = [
+        DetailTextureMode::MatchWall,
+        DetailTextureMode::None,
+        DetailTextureMode::StoneBrick,
+        DetailTextureMode::Cobblestone,
+        DetailTextureMode::WoodPlanks,
+        DetailTextureMode::CaveRock,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DetailTextureMode::MatchWall => "Match Wall",
+            DetailTextureMode::None => "No Texture",
+            DetailTextureMode::StoneBrick => "Stone Brick",
+            DetailTextureMode::Cobblestone => "Cobblestone",
+            DetailTextureMode::WoodPlanks => "Wood Planks",
+            DetailTextureMode::CaveRock => "Cave Rock",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            DetailTextureMode::MatchWall => "Match Wall",
+            DetailTextureMode::None => "No Texture",
+            DetailTextureMode::StoneBrick => "Brick",
+            DetailTextureMode::Cobblestone => "Cobble",
+            DetailTextureMode::WoodPlanks => "Wood",
+            DetailTextureMode::CaveRock => "Cave",
+        }
+    }
+
+    pub fn to_preset(self) -> Option<PresetTexture> {
+        match self {
+            DetailTextureMode::MatchWall | DetailTextureMode::None => None,
+            DetailTextureMode::StoneBrick => Some(PresetTexture::StoneBrick),
+            DetailTextureMode::Cobblestone => Some(PresetTexture::Cobblestone),
+            DetailTextureMode::WoodPlanks => Some(PresetTexture::WoodPlanks),
+            DetailTextureMode::CaveRock => Some(PresetTexture::CaveRock),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WallConfig {
     pub thickness_mm: f32,
@@ -577,6 +642,14 @@ pub struct WallConfig {
     pub window_frame_style: WindowFrameStyle,
     #[serde(default)]
     pub window_shape: WindowShape,
+    #[serde(default)]
+    pub window_texture_suppression_pct: f32,
+    #[serde(default)]
+    pub door_frame_texture: DetailTextureMode,
+    #[serde(default)]
+    pub column_texture: DetailTextureMode,
+    #[serde(default = "default_detail_relief_mm")]
+    pub detail_relief_mm: f32,
 }
 
 impl Default for WallConfig {
@@ -601,6 +674,10 @@ impl Default for WallConfig {
             door_frame_lintel: false,
             window_frame_style: WindowFrameStyle::default(),
             window_shape: WindowShape::default(),
+            window_texture_suppression_pct: 0.0,
+            door_frame_texture: DetailTextureMode::MatchWall,
+            column_texture: DetailTextureMode::MatchWall,
+            detail_relief_mm: default_detail_relief_mm(),
         }
     }
 }
@@ -839,6 +916,8 @@ pub struct WallDoor {
     pub custom_frame: Option<DoorFrameStyle>,
     #[serde(default)]
     pub custom_lintel: Option<bool>,
+    #[serde(default)]
+    pub custom_texture: Option<DetailTextureMode>,
 }
 
 impl WallDoor {
@@ -851,6 +930,7 @@ impl WallDoor {
             height_pct: default_door_height_pct(),
             custom_frame: None,
             custom_lintel: None,
+            custom_texture: None,
         }
     }
 
@@ -862,6 +942,7 @@ impl WallDoor {
             height_pct: height_pct.clamp(MIN_OPENING_HEIGHT_PCT, MAX_OPENING_HEIGHT_PCT),
             custom_frame: None,
             custom_lintel: None,
+            custom_texture: None,
         }
     }
 
@@ -1106,6 +1187,10 @@ pub struct StairsConfig {
     pub spiral_start_angle_deg: f32,
     #[serde(default)]
     pub spiral_clockwise: bool,
+    #[serde(default)]
+    pub texture: DetailTextureMode,
+    #[serde(default = "default_detail_relief_mm")]
+    pub relief_depth_mm: f32,
 }
 
 impl Default for StairsConfig {
@@ -1120,6 +1205,8 @@ impl Default for StairsConfig {
             spiral_sweep_deg: default_spiral_sweep_deg(),
             spiral_start_angle_deg: 0.0,
             spiral_clockwise: false,
+            texture: DetailTextureMode::MatchWall,
+            relief_depth_mm: default_detail_relief_mm(),
         }
     }
 }
@@ -1408,6 +1495,8 @@ pub struct WallColumn {
     pub size_mm: f32,
     #[serde(default)]
     pub custom_height_mm: Option<f32>,
+    #[serde(default)]
+    pub custom_texture: Option<DetailTextureMode>,
 }
 
 impl WallColumn {
@@ -1425,6 +1514,7 @@ impl WallColumn {
             material,
             size_mm,
             custom_height_mm: None,
+            custom_texture: None,
         }
     }
 }
@@ -1570,6 +1660,8 @@ impl DoorSettingsOverride {
 pub struct WindowSettingsOverride {
     pub frame_style: WindowFrameStyle,
     pub shape: WindowShape,
+    #[serde(default)]
+    pub texture_suppression_pct: f32,
 }
 
 impl WindowSettingsOverride {
@@ -1577,6 +1669,7 @@ impl WindowSettingsOverride {
         Self {
             frame_style: wall.window_frame_style,
             shape: wall.window_shape,
+            texture_suppression_pct: wall.window_texture_suppression_pct,
         }
     }
 }
@@ -1741,23 +1834,18 @@ impl VectorObject {
         self.supports_doors() || self.is_roof()
     }
 
+    #[allow(dead_code)]
     pub fn supports_floor(&self) -> bool {
-        self.kind.is_enclosed()
-            && (self.fill_mode == FillMode::Hollow || self.fill_mode == FillMode::Floor)
+        self.is_standalone_floor()
     }
 
     pub fn has_floor(&self) -> bool {
         self.is_standalone_floor()
-            || (self.kind.is_enclosed()
-                && self.fill_mode == FillMode::Hollow
-                && self.floor.is_some())
     }
 
     pub fn effective_floor_config(&self) -> Option<FloorConfig> {
         if self.is_standalone_floor() {
             Some(self.floor.clone().unwrap_or_default())
-        } else if self.kind.is_enclosed() && self.fill_mode == FillMode::Hollow {
-            self.floor.clone()
         } else {
             None
         }
@@ -1988,6 +2076,26 @@ impl VectorObject {
         }
     }
 
+    pub fn effective_door_texture(
+        &self,
+        door: &WallDoor,
+        scene: &SceneConfig,
+    ) -> DetailTextureMode {
+        if scene.global_overrides.doors {
+            scene.wall.door_frame_texture
+        } else {
+            door.custom_texture.unwrap_or(scene.wall.door_frame_texture)
+        }
+    }
+
+    pub fn effective_column_texture(
+        &self,
+        col: &WallColumn,
+        scene: &SceneConfig,
+    ) -> DetailTextureMode {
+        col.custom_texture.unwrap_or(scene.wall.column_texture)
+    }
+
     pub fn effective_window_defaults(&self, scene: &SceneConfig) -> (WindowFrameStyle, WindowShape) {
         if scene.global_overrides.windows {
             (scene.wall.window_frame_style, scene.wall.window_shape)
@@ -2014,6 +2122,17 @@ impl VectorObject {
             win.custom_shape
                 .unwrap_or_else(|| self.effective_window_defaults(scene).1)
         }
+    }
+
+    pub fn effective_window_texture_suppression_pct(&self, scene: &SceneConfig) -> f32 {
+        let raw = if scene.global_overrides.windows {
+            scene.wall.window_texture_suppression_pct
+        } else if let Some(w) = self.overrides.windows {
+            w.texture_suppression_pct
+        } else {
+            scene.wall.window_texture_suppression_pct
+        };
+        raw.clamp(0.0, 100.0)
     }
 }
 
@@ -2101,8 +2220,8 @@ impl SceneConfig {
             texture: TextureConfig::default(),
             objects: Vec::new(),
             next_id: 1,
-            wall_color: [0.56, 0.59, 0.64],
-            top_color: [0.38, 0.46, 0.58],
+            wall_color: [0.55, 0.53, 0.63],
+            top_color: [0.44, 0.39, 0.62],
             reference_image: ReferenceImageConfig::default(),
             global_overrides: GlobalOverrides::default(),
             floors: BuildingFloorsConfig::default(),
@@ -2209,6 +2328,37 @@ impl SceneConfig {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    /// Duplicates all objects on `src_floor` onto `dst_floor` at identical XY positions
+    /// with freshly allocated IDs for each object and its doors, windows, columns, and pin holes.
+    pub fn duplicate_floor_objects(&mut self, src_floor: u32, dst_floor: u32) -> Vec<u64> {
+        let sources: Vec<VectorObject> = self
+            .objects
+            .iter()
+            .filter(|o| o.floor_level == src_floor)
+            .cloned()
+            .collect();
+        let mut new_ids = Vec::with_capacity(sources.len());
+        for mut copy in sources {
+            copy.id = self.alloc_id();
+            for d in &mut copy.doors {
+                d.id = self.alloc_id();
+            }
+            for w in &mut copy.windows {
+                w.id = self.alloc_id();
+            }
+            for c in &mut copy.columns {
+                c.id = self.alloc_id();
+            }
+            for p in &mut copy.pin_holes {
+                p.id = self.alloc_id();
+            }
+            copy.floor_level = dst_floor;
+            new_ids.push(copy.id);
+            self.objects.push(copy);
+        }
+        new_ids
     }
 
     pub fn add_object(&mut self, name: String, kind: ShapeKind, fill_mode: FillMode) -> u64 {

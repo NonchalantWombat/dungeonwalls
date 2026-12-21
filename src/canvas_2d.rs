@@ -10,7 +10,8 @@ use crate::geometry_2d::{
     build_floor_footprints_for_scene_mm, build_shape_footprints_with_thickness,
     collect_wall_priority_footprints, compute_polygon_apex_2d, compute_rock_placements, ensure_ccw,
     hit_test_object, object_bounds_grid, object_column_vertices_grid, point_in_polygon,
-    project_point_onto_centerline, rdp_simplify, rect_corners_grid, rect_roof_frame_mm,
+    project_point_onto_centerline, project_point_onto_centerline_with_midpoint, rdp_simplify,
+    rect_corners_grid, rect_roof_frame_mm,
     rotate_shape_from_snapshot, sample_centerline_at_t, sample_closed_loop_evenly,
     shape_centerline_points_grid, shape_holes_grid, shape_holes_mm, snap_point,
     snap_polygon_angle, snap_scalar, spiral_stairs_projection_loops_grid,
@@ -53,6 +54,8 @@ pub struct ConnectorToolParams {
     pub spiral_width: f32,
     pub spiral_sweep_deg: f32,
     pub spiral_clockwise: bool,
+    pub stairs_length: f32,
+    pub stairs_width: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -675,14 +678,22 @@ impl Canvas2DState {
                         undo_pushed,
                     } => {
                         let snap_inc = scene.grid.snap_increment;
+                        let mid_snap = scene.grid.midpoint_snap;
+                        let mid_tol = if mid_snap {
+                            (14.0 / self.px_per_sq).clamp(0.18, 0.45)
+                        } else {
+                            0.0
+                        };
                         let update = scene
                             .objects
                             .iter()
                             .find(|o| o.id == *obj_id)
                             .and_then(|obj| {
                                 let cur_t = obj.doors.iter().find(|d| d.id == *door_id)?.t;
-                                let (new_t, _, _, _) =
-                                    project_point_onto_centerline(w_raw, &obj.kind, snap_inc)?;
+                                let (new_t, _, _, _, _) =
+                                    project_point_onto_centerline_with_midpoint(
+                                        w_raw, &obj.kind, snap_inc, mid_snap, mid_tol,
+                                    )?;
                                 ((cur_t - new_t).abs() > 1e-5).then_some(new_t)
                             });
                         if let Some(new_t) = update {
@@ -704,14 +715,22 @@ impl Canvas2DState {
                         undo_pushed,
                     } => {
                         let snap_inc = scene.grid.snap_increment;
+                        let mid_snap = scene.grid.midpoint_snap;
+                        let mid_tol = if mid_snap {
+                            (14.0 / self.px_per_sq).clamp(0.18, 0.45)
+                        } else {
+                            0.0
+                        };
                         let update = scene
                             .objects
                             .iter()
                             .find(|o| o.id == *obj_id)
                             .and_then(|obj| {
                                 let cur_t = obj.windows.iter().find(|w| w.id == *window_id)?.t;
-                                let (new_t, _, _, _) =
-                                    project_point_onto_centerline(w_raw, &obj.kind, snap_inc)?;
+                                let (new_t, _, _, _, _) =
+                                    project_point_onto_centerline_with_midpoint(
+                                        w_raw, &obj.kind, snap_inc, mid_snap, mid_tol,
+                                    )?;
                                 ((cur_t - new_t).abs() > 1e-5).then_some(new_t)
                             });
                         if let Some(new_t) = update {
@@ -1434,10 +1453,16 @@ impl Canvas2DState {
         is_stairs: bool,
         facing_quadrant: u8,
         snap_increment: f32,
+        stairs_length: f32,
+        stairs_width: f32,
     ) -> ([f32; 2], [f32; 2], f32) {
         let q = facing_quadrant % 4;
         let rot = (q as f32) * std::f32::consts::FRAC_PI_2;
-        let (uw, uh) = if is_stairs { (2.0_f32, 1.0_f32) } else { (1.0_f32, 1.0_f32) };
+        let (uw, uh) = if is_stairs {
+            (stairs_length.clamp(0.5, 20.0), stairs_width.clamp(0.25, 12.0))
+        } else {
+            (1.0_f32, 1.0_f32)
+        };
         let eff_half = if q % 2 == 0 {
             Vec2::new(uw * 0.5, uh * 0.5)
         } else {
@@ -1500,6 +1525,8 @@ impl Canvas2DState {
                 is_stairs,
                 params.facing_quadrant,
                 scene.grid.snap_increment,
+                params.stairs_length,
+                params.stairs_width,
             );
             let (name, fill_mode) = if is_stairs {
                 (format!("Stairs {n}"), FillMode::Stairs)
@@ -1667,10 +1694,16 @@ impl Canvas2DState {
         w_raw: Vec2,
         scene: &SceneConfig,
         for_windows: bool,
-    ) -> Option<(usize, f32, Vec2, Vec2)> {
+    ) -> Option<(usize, f32, Vec2, Vec2, bool)> {
         let active_floor = scene.effective_active_floor();
         let tol = (18.0 / self.px_per_sq).max(0.32);
-        let mut best: Option<(usize, f32, Vec2, Vec2, f32)> = None;
+        let mid_snap = scene.grid.midpoint_snap;
+        let mid_tol = if mid_snap {
+            (14.0 / self.px_per_sq).clamp(0.18, 0.45)
+        } else {
+            0.0
+        };
+        let mut best: Option<(usize, f32, Vec2, Vec2, f32, bool)> = None;
         for (idx, obj) in scene.objects.iter().enumerate().rev() {
             let supported = if for_windows {
                 obj.supports_windows()
@@ -1684,22 +1717,28 @@ impl Canvas2DState {
             {
                 continue;
             }
-            if let Some((t, pos, tan, raw_dist)) =
-                project_point_onto_centerline(w_raw, &obj.kind, scene.grid.snap_increment)
+            if let Some((t, pos, tan, raw_dist, snapped_mid)) =
+                project_point_onto_centerline_with_midpoint(
+                    w_raw,
+                    &obj.kind,
+                    scene.grid.snap_increment,
+                    mid_snap,
+                    mid_tol,
+                )
             {
                 if raw_dist <= tol && best.as_ref().map_or(true, |b| raw_dist < b.4) {
-                    best = Some((idx, t, pos, tan, raw_dist));
+                    best = Some((idx, t, pos, tan, raw_dist, snapped_mid));
                 }
             }
         }
-        best.map(|(idx, t, pos, tan, _)| (idx, t, pos, tan))
+        best.map(|(idx, t, pos, tan, _, snapped_mid)| (idx, t, pos, tan, snapped_mid))
     }
 
     fn find_nearest_door_wall_hit(
         &self,
         w_raw: Vec2,
         scene: &SceneConfig,
-    ) -> Option<(usize, f32, Vec2, Vec2)> {
+    ) -> Option<(usize, f32, Vec2, Vec2, bool)> {
         self.find_nearest_opening_wall_hit(w_raw, scene, false)
     }
 
@@ -1707,7 +1746,7 @@ impl Canvas2DState {
         &self,
         w_raw: Vec2,
         scene: &SceneConfig,
-    ) -> Option<(usize, f32, Vec2, Vec2)> {
+    ) -> Option<(usize, f32, Vec2, Vec2, bool)> {
         self.find_nearest_opening_wall_hit(w_raw, scene, true)
     }
 
@@ -1759,7 +1798,7 @@ impl Canvas2DState {
         }
 
         if response.clicked_by(egui::PointerButton::Primary) {
-            if let Some((idx, t, _, _)) = self.find_nearest_door_wall_hit(w_raw, scene) {
+            if let Some((idx, t, _, _, _)) = self.find_nearest_door_wall_hit(w_raw, scene) {
                 undo_snapshot_cb(scene);
                 let door_id = scene.alloc_id();
                 let obj_id = scene.objects[idx].id;
@@ -1844,7 +1883,7 @@ impl Canvas2DState {
         }
 
         if response.clicked_by(egui::PointerButton::Primary) {
-            if let Some((idx, t, _, _)) = self.find_nearest_window_wall_hit(w_raw, scene) {
+            if let Some((idx, t, _, _, _)) = self.find_nearest_window_wall_hit(w_raw, scene) {
                 undo_snapshot_cb(scene);
                 let win_id = scene.alloc_id();
                 let obj_id = scene.objects[idx].id;
@@ -2540,7 +2579,7 @@ impl Canvas2DState {
             }
             let is_sel = selected_ids.contains(&obj.id);
 
-            // 0. Draw subtle floor fill under Hollow shapes with a Floor Component or standalone Floor shapes
+            // 0. Draw subtle floor fill under standalone Floor shapes
             for floor_fp in build_floor_footprints_for_scene_mm(obj, scene) {
                 let floor_col = match obj.effective_floor_config().map(|f| f.texture) {
                     Some(FloorTexture::WoodPlanks) => Color32::from_rgba_unmultiplied(
@@ -2963,8 +3002,6 @@ impl Canvas2DState {
                     ""
                 } else if obj.is_ladder() {
                     ""
-                } else if obj.supports_floor() && obj.floor.is_some() {
-                    "H · Floor"
                 } else {
                     obj.fill_mode.badge()
                 };
@@ -3517,7 +3554,9 @@ impl Canvas2DState {
         let mut cursor_snapped = world_snapped;
         if tool == DrawTool::Door {
             if let Some(w_raw) = world_raw {
-                if let Some((_, _, pos, tan)) = self.find_nearest_door_wall_hit(w_raw, scene) {
+                if let Some((_, _, pos, tan, snapped_mid)) =
+                    self.find_nearest_door_wall_hit(w_raw, scene)
+                {
                     let sq_mm = scene.grid.square_size_mm().max(1.0);
                     let tick_half_px =
                         ((scene.wall.thickness_mm / sq_mm) * 0.5 * self.px_per_sq + 3.0).max(6.0);
@@ -3534,17 +3573,35 @@ impl Canvas2DState {
                         scene.wall.door_frame_lintel,
                         None,
                     );
+                    if snapped_mid {
+                        let sp = self.grid_to_screen(pos, rect);
+                        let r = 8.5_f32;
+                        let diamond = vec![
+                            Pos2::new(sp.x, sp.y - r),
+                            Pos2::new(sp.x + r, sp.y),
+                            Pos2::new(sp.x, sp.y + r),
+                            Pos2::new(sp.x - r, sp.y),
+                        ];
+                        painter.add(egui::Shape::closed_line(
+                            diamond,
+                            Stroke::new(2.0_f32, Color32::from_rgb(255, 232, 130)),
+                        ));
+                    }
                     cursor_snapped = Some(pos);
+                    let mid_tag = if snapped_mid { " · Midpoint" } else { "" };
                     measure_label = Some(format!(
-                        "Door {:.2}\" ({:.1} mm)",
+                        "Door {:.2}\" ({:.1} mm){}",
                         door_width_squares * sq_in,
-                        door_width_squares * sq_mm
+                        door_width_squares * sq_mm,
+                        mid_tag
                     ));
                 }
             }
         } else if tool == DrawTool::Window {
             if let Some(w_raw) = world_raw {
-                if let Some((idx, _, pos, tan)) = self.find_nearest_window_wall_hit(w_raw, scene) {
+                if let Some((idx, _, pos, tan, snapped_mid)) =
+                    self.find_nearest_window_wall_hit(w_raw, scene)
+                {
                     let sq_mm = scene.grid.square_size_mm().max(1.0);
                     let preview_t = if scene.objects[idx].is_roof() {
                         scene.objects[idx].roof.wall_thickness_mm.max(1.2)
@@ -3566,17 +3623,33 @@ impl Canvas2DState {
                         scene.wall.window_shape,
                         None,
                     );
+                    if snapped_mid {
+                        let sp = self.grid_to_screen(pos, rect);
+                        let r = 8.5_f32;
+                        let diamond = vec![
+                            Pos2::new(sp.x, sp.y - r),
+                            Pos2::new(sp.x + r, sp.y),
+                            Pos2::new(sp.x, sp.y + r),
+                            Pos2::new(sp.x - r, sp.y),
+                        ];
+                        painter.add(egui::Shape::closed_line(
+                            diamond,
+                            Stroke::new(2.0_f32, Color32::from_rgb(150, 240, 255)),
+                        ));
+                    }
                     cursor_snapped = Some(pos);
                     let noun = if scene.objects[idx].is_roof() {
                         "Dormer Window"
                     } else {
                         "Window"
                     };
+                    let mid_tag = if snapped_mid { " · Midpoint" } else { "" };
                     measure_label = Some(format!(
-                        "{} {:.2}\" ({:.1} mm)",
+                        "{} {:.2}\" ({:.1} mm){}",
                         noun,
                         window_width_squares * sq_in,
-                        window_width_squares * sq_mm
+                        window_width_squares * sq_mm,
+                        mid_tag
                     ));
                 }
             }
@@ -3670,6 +3743,8 @@ impl Canvas2DState {
                         is_stairs,
                         connector_params.facing_quadrant,
                         scene.grid.snap_increment,
+                        connector_params.stairs_length,
+                        connector_params.stairs_width,
                     );
                     let ghost_kind = ShapeKind::Rectangle {
                         min,

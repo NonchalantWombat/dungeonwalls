@@ -104,6 +104,38 @@
           "custom_shape": null
         }
       ],
+      "floor": null,
+      "rocks": {
+        "density": 0.65,
+        "min_size_mm": 5.5,
+        "max_size_mm": 16.0,
+        "max_height_mm": 22.0,
+        "jaggedness": 0.55,
+        "seed": 139
+      }
+    },
+    {
+      "id": 18,
+      "name": "Guard Room Floor",
+      "visible": true,
+      "kind": {
+        "Rectangle": {
+          "min": [
+            1.0,
+            0.75
+          ],
+          "max": [
+            4.5,
+            4.25
+          ]
+        }
+      },
+      "fill_mode": "Floor",
+      "custom_height_mm": null,
+      "custom_thickness_mm": null,
+      "custom_top_style": null,
+      "doors": [],
+      "windows": [],
       "floor": {
         "texture": "WoodPlanks",
         "thickness_mm": 3.5,
@@ -119,7 +151,7 @@
         "max_size_mm": 16.0,
         "max_height_mm": 22.0,
         "jaggedness": 0.55,
-        "seed": 139
+        "seed": 1788
       }
     },
     {
@@ -385,7 +417,7 @@
       }
     }
   ],
-  "next_id": 18,
+  "next_id": 19,
   "wall_color": [
     0.55,
     0.53,

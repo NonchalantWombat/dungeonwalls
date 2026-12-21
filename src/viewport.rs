@@ -142,13 +142,36 @@ struct RefVertex {
     uv: [f32; 2],
 }
 
+pub fn build_wireframe_edge_indices(tri_indices: &[u32]) -> Vec<u32> {
+    let mut edges: Vec<(u32, u32)> = Vec::with_capacity(tri_indices.len());
+    for tri in tri_indices.chunks_exact(3) {
+        let a = tri[0];
+        let b = tri[1];
+        let c = tri[2];
+        edges.push(if a <= b { (a, b) } else { (b, a) });
+        edges.push(if b <= c { (b, c) } else { (c, b) });
+        edges.push(if c <= a { (c, a) } else { (a, c) });
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    let mut out = Vec::with_capacity(edges.len() * 2);
+    for (u, v) in edges {
+        out.push(u);
+        out.push(v);
+    }
+    out
+}
+
 pub struct WallGlRenderer {
     mesh_program: glow::Program,
     mesh_vao: glow::VertexArray,
     mesh_vbo: glow::Buffer,
     mesh_ebo: glow::Buffer,
+    mesh_wire_ebo: glow::Buffer,
     mesh_index_count: i32,
+    mesh_wire_index_count: i32,
     uploaded_mesh_gen: u64,
+    uploaded_wire_gen: u64,
 
     grid_program: glow::Program,
     grid_vao: glow::VertexArray,
@@ -288,7 +311,7 @@ void main() {{
     vec3 color = base * (0.25 + diff1 * 0.78 + diff2 + diff3) + vec3(spec);
 
     if (u_wireframe_tint > 0.5) {{
-        color = vec3(0.92, 0.96, 1.0);
+        color = is_sel ? vec3(0.45, 0.90, 1.0) : vec3(0.92, 0.96, 1.0);
     }}
 
     float out_alpha = (u_floor_pass == 2) ? u_lower_opacity : 1.0;
@@ -357,6 +380,7 @@ void main() {{
             let mesh_vao = gl.create_vertex_array().expect("Cannot create mesh VAO");
             let mesh_vbo = gl.create_buffer().expect("Cannot create mesh VBO");
             let mesh_ebo = gl.create_buffer().expect("Cannot create mesh EBO");
+            let mesh_wire_ebo = gl.create_buffer().expect("Cannot create mesh wire EBO");
 
             gl.bind_vertex_array(Some(mesh_vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(mesh_vbo));
@@ -404,8 +428,11 @@ void main() {{
                 mesh_vao,
                 mesh_vbo,
                 mesh_ebo,
+                mesh_wire_ebo,
                 mesh_index_count: 0,
+                mesh_wire_index_count: 0,
                 uploaded_mesh_gen: 0,
+                uploaded_wire_gen: 0,
                 grid_program,
                 grid_vao,
                 grid_vbo,
@@ -420,30 +447,50 @@ void main() {{
         }
     }
 
-    pub fn upload_mesh_if_needed(&mut self, gl: &glow::Context, mesh: &WallMesh, generation: u64) {
-        if self.uploaded_mesh_gen == generation {
-            return;
-        }
-        unsafe {
-            gl.bind_vertex_array(Some(self.mesh_vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.mesh_vbo));
-            let v_bytes = std::slice::from_raw_parts(
-                mesh.vertices.as_ptr() as *const u8,
-                mesh.vertices.len() * std::mem::size_of::<MeshVertex>(),
-            );
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, v_bytes, glow::DYNAMIC_DRAW);
+    pub fn upload_mesh_if_needed(
+        &mut self,
+        gl: &glow::Context,
+        mesh: &WallMesh,
+        generation: u64,
+        wireframe: bool,
+    ) {
+        if self.uploaded_mesh_gen != generation {
+            unsafe {
+                gl.bind_vertex_array(Some(self.mesh_vao));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.mesh_vbo));
+                let v_bytes = std::slice::from_raw_parts(
+                    mesh.vertices.as_ptr() as *const u8,
+                    mesh.vertices.len() * std::mem::size_of::<MeshVertex>(),
+                );
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, v_bytes, glow::DYNAMIC_DRAW);
 
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.mesh_ebo));
-            let i_bytes = std::slice::from_raw_parts(
-                mesh.indices.as_ptr() as *const u8,
-                mesh.indices.len() * std::mem::size_of::<u32>(),
-            );
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, i_bytes, glow::DYNAMIC_DRAW);
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.mesh_ebo));
+                let i_bytes = std::slice::from_raw_parts(
+                    mesh.indices.as_ptr() as *const u8,
+                    mesh.indices.len() * std::mem::size_of::<u32>(),
+                );
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, i_bytes, glow::DYNAMIC_DRAW);
 
-            gl.bind_vertex_array(None);
+                gl.bind_vertex_array(None);
+            }
+            self.mesh_index_count = mesh.indices.len() as i32;
+            self.uploaded_mesh_gen = generation;
         }
-        self.mesh_index_count = mesh.indices.len() as i32;
-        self.uploaded_mesh_gen = generation;
+        if wireframe && self.uploaded_wire_gen != generation {
+            let wire_indices = build_wireframe_edge_indices(&mesh.indices);
+            unsafe {
+                gl.bind_vertex_array(None);
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.mesh_wire_ebo));
+                let w_bytes = std::slice::from_raw_parts(
+                    wire_indices.as_ptr() as *const u8,
+                    wire_indices.len() * std::mem::size_of::<u32>(),
+                );
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, w_bytes, glow::DYNAMIC_DRAW);
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+            }
+            self.mesh_wire_index_count = wire_indices.len() as i32;
+            self.uploaded_wire_gen = generation;
+        }
     }
 
     pub fn upload_grid_if_needed(
@@ -780,29 +827,47 @@ void main() {{
                 gl.uniform_1_i32(loc_sel_cnt.as_ref(), count as i32);
                 gl.uniform_1_f32_slice(loc_sel_ids.as_ref(), &sel_arr);
 
-                let draw_pass = |use_wire: bool| {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if use_wire {
-                        gl.polygon_mode(glow::FRONT_AND_BACK, glow::LINE);
+                let draw_pass = |use_wire: bool, do_depth_prepass: bool| {
+                    if use_wire && self.mesh_wire_index_count > 0 {
+                        if do_depth_prepass {
+                            gl.color_mask(false, false, false, false);
+                            gl.enable(glow::POLYGON_OFFSET_FILL);
+                            gl.polygon_offset(1.5, 1.5);
+                            gl.uniform_1_f32(loc_wire.as_ref(), 0.0);
+                            gl.draw_elements(
+                                glow::TRIANGLES,
+                                self.mesh_index_count,
+                                glow::UNSIGNED_INT,
+                                0,
+                            );
+                            gl.disable(glow::POLYGON_OFFSET_FILL);
+                            gl.color_mask(true, true, true, true);
+                        }
+                        gl.depth_func(glow::LEQUAL);
+                        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.mesh_wire_ebo));
                         gl.uniform_1_f32(loc_wire.as_ref(), 1.0);
-                        gl.draw_elements(glow::TRIANGLES, self.mesh_index_count, glow::UNSIGNED_INT, 0);
-                        gl.polygon_mode(glow::FRONT_AND_BACK, glow::FILL);
+                        gl.draw_elements(
+                            glow::LINES,
+                            self.mesh_wire_index_count,
+                            glow::UNSIGNED_INT,
+                            0,
+                        );
+                        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.mesh_ebo));
+                        gl.depth_func(glow::LESS);
                     } else {
                         gl.uniform_1_f32(loc_wire.as_ref(), 0.0);
-                        gl.draw_elements(glow::TRIANGLES, self.mesh_index_count, glow::UNSIGNED_INT, 0);
-                    }
-
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let _ = use_wire;
-                        gl.uniform_1_f32(loc_wire.as_ref(), 0.0);
-                        gl.draw_elements(glow::TRIANGLES, self.mesh_index_count, glow::UNSIGNED_INT, 0);
+                        gl.draw_elements(
+                            glow::TRIANGLES,
+                            self.mesh_index_count,
+                            glow::UNSIGNED_INT,
+                            0,
+                        );
                     }
                 };
 
                 if active_floor_z <= 0.1 {
                     gl.uniform_1_i32(loc_floor_pass.as_ref(), 0);
-                    draw_pass(wireframe);
+                    draw_pass(wireframe, true);
                 } else {
                     // Pass 1: Opaque active floor and tall walls extending upward
                     gl.uniform_1_i32(loc_floor_pass.as_ref(), 1);
@@ -810,7 +875,7 @@ void main() {{
                     gl.depth_mask(true);
                     gl.depth_func(glow::LESS);
                     gl.disable(glow::BLEND);
-                    draw_pass(wireframe);
+                    draw_pass(wireframe, true);
 
                     // Pass 2a: Depth pre-pass for translucent lower floor(s)
                     gl.uniform_1_i32(loc_floor_pass.as_ref(), 2);
@@ -818,7 +883,14 @@ void main() {{
                     gl.depth_mask(true);
                     gl.depth_func(glow::LESS);
                     gl.disable(glow::BLEND);
-                    draw_pass(false);
+                    if wireframe {
+                        gl.enable(glow::POLYGON_OFFSET_FILL);
+                        gl.polygon_offset(1.5, 1.5);
+                        draw_pass(false, false);
+                        gl.disable(glow::POLYGON_OFFSET_FILL);
+                    } else {
+                        draw_pass(false, false);
+                    }
 
                     // Pass 2b: Translucent blended pass for lower floor(s)
                     gl.color_mask(true, true, true, true);
@@ -826,7 +898,7 @@ void main() {{
                     gl.depth_func(glow::LEQUAL);
                     gl.enable(glow::BLEND);
                     gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-                    draw_pass(wireframe);
+                    draw_pass(wireframe, false);
 
                     gl.depth_mask(true);
                     gl.depth_func(glow::LESS);
@@ -848,6 +920,7 @@ void main() {{
             gl.delete_vertex_array(self.mesh_vao);
             gl.delete_buffer(self.mesh_vbo);
             gl.delete_buffer(self.mesh_ebo);
+            gl.delete_buffer(self.mesh_wire_ebo);
 
             gl.delete_program(self.grid_program);
             gl.delete_vertex_array(self.grid_vao);

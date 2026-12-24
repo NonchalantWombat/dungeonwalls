@@ -20,9 +20,9 @@ use crate::geometry_2d::{
 };
 use crate::heightmap::{roof_texture_courses_per_tile, sample_roof_texture_course, Heightmap};
 use crate::model::{
-    ColumnMaterial, ColumnShape, DetailTextureMode, DoorFrameStyle, FloorTexture, PolyRoofStyle,
-    PresetTexture, RailingMaterial, RectRoofStyle, RoofTexture, SceneConfig, ShapeKind,
-    TextureConfig, TopStyle, VectorObject, WallWindow, WindowFrameStyle, WindowShape,
+    ColumnMaterial, ColumnShape, DetailTextureMode, DoorFrameStyle, FillMode, FloorTexture,
+    PolyRoofStyle, PresetTexture, RailingMaterial, RectRoofStyle, RoofTexture, SceneConfig,
+    ShapeKind, TextureConfig, TopStyle, VectorObject, WallWindow, WindowFrameStyle, WindowShape,
     MAX_OPENING_HEIGHT_PCT, MIN_OPENING_HEIGHT_PCT,
 };
 
@@ -37,11 +37,23 @@ pub struct MeshVertex {
     pub object_id: f32,
 }
 
+pub const DEFAULT_PREVIEW_VERTEX_BUDGET: usize = 1_500_000;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewLodInfo {
+    pub base_step_mm: f32,
+    pub effective_step_mm: f32,
+    pub scale_factor: f32,
+    pub estimated_full_verts: usize,
+    pub vertex_budget: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WallMesh {
     pub vertices: Vec<MeshVertex>,
     pub indices: Vec<u32>,
     pub warnings: Vec<String>,
+    pub preview_lod: Option<PreviewLodInfo>,
 }
 
 impl WallMesh {
@@ -116,6 +128,7 @@ fn resolve_detail_heightmap<'a>(
 pub struct MeshBuildOptions {
     pub geometry_only: bool,
     pub respect_floor_visibility: bool,
+    pub preview_vertex_budget: Option<usize>,
 }
 
 pub fn build_scene_mesh(scene: &SceneConfig, heightmap: Option<&Heightmap>) -> WallMesh {
@@ -517,6 +530,188 @@ fn strip_textures_for_geometry_preview(scene: &SceneConfig) -> SceneConfig {
     s
 }
 
+fn approx_loop_perimeter_and_area(pts: &[[f32; 2]], closed: bool, sq_mm: f32) -> (f32, f32) {
+    if pts.len() < 2 {
+        return (0.0, 0.0);
+    }
+    let mut perim = 0.0_f32;
+    for i in 0..(pts.len() - 1) {
+        perim += Vec2::from_array(pts[i]).distance(Vec2::from_array(pts[i + 1]));
+    }
+    if closed {
+        perim += Vec2::from_array(*pts.last().unwrap()).distance(Vec2::from_array(pts[0]));
+    }
+    let area = if closed && pts.len() >= 3 {
+        let v: Vec<Vec2> = pts.iter().map(|&p| Vec2::from_array(p)).collect();
+        signed_area(&v).abs() * sq_mm * sq_mm
+    } else {
+        0.0
+    };
+    (perim * sq_mm, area)
+}
+
+fn approx_shape_perimeter_and_area_mm(kind: &ShapeKind, sq_mm: f32) -> (f32, f32) {
+    match kind {
+        ShapeKind::StraightPolyline { points, closed }
+        | ShapeKind::FreehandSquiggle { points, closed, .. } => {
+            approx_loop_perimeter_and_area(points, *closed, sq_mm)
+        }
+        ShapeKind::Rectangle { min, max, .. } => {
+            let w = (max[0] - min[0]).abs() * sq_mm;
+            let h = (max[1] - min[1]).abs() * sq_mm;
+            (2.0 * (w + h), w * h)
+        }
+        ShapeKind::Circle { radius, .. } => {
+            let r = radius.abs() * sq_mm;
+            (std::f32::consts::TAU * r, std::f32::consts::PI * r * r)
+        }
+        ShapeKind::Polygon {
+            points,
+            holes,
+            regular_info,
+        } => {
+            let outer_pts = match regular_info {
+                Some(info) => info.compute_points(),
+                None => points.clone(),
+            };
+            let (mut perim, mut area) = approx_loop_perimeter_and_area(&outer_pts, true, sq_mm);
+            for hole in holes {
+                let (hp, ha) = approx_loop_perimeter_and_area(hole, true, sq_mm);
+                perim += hp;
+                area -= ha;
+            }
+            (perim, area.max(0.0))
+        }
+    }
+}
+
+fn estimate_scene_preview_verts(
+    scene: &SceneConfig,
+    floor_filter: Option<u32>,
+    respect_floor_visibility: bool,
+) -> (f64, f64) {
+    let sq_mm = scene.grid.square_size_mm().max(1.0);
+    let base_step = scene.texture.mesh_step_mm.clamp(0.2, 4.0);
+    let mut scalable_verts = 0.0_f64;
+    let mut fixed_verts = 0.0_f64;
+
+    for obj in &scene.objects {
+        if !scene.is_object_active_in_scene(obj)
+            || floor_filter.is_some_and(|lvl| obj.floor_level != lvl)
+            || (respect_floor_visibility && !scene.is_floor_view_visible(obj.floor_level))
+        {
+            continue;
+        }
+        let (perim, area) = approx_shape_perimeter_and_area_mm(&obj.kind, sq_mm);
+
+        if obj.is_rocks() {
+            let est_rocks = ((area / 120.0) * obj.rocks.density).clamp(1.0, 200.0) as f64;
+            scalable_verts += est_rocks * 220.0;
+            fixed_verts += est_rocks * 40.0;
+            continue;
+        }
+
+        if obj.is_standalone_floor() {
+            if let Some(floor) = obj.effective_floor_config() {
+                if (floor.texture != FloorTexture::None && floor.relief_depth_mm > 0.01)
+                    || floor.show_grid
+                {
+                    let fl_step = base_step.clamp(0.45, 2.5);
+                    scalable_verts += ((area / (fl_step * fl_step)).min(95_000.0) * 1.15) as f64;
+                } else {
+                    fixed_verts += 64.0;
+                }
+            }
+            continue;
+        }
+
+        if obj.is_stairs() {
+            if obj.stairs.texture != DetailTextureMode::None && obj.stairs.relief_depth_mm > 0.01 {
+                let st_step = base_step.clamp(0.9, 2.5);
+                scalable_verts += (35_000.0 / (st_step * st_step)).min(30_000.0) as f64;
+            } else {
+                fixed_verts += 400.0;
+            }
+            continue;
+        }
+
+        if obj.is_ladder() {
+            fixed_verts += 400.0;
+            continue;
+        }
+
+        if obj.is_roof() {
+            let r_step = base_step.clamp(0.3, 4.0);
+            let roof_h = obj
+                .roof
+                .roof_height_mm
+                .clamp(2.0, crate::model::MAX_ROOF_HEIGHT_MM);
+            let eave_h = obj.roof.eave_height_mm.max(0.8);
+            let outer_area = (area * 1.25).max(1.0) + perim * (roof_h * 0.55 + eave_h);
+            let mult = if obj.roof.stone_struts || !obj.windows.is_empty() {
+                1.80
+            } else {
+                1.45
+            };
+            scalable_verts +=
+                ((outer_area / (r_step * r_step)).min(MAX_ROOF_OUTER_VERTS) * mult) as f64;
+            continue;
+        }
+
+        // Walls (Hollow / Filled)
+        let eff_tex = obj.effective_texture_config(scene);
+        let h_mm = obj.effective_height_mm(scene).max(1.0);
+        let wall_t = obj.effective_thickness_mm(scene).max(0.5);
+        let has_base_hm = eff_tex.preset != PresetTexture::None && eff_tex.relief_depth_mm > 0.01;
+        let has_relief = has_base_hm || eff_tex.has_grime_effect(has_base_hm);
+        let side_perim = if obj.fill_mode == FillMode::Hollow {
+            perim * 2.0
+        } else {
+            perim
+        };
+        if has_relief {
+            let mut wall_area = side_perim * h_mm;
+            if eff_tex.texture_top {
+                wall_area += if obj.fill_mode == FillMode::Hollow {
+                    perim * wall_t
+                } else {
+                    area
+                };
+            }
+            if obj.effective_top_config(scene).0 == TopStyle::Castellation {
+                let (cast_h, _, _) = obj.effective_castellation_params(scene);
+                wall_area += side_perim * cast_h * 0.65;
+            }
+            scalable_verts += ((wall_area / (base_step * base_step)) * 1.15) as f64;
+        } else {
+            fixed_verts += (side_perim / 12.0).max(32.0) as f64;
+        }
+
+        for door in &obj.doors {
+            if obj.effective_door_frame(door, scene) != DoorFrameStyle::None
+                && obj.effective_door_texture(door, scene) != DetailTextureMode::None
+                && scene.wall.detail_relief_mm > 0.01
+            {
+                let d_step = base_step.clamp(0.85, 2.5);
+                scalable_verts += (48.0 * h_mm / (d_step * d_step) * 1.1) as f64;
+            }
+        }
+        for col in &obj.columns {
+            if obj.effective_column_texture(col, scene) != DetailTextureMode::None
+                && scene.wall.detail_relief_mm > 0.01
+            {
+                let c_step = base_step.clamp(0.85, 2.5);
+                let col_h = col.custom_height_mm.unwrap_or(h_mm).max(2.5);
+                scalable_verts +=
+                    (std::f32::consts::TAU * (col.size_mm * 0.5) * col_h / (c_step * c_step) * 1.1)
+                        as f64;
+            }
+        }
+    }
+
+    (scalable_verts, fixed_verts)
+}
+
 fn build_filtered_scene_mesh_with_options(
     scene: &SceneConfig,
     heightmap: Option<&Heightmap>,
@@ -524,12 +719,37 @@ fn build_filtered_scene_mesh_with_options(
     ground_to_zero: bool,
     options: MeshBuildOptions,
 ) -> WallMesh {
-    let stripped_scene = if options.geometry_only {
-        Some(strip_textures_for_geometry_preview(scene))
-    } else {
-        None
-    };
-    let effective_scene = stripped_scene.as_ref().unwrap_or(scene);
+    let mut lod_scale = 1.0_f32;
+    let mut preview_lod: Option<PreviewLodInfo> = None;
+    let mut override_scene: Option<SceneConfig> = None;
+
+    if options.geometry_only {
+        override_scene = Some(strip_textures_for_geometry_preview(scene));
+    } else if let Some(budget) = options.preview_vertex_budget.filter(|&b| b > 0) {
+        let (scalable_verts, fixed_verts) =
+            estimate_scene_preview_verts(scene, floor_filter, options.respect_floor_visibility);
+        let est_total = (scalable_verts + fixed_verts).round() as usize;
+        if est_total > budget && scalable_verts > 1.0 {
+            let target_scalable = (budget as f64 - fixed_verts).max(budget as f64 * 0.35);
+            let raw_scale = (scalable_verts / target_scalable).sqrt() as f32;
+            if raw_scale > 1.04 {
+                let mut lod_scene = scene.clone();
+                let base_step = scene.texture.mesh_step_mm.clamp(0.2, 4.0);
+                let eff_step = (base_step * raw_scale.clamp(1.0, 12.0)).clamp(base_step, 12.0);
+                lod_scene.texture.mesh_step_mm = eff_step;
+                lod_scale = eff_step / base_step;
+                preview_lod = Some(PreviewLodInfo {
+                    base_step_mm: base_step,
+                    effective_step_mm: eff_step,
+                    scale_factor: lod_scale,
+                    estimated_full_verts: est_total,
+                    vertex_budget: budget,
+                });
+                override_scene = Some(lod_scene);
+            }
+        }
+    }
+    let effective_scene = override_scene.as_ref().unwrap_or(scene);
     let effective_hm = if options.geometry_only { None } else { heightmap };
 
     let mut out = WallMesh::default();
@@ -574,6 +794,7 @@ fn build_filtered_scene_mesh_with_options(
             &mut roof_hm_cache,
             wall_margin_mm,
             options.geometry_only,
+            lod_scale,
         );
     }
 
@@ -588,6 +809,7 @@ fn build_filtered_scene_mesh_with_options(
         }
     }
 
+    out.preview_lod = preview_lod;
     out
 }
 
@@ -623,6 +845,7 @@ pub fn build_single_object_mesh(
         &mut roof_hm_cache,
         wall_margin_mm,
         false,
+        1.0,
     );
     out
 }
@@ -640,12 +863,13 @@ fn append_object_mesh(
     roof_hm_cache: &mut HashMap<RoofTexture, Heightmap>,
     wall_margin_mm: f32,
     geometry_only: bool,
+    lod_scale: f32,
 ) {
     let z_floor_offset = scene.floor_base_z_mm(obj.floor_level);
     let start_vert = out.vertices.len();
 
     if obj.is_rocks() {
-        append_rock_cluster_mesh(out, obj, scene, wall_margin_mm, geometry_only);
+        append_rock_cluster_mesh(out, obj, scene, wall_margin_mm, geometry_only, lod_scale);
         if z_floor_offset > 0.0 {
             for v in &mut out.vertices[start_vert..] {
                 v.position[2] += z_floor_offset;
@@ -680,7 +904,7 @@ fn append_object_mesh(
                 && eff_tex.grime_enabled
                 && eff_tex.grime_depth_mm > 0.01;
             let relief_mm = obj.stairs.relief_depth_mm.clamp(0.0, 3.0);
-            let step_mm = eff_tex.mesh_step_mm.clamp(0.9, 2.5);
+            let step_mm = eff_tex.mesh_step_mm.clamp(0.9, 8.0);
             apply_surface_texture_to_submesh(
                 out,
                 start_vert,
@@ -932,7 +1156,7 @@ fn append_footprint_mesh(
     }
 
     let wall_thickness_mm = wall_thickness_mm.max(1.0);
-    let step_mm = texture.mesh_step_mm.clamp(0.2, 4.0);
+    let step_mm = texture.mesh_step_mm.clamp(0.2, 12.0);
     let tile_mm = (texture.tile_size_in * 25.4).max(2.0);
     let relief_mm = texture.relief_depth_mm.max(0.0);
     let has_base_hm = heightmap.is_some() && relief_mm > 0.01;
@@ -2068,7 +2292,8 @@ fn tessellate_footprint_coarse(
 
 fn floor_grid_step(bbox_w: f32, bbox_h: f32, step_mm: f32, square_mm: f32) -> f32 {
     let raw_step = step_mm.max(((bbox_w * bbox_h) / 90_000.0).sqrt());
-    let divs = (square_mm / raw_step).round().max(6.0);
+    let min_divs = if step_mm > 4.2 { 4.0 } else { 6.0 };
+    let divs = (square_mm / raw_step).round().max(min_divs);
     square_mm / divs
 }
 
@@ -3245,7 +3470,7 @@ fn emit_window_spandrel(
     let half_t = (wall_t * 0.5 - 0.05).max(0.18);
     let ext = 0.45_f32;
 
-    let step_mm = texture.mesh_step_mm.clamp(0.2, 4.0);
+    let step_mm = texture.mesh_step_mm.clamp(0.2, 12.0);
     let tile_mm = (texture.tile_size_in * 25.4).max(2.0);
     let relief_mm = texture.relief_depth_mm.max(0.0);
     let has_base_hm = heightmap.is_some() && relief_mm > 0.01;
@@ -3850,7 +4075,7 @@ fn append_door_frames(
     let obj_seed = (obj.id as u32).wrapping_mul(2_654_435_761);
     let obj_id_attr = obj.id as f32;
     let relief_mm = scene.wall.detail_relief_mm.clamp(0.0, 3.0);
-    let step_mm = eff_tex.mesh_step_mm.clamp(0.85, 2.5);
+    let step_mm = eff_tex.mesh_step_mm.clamp(0.85, 8.0);
 
     let (half_w, half_d) = door_frame_half_dims(wall_t);
 
@@ -4442,7 +4667,7 @@ fn emit_textured_closed_tube(
         return;
     }
 
-    let step = step_mm.clamp(0.85, 2.5);
+    let step = step_mm.clamp(0.85, 8.0);
     let tile_mm = (eff_tex.tile_size_in * 25.4).max(2.0);
 
     // 1. Uniform circumferential subdivision counts per profile edge across all rings
@@ -4660,7 +4885,8 @@ fn apply_surface_texture_to_submesh(
     }
 
     // 2. Conformal edge-midpoint subdivision (watertight across all shared edges)
-    let target_edge = step_mm.clamp(1.1, 3.0) * 1.35;
+    let target_edge = step_mm.clamp(1.1, 8.0) * 1.35;
+    let max_tris = if step_mm > 2.8 { 10_000 } else { 48_000 };
     let ekey = |a: usize, b: usize| -> (usize, usize) {
         if a <= b {
             (a, b)
@@ -4669,7 +4895,7 @@ fn apply_surface_texture_to_submesh(
         }
     };
     for _pass in 0..5 {
-        if tris.len() >= 48_000 {
+        if tris.len() >= max_tris {
             break;
         }
         let mut split_map: HashMap<(usize, usize), usize> = HashMap::new();
@@ -5080,7 +5306,7 @@ fn append_floor_mesh(
 
     let has_tex = floor.texture != FloorTexture::None && floor.relief_depth_mm > 0.01;
     let needs_grid = has_tex || floor.show_grid;
-    let step_mm = scene.texture.mesh_step_mm.clamp(0.45, 2.5);
+    let step_mm = scene.texture.mesh_step_mm.clamp(0.45, 8.0);
 
     for fp in &fps {
         append_single_floor_footprint_mesh(
@@ -6762,6 +6988,7 @@ fn append_rock_cluster_mesh(
     scene: &SceneConfig,
     wall_margin_mm: f32,
     geometry_only: bool,
+    lod_scale: f32,
 ) {
     if !obj.is_rocks() {
         return;
@@ -6773,7 +7000,7 @@ fn append_rock_cluster_mesh(
     }
 
     let obj_id = obj.id as f32;
-    if geometry_only {
+    if geometry_only || lod_scale >= 2.2 {
         let coarse_tpl = build_unit_icosphere(1);
         for rock in rocks {
             emit_cleaved_rock(out, &coarse_tpl, rock, obj.rocks.jaggedness, 7.0, obj_id);
@@ -6784,7 +7011,7 @@ fn append_rock_cluster_mesh(
     let templates = [
         build_unit_icosphere(1),
         build_unit_icosphere(2),
-        build_unit_icosphere(3),
+        build_unit_icosphere(if lod_scale >= 1.35 { 2 } else { 3 }),
     ];
     for rock in rocks {
         let r_dom = rock.rx.max(rock.ry);
@@ -12567,7 +12794,7 @@ fn append_roof_mesh(
     let step_mm = if geometry_only {
         16.0
     } else {
-        eff_tex.mesh_step_mm.clamp(0.3, 4.0)
+        eff_tex.mesh_step_mm.clamp(0.3, 12.0)
     };
     let wall_tile_mm = (eff_tex.tile_size_in * 25.4).max(2.0);
     let wall_relief_mm = eff_tex.relief_depth_mm.max(0.0);
@@ -14633,7 +14860,7 @@ fn append_wall_columns(
     let obj_seed = (obj.id as u32).wrapping_mul(2_654_435_761);
     let obj_id = obj.id as f32;
     let relief_mm = scene.wall.detail_relief_mm.clamp(0.0, 3.0);
-    let step_mm = eff_tex.mesh_step_mm.clamp(0.85, 2.5);
+    let step_mm = eff_tex.mesh_step_mm.clamp(0.85, 8.0);
 
     for col in &obj.columns {
         let Some(&(center, along)) = verts_mm.get(col.vertex_idx) else {

@@ -91,7 +91,7 @@ mod tests {
     use crate::mesh_gen::{
         build_floor_mesh, build_scene_mesh, build_scene_mesh_with_options,
         build_single_object_mesh, door_opening_top_z, window_vertical_bounds_for_window,
-        MeshBuildOptions, WallMesh,
+        MeshBuildOptions, WallMesh, DEFAULT_PREVIEW_VERTEX_BUDGET,
     };
     use crate::model::{
         BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DetailTextureMode,
@@ -6187,6 +6187,7 @@ mod tests {
             MeshBuildOptions {
                 geometry_only: true,
                 respect_floor_visibility: false,
+                preview_vertex_budget: None,
             },
         );
         assert_watertight_2_manifold(&fast_mesh, "geometry_only_multi_floor");
@@ -6213,6 +6214,7 @@ mod tests {
             MeshBuildOptions {
                 geometry_only: false,
                 respect_floor_visibility: true,
+                preview_vertex_budget: None,
             },
         );
         assert_watertight_2_manifold(&filtered_preview, "floor3_only_preview");
@@ -7938,6 +7940,7 @@ mod tests {
             MeshBuildOptions {
                 geometry_only: true,
                 respect_floor_visibility: true,
+                preview_vertex_budget: None,
             },
         );
         let m_full = build_scene_mesh(&scene, Some(&hm));
@@ -8040,5 +8043,158 @@ mod tests {
             assert_watertight_2_manifold(&m_sp_none, &format!("spiral_no_tex_{sweep:.0}"));
             assert!(m_sp.triangle_count() > m_sp_none.triangle_count());
         }
+    }
+
+    #[test]
+    fn preview_lod_budget_coarsens_large_scene_watertight_and_keeps_exports_full() {
+        // 1. Small scene stays untouched at DEFAULT_PREVIEW_VERTEX_BUDGET
+        let mut small = SceneConfig::empty();
+        small.texture.preset = PresetTexture::StoneBrick;
+        small.texture.relief_depth_mm = 1.0;
+        small.texture.mesh_step_mm = 1.0;
+        small.add_object(
+            "SmallWall".to_string(),
+            ShapeKind::Rectangle {
+                min: [1.0, 1.0],
+                max: [3.0, 3.0],
+                rotation_rad: 0.0,
+            },
+            FillMode::Hollow,
+        );
+        let hm = Heightmap::from_preset(PresetTexture::Cobblestone).expect("cobblestone preset");
+        let small_full = build_scene_mesh(&small, Some(&hm));
+        let small_lod = build_scene_mesh_with_options(
+            &small,
+            Some(&hm),
+            MeshBuildOptions {
+                geometry_only: false,
+                respect_floor_visibility: true,
+                preview_vertex_budget: Some(DEFAULT_PREVIEW_VERTEX_BUDGET),
+            },
+        );
+        assert!(small_lod.preview_lod.is_none());
+        assert_eq!(small_lod.vertices.len(), small_full.vertices.len());
+        assert_eq!(small_lod.triangle_count(), small_full.triangle_count());
+
+        // 2. Large multi-floor tall-wall castle triggers automatic LOD coarsening
+        let mut scene = SceneConfig::empty();
+        scene.grid.width_squares = 32.0;
+        scene.grid.height_squares = 24.0;
+        scene.wall.height_mm = 120.0;
+        scene.wall.thickness_mm = 3.5;
+        scene.wall.door_frame_style = DoorFrameStyle::StoneColumns;
+        scene.wall.door_frame_lintel = true;
+        scene.texture.preset = PresetTexture::Cobblestone;
+        scene.texture.relief_depth_mm = 1.2;
+        scene.texture.tile_size_in = 2.75;
+        scene.texture.mesh_step_mm = 1.0;
+        scene.floors.enabled = true;
+        scene.floors.count = 3;
+
+        scene.floors.active_floor = 0;
+        let wall_id = scene.add_object(
+            "TallKeep".to_string(),
+            ShapeKind::Rectangle {
+                min: [2.0, 2.0],
+                max: [10.0, 8.0],
+                rotation_rad: 0.0,
+            },
+            FillMode::Hollow,
+        );
+        if let Some(o) = scene.objects.iter_mut().find(|o| o.id == wall_id) {
+            o.doors.push(WallDoor::new_with_height_pct(1001, 0.125, 1.0, 80.0));
+        }
+        let slab_id = scene.add_object(
+            "KeepFloor".to_string(),
+            ShapeKind::Rectangle {
+                min: [2.0, 2.0],
+                max: [10.0, 8.0],
+                rotation_rad: 0.0,
+            },
+            FillMode::Floor,
+        );
+        if let Some(o) = scene.objects.iter_mut().find(|o| o.id == slab_id) {
+            o.floor = Some(FloorConfig {
+                texture: FloorTexture::Cobblestone,
+                relief_depth_mm: 0.85,
+                show_grid: true,
+                ..FloorConfig::default()
+            });
+        }
+        scene.add_object(
+            "Rubble".to_string(),
+            ShapeKind::Rectangle {
+                min: [14.0, 4.0],
+                max: [18.0, 8.0],
+                rotation_rad: 0.0,
+            },
+            FillMode::Rocks,
+        );
+
+        scene.floors.active_floor = 1;
+        let dome_id = scene.add_object(
+            "TowerDome".to_string(),
+            ShapeKind::Circle {
+                center: [16.0, 14.0],
+                radius: 3.5,
+                segments: 24,
+            },
+            FillMode::Roof,
+        );
+        if let Some(o) = scene.objects.iter_mut().find(|o| o.id == dome_id) {
+            o.roof.poly_style = PolyRoofStyle::Dome;
+            o.roof.roof_height_mm = 70.0;
+            o.roof.relief_depth_mm = 1.6;
+            o.roof.stone_struts = true;
+        }
+
+        scene.floors.active_floor = 2;
+        let gambrel_id = scene.add_object(
+            "HallGambrel".to_string(),
+            ShapeKind::Rectangle {
+                min: [2.0, 2.0],
+                max: [12.0, 7.0],
+                rotation_rad: 0.0,
+            },
+            FillMode::Roof,
+        );
+        if let Some(o) = scene.objects.iter_mut().find(|o| o.id == gambrel_id) {
+            o.roof.rect_style = RectRoofStyle::Gambrel;
+            o.roof.roof_height_mm = 40.0;
+            o.roof.relief_depth_mm = 1.6;
+            o.roof.stone_struts = true;
+        }
+
+        let orig_step = scene.texture.mesh_step_mm;
+        let full_mesh = build_scene_mesh(&scene, Some(&hm));
+        assert!(full_mesh.preview_lod.is_none());
+
+        let lod_mesh = build_scene_mesh_with_options(
+            &scene,
+            Some(&hm),
+            MeshBuildOptions {
+                geometry_only: false,
+                respect_floor_visibility: true,
+                preview_vertex_budget: Some(120_000),
+            },
+        );
+        let lod = lod_mesh
+            .preview_lod
+            .expect("Large textured scene should activate automatic preview LOD");
+        assert!(
+            lod.effective_step_mm > lod.base_step_mm,
+            "Expected effective_step_mm ({}) > base_step_mm ({})",
+            lod.effective_step_mm,
+            lod.base_step_mm
+        );
+        assert!(
+            lod_mesh.vertices.len() * 2 < full_mesh.vertices.len(),
+            "Expected LOD preview ({} verts) to be less than half of full mesh ({} verts)",
+            lod_mesh.vertices.len(),
+            full_mesh.vertices.len()
+        );
+        assert_watertight_2_manifold(&lod_mesh, "preview_lod_multi_floor");
+        // Non-destructive: scene's original mesh step is untouched
+        assert!((scene.texture.mesh_step_mm - orig_step).abs() < 1e-6);
     }
 }

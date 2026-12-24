@@ -184,6 +184,8 @@ pub struct WallGlRenderer {
     ref_vbo: glow::Buffer,
     ref_tex: Option<glow::Texture>,
     uploaded_ref_gen: u64,
+
+    last_upload_error: Option<String>,
 }
 
 impl WallGlRenderer {
@@ -443,8 +445,13 @@ void main() {{
                 ref_vbo,
                 ref_tex: None,
                 uploaded_ref_gen: 0,
+                last_upload_error: None,
             }
         }
+    }
+
+    pub fn last_upload_error(&self) -> Option<&str> {
+        self.last_upload_error.as_deref()
     }
 
     pub fn upload_mesh_if_needed(
@@ -455,40 +462,56 @@ void main() {{
         wireframe: bool,
     ) {
         if self.uploaded_mesh_gen != generation {
-            unsafe {
+            let err = unsafe {
+                while gl.get_error() != glow::NO_ERROR {}
                 gl.bind_vertex_array(Some(self.mesh_vao));
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.mesh_vbo));
                 let v_bytes = std::slice::from_raw_parts(
                     mesh.vertices.as_ptr() as *const u8,
                     mesh.vertices.len() * std::mem::size_of::<MeshVertex>(),
                 );
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, v_bytes, glow::DYNAMIC_DRAW);
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, v_bytes, glow::STATIC_DRAW);
 
                 gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.mesh_ebo));
                 let i_bytes = std::slice::from_raw_parts(
                     mesh.indices.as_ptr() as *const u8,
                     mesh.indices.len() * std::mem::size_of::<u32>(),
                 );
-                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, i_bytes, glow::DYNAMIC_DRAW);
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, i_bytes, glow::STATIC_DRAW);
 
                 gl.bind_vertex_array(None);
+                gl.get_error()
+            };
+            if err != glow::NO_ERROR {
+                self.mesh_index_count = 0;
+                self.last_upload_error = Some(format!(
+                    "3D GPU upload failed (GL error 0x{err:04X}) — enable Auto LOD or hide floors."
+                ));
+            } else {
+                self.mesh_index_count = mesh.indices.len() as i32;
+                self.last_upload_error = None;
             }
-            self.mesh_index_count = mesh.indices.len() as i32;
             self.uploaded_mesh_gen = generation;
         }
         if wireframe && self.uploaded_wire_gen != generation {
             let wire_indices = build_wireframe_edge_indices(&mesh.indices);
-            unsafe {
+            let err = unsafe {
+                while gl.get_error() != glow::NO_ERROR {}
                 gl.bind_vertex_array(None);
                 gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.mesh_wire_ebo));
                 let w_bytes = std::slice::from_raw_parts(
                     wire_indices.as_ptr() as *const u8,
                     wire_indices.len() * std::mem::size_of::<u32>(),
                 );
-                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, w_bytes, glow::DYNAMIC_DRAW);
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, w_bytes, glow::STATIC_DRAW);
                 gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+                gl.get_error()
+            };
+            if err != glow::NO_ERROR {
+                self.mesh_wire_index_count = 0;
+            } else {
+                self.mesh_wire_index_count = wire_indices.len() as i32;
             }
-            self.mesh_wire_index_count = wire_indices.len() as i32;
             self.uploaded_wire_gen = generation;
         }
     }

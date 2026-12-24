@@ -15,7 +15,7 @@ use crate::heightmap::{Heightmap, ReferenceImageData};
 use crate::icon::draw_dungeonwalls_icon;
 use crate::mesh_gen::{
     build_floor_mesh, build_scene_mesh, build_scene_mesh_with_options, build_single_object_mesh,
-    MeshBuildOptions, WallMesh,
+    MeshBuildOptions, WallMesh, DEFAULT_PREVIEW_VERTEX_BUDGET,
 };
 use crate::model::{
     BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DetailTextureMode,
@@ -79,6 +79,7 @@ pub struct DungeonWallsApp {
     camera: OrbitCamera,
     wireframe: bool,
     geometry_only_preview: bool,
+    auto_preview_lod: bool,
 
     custom_heightmap: Option<Heightmap>,
     active_heightmap: Option<Heightmap>,
@@ -178,6 +179,7 @@ impl DungeonWallsApp {
             camera,
             wireframe: false,
             geometry_only_preview: false,
+            auto_preview_lod: true,
             custom_heightmap: None,
             active_heightmap,
             heightmap_preview_tex: None,
@@ -732,6 +734,11 @@ impl DungeonWallsApp {
         MeshBuildOptions {
             geometry_only: self.geometry_only_preview,
             respect_floor_visibility: true,
+            preview_vertex_budget: if self.auto_preview_lod {
+                Some(DEFAULT_PREVIEW_VERTEX_BUDGET)
+            } else {
+                None
+            },
         }
     }
 
@@ -750,7 +757,10 @@ impl DungeonWallsApp {
     }
 
     fn build_full_export_scene_mesh(&mut self) -> WallMesh {
-        if self.geometry_only_preview || self.scene.floors.has_hidden_floors() {
+        if self.geometry_only_preview
+            || self.scene.floors.has_hidden_floors()
+            || self.mesh.preview_lod.is_some()
+        {
             build_scene_mesh(&self.scene, self.active_heightmap.as_ref())
         } else {
             if self.dirty_mesh {
@@ -1845,6 +1855,23 @@ impl eframe::App for DungeonWallsApp {
                                     "Restored full textured 3D preview.".into()
                                 };
                             }
+                            if ui
+                                .add_enabled(
+                                    !self.geometry_only_preview,
+                                    egui::Checkbox::new(&mut self.auto_preview_lod, "Auto LOD"),
+                                )
+                                .on_hover_text(
+                                    "Automatically coarsen 3D preview tessellation when large multi-floor scenes exceed the ~1.5M vertex viewport budget to prevent GPU buffer overflow. STL/ZIP exports always keep 100% full detail.",
+                                )
+                                .changed()
+                            {
+                                self.dirty_mesh = true;
+                                self.status_message = if self.auto_preview_lod {
+                                    "Auto 3D preview LOD enabled (1.5M vertex budget; exports stay full resolution).".into()
+                                } else {
+                                    "Auto 3D preview LOD disabled (full viewport detail; very large scenes may exceed GPU buffer limits).".into()
+                                };
+                            }
                         }
                         if self.scene.floors.enabled {
                             ui.separator();
@@ -2088,7 +2115,16 @@ impl eframe::App for DungeonWallsApp {
         // Bottom Status Bar
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(&self.status_message);
+                let gl_err = self
+                    .gl_renderer
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|r| r.last_upload_error().map(str::to_string)));
+                if let Some(err) = gl_err {
+                    ui.colored_label(egui::Color32::from_rgb(245, 110, 100), err);
+                } else {
+                    ui.label(&self.status_message);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let w_in = self.scene.grid.width_in();
                     let h_in = self.scene.grid.height_in();
@@ -2102,6 +2138,21 @@ impl eframe::App for DungeonWallsApp {
                         self.mesh.triangle_count(),
                         self.mesh.vertices.len(),
                     ));
+                    if let Some(lod) = self.mesh.preview_lod {
+                        ui.separator();
+                        ui.colored_label(
+                            egui::Color32::from_rgb(242, 186, 92),
+                            format!("LOD {:.1}× ({:.2} mm)", lod.scale_factor, lod.effective_step_mm),
+                        )
+                        .on_hover_text(format!(
+                            "Auto 3D preview LOD active:\nEstimated full scene: ~{} verts (budget: {} verts)\nPreview mesh step: {:.2} mm → {:.2} mm\nSTL/ZIP exports always use full {:.2} mm detail.",
+                            lod.estimated_full_verts,
+                            lod.vertex_budget,
+                            lod.base_step_mm,
+                            lod.effective_step_mm,
+                            lod.base_step_mm,
+                        ));
+                    }
                 });
             });
         });

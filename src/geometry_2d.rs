@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use glam::{DVec2, Vec2};
 
 use crate::model::{
-    DoorFrameStyle, FillMode, GridConfig, SceneConfig, ShapeKind, VectorObject, WallConfig,
+    DoorFrameStyle, FillMode, GridConfig, GridType, SceneConfig, ShapeKind, VectorObject,
+    WallConfig,
 };
 
 #[derive(Debug, Clone)]
@@ -361,6 +362,327 @@ pub fn snap_point(p: Vec2, increment: f32) -> Vec2 {
     } else {
         Vec2::new(snap_scalar(p.x, increment), snap_scalar(p.y, increment))
     }
+}
+
+const INV_SQRT_3: f32 = 0.577_350_26;
+const HALF_SQRT_3: f32 = 0.866_025_4;
+
+/// Origin of hex `(0, 0)` so the hex grid's first cell is tangent to `x = 0` and `y = 0`.
+/// `cell` is the flat-to-flat hex spacing (1.0 in grid units or `square_size_mm()` in mm).
+pub fn hex_origin(cell: f32, grid_type: GridType) -> Vec2 {
+    match grid_type {
+        GridType::HexPointyTop => Vec2::new(0.5 * cell, cell * INV_SQRT_3),
+        GridType::HexFlatTop => Vec2::new(cell * INV_SQRT_3, 0.5 * cell),
+        GridType::Square => Vec2::ZERO,
+    }
+}
+
+pub fn hex_axial_to_world(q: i32, r: i32, cell: f32, origin: Vec2, grid_type: GridType) -> Vec2 {
+    match grid_type {
+        GridType::HexPointyTop => {
+            origin + Vec2::new(cell * (q as f32 + 0.5 * r as f32), cell * HALF_SQRT_3 * r as f32)
+        }
+        GridType::HexFlatTop => {
+            origin + Vec2::new(cell * HALF_SQRT_3 * q as f32, cell * (r as f32 + 0.5 * q as f32))
+        }
+        GridType::Square => origin + Vec2::new(q as f32 * cell, r as f32 * cell),
+    }
+}
+
+fn cube_round(qf: f32, rf: f32) -> (i32, i32) {
+    let sf = -qf - rf;
+    let mut qi = qf.round();
+    let mut ri = rf.round();
+    let si = sf.round();
+
+    let q_diff = (qi - qf).abs();
+    let r_diff = (ri - rf).abs();
+    let s_diff = (si - sf).abs();
+
+    if q_diff > r_diff && q_diff > s_diff {
+        qi = -ri - si;
+    } else if r_diff > s_diff {
+        ri = -qi - si;
+    }
+    (qi as i32, ri as i32)
+}
+
+pub fn world_to_hex_axial(p: Vec2, cell: f32, origin: Vec2, grid_type: GridType) -> (i32, i32) {
+    let rel = (p - origin) / cell.max(1e-6);
+    match grid_type {
+        GridType::HexPointyTop => {
+            let rf = rel.y * (2.0 * INV_SQRT_3);
+            let qf = rel.x - rel.y * INV_SQRT_3;
+            cube_round(qf, rf)
+        }
+        GridType::HexFlatTop => {
+            let qf = rel.x * (2.0 * INV_SQRT_3);
+            let rf = rel.y - rel.x * INV_SQRT_3;
+            cube_round(qf, rf)
+        }
+        GridType::Square => (rel.x.round() as i32, rel.y.round() as i32),
+    }
+}
+
+pub fn hex_corners(center: Vec2, cell: f32, grid_type: GridType) -> [Vec2; 6] {
+    let r_out = cell * INV_SQRT_3;
+    let start_ang = if grid_type == GridType::HexPointyTop {
+        std::f32::consts::FRAC_PI_6
+    } else {
+        0.0
+    };
+    let mut out = [Vec2::ZERO; 6];
+    for (k, slot) in out.iter_mut().enumerate() {
+        let ang = start_ang + (k as f32) * std::f32::consts::FRAC_PI_3;
+        *slot = center + Vec2::new(ang.cos() * r_out, ang.sin() * r_out);
+    }
+    out
+}
+
+pub fn snap_point_for_grid(p: Vec2, grid: &GridConfig) -> Vec2 {
+    if grid.snap_increment <= 0.0 {
+        return p;
+    }
+    if grid.grid_type == GridType::Square {
+        return snap_point(p, grid.snap_increment);
+    }
+    let origin = hex_origin(1.0, grid.grid_type);
+    let (q, r) = world_to_hex_axial(p, 1.0, origin, grid.grid_type);
+    let c = hex_axial_to_world(q, r, 1.0, origin, grid.grid_type);
+    let corners = hex_corners(c, 1.0, grid.grid_type);
+
+    let mut best = c;
+    let mut best_d2 = p.distance_squared(c);
+    let mut consider = |cand: Vec2| {
+        let d2 = p.distance_squared(cand);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = cand;
+        }
+    };
+
+    for &cn in &corners {
+        consider(cn);
+    }
+    if grid.snap_increment <= 0.75 {
+        for i in 0..6 {
+            let a = corners[i];
+            let b = corners[(i + 1) % 6];
+            let mid = 0.5 * (a + b);
+            consider(mid);
+            if grid.snap_increment <= 0.35 {
+                consider(a.lerp(b, 0.25));
+                consider(a.lerp(b, 0.75));
+                consider(0.5 * (c + a));
+                consider(0.5 * (c + mid));
+            }
+        }
+    }
+    best
+}
+
+pub fn snap_delta_for_grid(delta: Vec2, grid: &GridConfig) -> Vec2 {
+    if grid.snap_increment <= 0.0 {
+        return delta;
+    }
+    if grid.grid_type == GridType::Square {
+        return snap_point(delta, grid.snap_increment);
+    }
+    let (q, r) = world_to_hex_axial(delta, grid.snap_increment, Vec2::ZERO, grid.grid_type);
+    hex_axial_to_world(q, r, grid.snap_increment, Vec2::ZERO, grid.grid_type)
+}
+
+/// Exact distance from `p` to the nearest grid line (in mm) for Square or Hex grids.
+pub fn grid_edge_distance_mm(p: Vec2, cell_mm: f32, grid_type: GridType) -> f32 {
+    match grid_type {
+        GridType::Square => {
+            let rx = p.x.rem_euclid(cell_mm);
+            let ry = p.y.rem_euclid(cell_mm);
+            rx.min(cell_mm - rx).min(ry.min(cell_mm - ry))
+        }
+        GridType::HexPointyTop | GridType::HexFlatTop => {
+            let origin = hex_origin(cell_mm, grid_type);
+            let (q, r) = world_to_hex_axial(p, cell_mm, origin, grid_type);
+            let c = hex_axial_to_world(q, r, cell_mm, origin, grid_type);
+            let d = p - c;
+            let (h0, h1, h2) = if grid_type == GridType::HexPointyTop {
+                (
+                    d.x.abs(),
+                    (0.5 * d.x + HALF_SQRT_3 * d.y).abs(),
+                    (-0.5 * d.x + HALF_SQRT_3 * d.y).abs(),
+                )
+            } else {
+                (
+                    d.y.abs(),
+                    (HALF_SQRT_3 * d.x + 0.5 * d.y).abs(),
+                    (HALF_SQRT_3 * d.x - 0.5 * d.y).abs(),
+                )
+            };
+            (0.5 * cell_mm - h0.max(h1).max(h2)).max(0.0)
+        }
+    }
+}
+
+/// Liang-Barsky clip of segment `a -> b` against axis-aligned rectangle `[min_x, max_x] x [min_y, max_y]`.
+pub fn clip_segment_to_rect(
+    a: Vec2,
+    b: Vec2,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+) -> Option<(Vec2, Vec2)> {
+    let d = b - a;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+
+    let checks = [
+        (-d.x, a.x - min_x),
+        (d.x, max_x - a.x),
+        (-d.y, a.y - min_y),
+        (d.y, max_y - a.y),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-8 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    if t1 <= t0 + 1e-6 {
+        return None;
+    }
+    Some((a + d * t0, a + d * t1))
+}
+
+fn hex_axial_bounds(
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    cell: f32,
+    origin: Vec2,
+    grid_type: GridType,
+    pad: f32,
+) -> (i32, i32, i32, i32) {
+    let rect_corners = [
+        Vec2::new(min_x - pad, min_y - pad),
+        Vec2::new(max_x + pad, min_y - pad),
+        Vec2::new(max_x + pad, max_y + pad),
+        Vec2::new(min_x - pad, max_y + pad),
+    ];
+    let mut q_min = i32::MAX;
+    let mut q_max = i32::MIN;
+    let mut r_min = i32::MAX;
+    let mut r_max = i32::MIN;
+    for rc in rect_corners {
+        let (q, r) = world_to_hex_axial(rc, cell, origin, grid_type);
+        q_min = q_min.min(q);
+        q_max = q_max.max(q);
+        r_min = r_min.min(r);
+        r_max = r_max.max(r);
+    }
+    (q_min - 2, q_max + 2, r_min - 2, r_max + 2)
+}
+
+/// Returns deduplicated hex grid line segments clipped strictly to `[min_x, max_x] x [min_y, max_y]`.
+/// Emitting only edges 0, 1, and 2 per axial cell guarantees every interior edge appears exactly once.
+pub fn build_hex_grid_segments(
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    cell: f32,
+    grid_type: GridType,
+) -> Vec<(Vec2, Vec2)> {
+    if !grid_type.is_hex() || cell <= 1e-4 || max_x <= min_x || max_y <= min_y {
+        return Vec::new();
+    }
+    let origin = hex_origin(cell, grid_type);
+    let r_out = cell * INV_SQRT_3;
+    let (q0, q1, r0, r1) = hex_axial_bounds(
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        cell,
+        origin,
+        grid_type,
+        r_out * 2.0,
+    );
+    let mut segs = Vec::new();
+    for r in r0..=r1 {
+        for q in q0..=q1 {
+            let c = hex_axial_to_world(q, r, cell, origin, grid_type);
+            let corners = hex_corners(c, cell, grid_type);
+            for k in 0..3 {
+                if let Some(clipped) = clip_segment_to_rect(
+                    corners[k],
+                    corners[k + 1],
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                ) {
+                    segs.push(clipped);
+                }
+            }
+        }
+    }
+    segs
+}
+
+/// Returns hex cell centers strictly inside `[min_x, max_x] x [min_y, max_y]`.
+pub fn build_hex_grid_centers(
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    cell: f32,
+    grid_type: GridType,
+) -> Vec<Vec2> {
+    if !grid_type.is_hex() || cell <= 1e-4 || max_x <= min_x || max_y <= min_y {
+        return Vec::new();
+    }
+    let origin = hex_origin(cell, grid_type);
+    let r_out = cell * INV_SQRT_3;
+    let (q0, q1, r0, r1) = hex_axial_bounds(
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        cell,
+        origin,
+        grid_type,
+        r_out,
+    );
+    let mut centers = Vec::new();
+    for r in r0..=r1 {
+        for q in q0..=q1 {
+            let c = hex_axial_to_world(q, r, cell, origin, grid_type);
+            if c.x >= min_x && c.x <= max_x && c.y >= min_y && c.y <= max_y {
+                centers.push(c);
+            }
+        }
+    }
+    centers
 }
 
 pub fn signed_area(pts: &[Vec2]) -> f32 {

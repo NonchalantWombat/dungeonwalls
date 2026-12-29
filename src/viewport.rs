@@ -1,9 +1,10 @@
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Vec3, Vec4};
 
+use crate::geometry_2d::build_hex_grid_segments;
 use crate::heightmap::ReferenceImageData;
 use crate::mesh_gen::{MeshVertex, WallMesh};
-use crate::model::GridConfig;
+use crate::model::{GridConfig, GridType};
 use crate::theme::UiTheme;
 
 #[derive(Debug, Clone, Copy)]
@@ -537,60 +538,123 @@ void main() {{
         let major_col = pal.grid_3d_major;
         let border_col = pal.grid_3d_border;
 
-        let sub_x_max = (grid.width_squares * 4.0 - 1e-3).floor().max(0.0) as i32;
-        for i in 1..=sub_x_max {
-            if i % 4 == 0 {
-                continue;
-            }
-            let x = (i as f32 * 0.25) * sq;
-            verts.push(GridVertex {
-                pos: [x, 0.0, 0.0],
-                color: minor_col,
-            });
-            verts.push(GridVertex {
-                pos: [x, h, 0.0],
-                color: minor_col,
-            });
-        }
-        let sub_y_max = (grid.height_squares * 4.0 - 1e-3).floor().max(0.0) as i32;
-        for j in 1..=sub_y_max {
-            if j % 4 == 0 {
-                continue;
-            }
-            let y = (j as f32 * 0.25) * sq;
-            verts.push(GridVertex {
-                pos: [0.0, y, 0.0],
-                color: minor_col,
-            });
-            verts.push(GridVertex {
-                pos: [w, y, 0.0],
-                color: minor_col,
-            });
-        }
+        let elev_major = [
+            major_col[0] * 0.5 + border_col[0] * 0.5,
+            major_col[1] * 0.5 + border_col[1] * 0.5,
+            major_col[2] * 0.5 + border_col[2] * 0.5,
+        ];
 
-        let maj_x_max = (grid.width_squares - 1e-3).floor().max(0.0) as i32;
-        for i in 1..=maj_x_max {
-            let x = i as f32 * sq;
-            verts.push(GridVertex {
-                pos: [x, 0.0, 0.02],
-                color: major_col,
-            });
-            verts.push(GridVertex {
-                pos: [x, h, 0.02],
-                color: major_col,
-            });
-        }
-        let maj_y_max = (grid.height_squares - 1e-3).floor().max(0.0) as i32;
-        for j in 1..=maj_y_max {
-            let y = j as f32 * sq;
-            verts.push(GridVertex {
-                pos: [0.0, y, 0.02],
-                color: major_col,
-            });
-            verts.push(GridVertex {
-                pos: [w, y, 0.02],
-                color: major_col,
-            });
+        match grid.grid_type {
+            GridType::Square => {
+                let sub_x_max = (grid.width_squares * 4.0 - 1e-3).floor().max(0.0) as i32;
+                for i in 1..=sub_x_max {
+                    if i % 4 == 0 {
+                        continue;
+                    }
+                    let x = (i as f32 * 0.25) * sq;
+                    verts.push(GridVertex {
+                        pos: [x, 0.0, 0.0],
+                        color: minor_col,
+                    });
+                    verts.push(GridVertex {
+                        pos: [x, h, 0.0],
+                        color: minor_col,
+                    });
+                }
+                let sub_y_max = (grid.height_squares * 4.0 - 1e-3).floor().max(0.0) as i32;
+                for j in 1..=sub_y_max {
+                    if j % 4 == 0 {
+                        continue;
+                    }
+                    let y = (j as f32 * 0.25) * sq;
+                    verts.push(GridVertex {
+                        pos: [0.0, y, 0.0],
+                        color: minor_col,
+                    });
+                    verts.push(GridVertex {
+                        pos: [w, y, 0.0],
+                        color: minor_col,
+                    });
+                }
+
+                let maj_x_max = (grid.width_squares - 1e-3).floor().max(0.0) as i32;
+                for i in 1..=maj_x_max {
+                    let x = i as f32 * sq;
+                    verts.push(GridVertex {
+                        pos: [x, 0.0, 0.02],
+                        color: major_col,
+                    });
+                    verts.push(GridVertex {
+                        pos: [x, h, 0.02],
+                        color: major_col,
+                    });
+                }
+                let maj_y_max = (grid.height_squares - 1e-3).floor().max(0.0) as i32;
+                for j in 1..=maj_y_max {
+                    let y = j as f32 * sq;
+                    verts.push(GridVertex {
+                        pos: [0.0, y, 0.02],
+                        color: major_col,
+                    });
+                    verts.push(GridVertex {
+                        pos: [w, y, 0.02],
+                        color: major_col,
+                    });
+                }
+
+                // Elevated active-floor guide grid when editing upper stories
+                if active_floor_z > 0.1 {
+                    let z_up = active_floor_z + 0.04;
+                    for i in 1..=maj_x_max {
+                        let x = i as f32 * sq;
+                        verts.push(GridVertex {
+                            pos: [x, 0.0, z_up],
+                            color: elev_major,
+                        });
+                        verts.push(GridVertex {
+                            pos: [x, h, z_up],
+                            color: elev_major,
+                        });
+                    }
+                    for j in 1..=maj_y_max {
+                        let y = j as f32 * sq;
+                        verts.push(GridVertex {
+                            pos: [0.0, y, z_up],
+                            color: elev_major,
+                        });
+                        verts.push(GridVertex {
+                            pos: [w, y, z_up],
+                            color: elev_major,
+                        });
+                    }
+                }
+            }
+            GridType::HexPointyTop | GridType::HexFlatTop => {
+                let segs = build_hex_grid_segments(0.0, 0.0, w, h, sq, grid.grid_type);
+                for &(a, b) in &segs {
+                    verts.push(GridVertex {
+                        pos: [a.x, a.y, 0.02],
+                        color: major_col,
+                    });
+                    verts.push(GridVertex {
+                        pos: [b.x, b.y, 0.02],
+                        color: major_col,
+                    });
+                }
+                if active_floor_z > 0.1 {
+                    let z_up = active_floor_z + 0.04;
+                    for &(a, b) in &segs {
+                        verts.push(GridVertex {
+                            pos: [a.x, a.y, z_up],
+                            color: elev_major,
+                        });
+                        verts.push(GridVertex {
+                            pos: [b.x, b.y, z_up],
+                            color: elev_major,
+                        });
+                    }
+                }
+            }
         }
 
         // Border rectangle slightly above Z=0
@@ -611,36 +675,8 @@ void main() {{
             });
         }
 
-        // Elevated active-floor guide grid when editing upper stories
         if active_floor_z > 0.1 {
             let z_up = active_floor_z + 0.04;
-            let elev_major = [
-                major_col[0] * 0.5 + border_col[0] * 0.5,
-                major_col[1] * 0.5 + border_col[1] * 0.5,
-                major_col[2] * 0.5 + border_col[2] * 0.5,
-            ];
-            for i in 1..=maj_x_max {
-                let x = i as f32 * sq;
-                verts.push(GridVertex {
-                    pos: [x, 0.0, z_up],
-                    color: elev_major,
-                });
-                verts.push(GridVertex {
-                    pos: [x, h, z_up],
-                    color: elev_major,
-                });
-            }
-            for j in 1..=maj_y_max {
-                let y = j as f32 * sq;
-                verts.push(GridVertex {
-                    pos: [0.0, y, z_up],
-                    color: elev_major,
-                });
-                verts.push(GridVertex {
-                    pos: [w, y, z_up],
-                    color: elev_major,
-                });
-            }
             let elev_border = [
                 ([0.0, 0.0, z_up], [w, 0.0, z_up]),
                 ([w, 0.0, z_up], [w, h, z_up]),

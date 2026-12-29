@@ -278,6 +278,34 @@ fn default_midpoint_snap() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GridType {
+    #[default]
+    Square,
+    HexPointyTop,
+    HexFlatTop,
+}
+
+impl GridType {
+    pub const ALL: [GridType; 3] = [
+        GridType::Square,
+        GridType::HexPointyTop,
+        GridType::HexFlatTop,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GridType::Square => "Square",
+            GridType::HexPointyTop => "Hex (Pointy)",
+            GridType::HexFlatTop => "Hex (Flat)",
+        }
+    }
+
+    pub fn is_hex(self) -> bool {
+        !matches!(self, GridType::Square)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GridConfig {
     pub width_squares: f32,
@@ -286,6 +314,8 @@ pub struct GridConfig {
     pub snap_increment: f32,
     #[serde(default = "default_midpoint_snap")]
     pub midpoint_snap: bool,
+    #[serde(default)]
+    pub grid_type: GridType,
 }
 
 impl Default for GridConfig {
@@ -296,11 +326,16 @@ impl Default for GridConfig {
             square_size_in: 1.0,
             snap_increment: 0.25,
             midpoint_snap: default_midpoint_snap(),
+            grid_type: GridType::Square,
         }
     }
 }
 
 impl GridConfig {
+    pub fn is_hex(&self) -> bool {
+        self.grid_type.is_hex()
+    }
+
     pub fn square_size_mm(&self) -> f32 {
         self.square_size_in * MM_PER_INCH
     }

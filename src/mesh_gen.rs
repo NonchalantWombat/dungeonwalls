@@ -12,18 +12,18 @@ use crate::geometry_2d::{
     build_floor_footprints_for_scene_mm, build_railing_footprints_mm,
     build_shape_footprints_with_thickness, build_window_spans_with_thickness, clean_consecutive_dups,
     collect_wall_priority_footprints, compute_door_jambs_mm, compute_polygon_apex_2d,
-    compute_rock_placements, dist_point_to_segment, ensure_ccw, loop_self_intersects,
-    min_dist_to_loop, object_column_vertices_mm, offset_closed_loop, point_in_polygon,
-    rect_roof_frame_mm, sample_centerline_at_t, sample_closed_loop_evenly,
+    compute_rock_placements, dist_point_to_segment, ensure_ccw, grid_edge_distance_mm,
+    loop_self_intersects, min_dist_to_loop, object_column_vertices_mm, offset_closed_loop,
+    point_in_polygon, rect_roof_frame_mm, sample_centerline_at_t, sample_closed_loop_evenly,
     segments_properly_intersect, shape_centerline_points_mm, signed_area,
     untangle_self_intersections, Footprint2D, RockPlacement,
 };
 use crate::heightmap::{roof_texture_courses_per_tile, sample_roof_texture_course, Heightmap};
 use crate::model::{
     ColumnMaterial, ColumnShape, DetailTextureMode, DoorFrameStyle, FillMode, FloorTexture,
-    PolyRoofStyle, PresetTexture, RailingMaterial, RectRoofStyle, RoofTexture, SceneConfig,
-    ShapeKind, TextureConfig, TopStyle, VectorObject, WallWindow, WindowFrameStyle, WindowShape,
-    MAX_OPENING_HEIGHT_PCT, MIN_OPENING_HEIGHT_PCT,
+    GridType, PolyRoofStyle, PresetTexture, RailingMaterial, RectRoofStyle, RoofTexture,
+    SceneConfig, ShapeKind, TextureConfig, TopStyle, VectorObject, WallWindow, WindowFrameStyle,
+    WindowShape, MAX_OPENING_HEIGHT_PCT, MIN_OPENING_HEIGHT_PCT,
 };
 
 #[repr(C)]
@@ -5298,6 +5298,7 @@ fn append_floor_mesh(
 
     let floor_h = floor.thickness_mm.clamp(1.2, 20.0);
     let square_mm = scene.grid.square_size_mm().max(2.0);
+    let grid_type = scene.grid.grid_type;
     let obj_id = obj.id as f32;
     let mat_id = match floor.texture {
         FloorTexture::WoodPlanks => 6.0,
@@ -5315,6 +5316,7 @@ fn append_floor_mesh(
             &floor,
             floor_h,
             square_mm,
+            grid_type,
             obj_id,
             mat_id,
             has_tex,
@@ -5332,6 +5334,7 @@ fn append_single_floor_footprint_mesh(
     floor: &crate::model::FloorConfig,
     floor_h: f32,
     square_mm: f32,
+    grid_type: GridType,
     obj_id: f32,
     mat_id: f32,
     has_tex: bool,
@@ -5445,7 +5448,7 @@ fn append_single_floor_footprint_mesh(
         &loop_ranges,
         &sub_loops,
         step_mm,
-        if floor.show_grid {
+        if floor.show_grid && !grid_type.is_hex() {
             Some(square_mm)
         } else {
             None
@@ -5463,14 +5466,15 @@ fn append_single_floor_footprint_mesh(
     }
     let bbox_w = (bmax.x - bmin.x).max(0.1);
     let bbox_h = (bmax.y - bmin.y).max(0.1);
-    let actual_step = if floor.show_grid {
+    let actual_step = if floor.show_grid && !grid_type.is_hex() {
         floor_grid_step(bbox_w, bbox_h, step_mm, square_mm)
     } else {
         step_mm.max(((bbox_w * bbox_h) / 120_000.0).sqrt())
     };
+    let min_groove_mult = if grid_type.is_hex() { 0.95 } else { 0.85 };
     let eff_half_w = (floor.grid_width_mm * 0.5)
         .clamp(0.3, 3.0)
-        .max(actual_step * 0.85);
+        .max(actual_step * min_groove_mult);
     let groove_depth = floor.grid_depth_mm.clamp(0.0, (floor_h - 0.6).max(0.0));
     let tile_mm = (floor.tile_size_in * 25.4).max(2.0);
     let relief_mm = floor.relief_depth_mm.max(0.0);
@@ -5502,9 +5506,7 @@ fn append_single_floor_footprint_mesh(
             continue;
         }
         let groove = if floor.show_grid {
-            let rx = p.x.rem_euclid(square_mm);
-            let ry = p.y.rem_euclid(square_mm);
-            let d_grid = rx.min(square_mm - rx).min(ry.min(square_mm - ry));
+            let d_grid = grid_edge_distance_mm(p, square_mm, grid_type);
             1.0 - smoothstep(eff_half_w * 0.12, eff_half_w, d_grid)
         } else {
             0.0

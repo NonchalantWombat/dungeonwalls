@@ -81,11 +81,13 @@ mod tests {
     use crate::canvas_2d::Canvas2DState;
     use crate::export_zip::{build_scene_zip, StlFormat};
     use crate::geometry_2d::{
-        boolean_enclosed_objects, build_floor_footprints_for_scene_mm, build_shape_footprints,
-        compute_rock_placements, delete_object_vertex, hit_test_object, merge_enclosed_objects,
-        merge_open_lines, point_in_footprint, project_point_onto_centerline_with_midpoint,
-        rect_corners_grid, rotate_shape_from_snapshot, set_rect_dimensions_centered, signed_area,
-        snap_point, snap_polygon_angle, BooleanOp,
+        boolean_enclosed_objects, build_floor_footprints_for_scene_mm, build_hex_grid_segments,
+        build_shape_footprints, compute_rock_placements, delete_object_vertex,
+        grid_edge_distance_mm, hex_axial_to_world, hex_corners, hex_origin, hit_test_object,
+        merge_enclosed_objects, merge_open_lines, point_in_footprint,
+        project_point_onto_centerline_with_midpoint, rect_corners_grid, rotate_shape_from_snapshot,
+        set_rect_dimensions_centered, signed_area, snap_delta_for_grid, snap_point,
+        snap_point_for_grid, snap_polygon_angle, BooleanOp,
     };
     use crate::heightmap::{Heightmap, ReferenceImageData};
     use crate::mesh_gen::{
@@ -96,7 +98,7 @@ mod tests {
     use crate::model::{
         BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DetailTextureMode,
         DoorFrameStyle, DoorSettingsOverride, FillMode, FloorConfig, FloorTexture, GlobalOverrides,
-        GridConfig, GrimeOverride, LadderConfig, ObjectOverrides, PolyRoofStyle, PresetTexture,
+        GridConfig, GridType, GrimeOverride, LadderConfig, ObjectOverrides, PolyRoofStyle, PresetTexture,
         RailingMaterial, RectRoofStyle, ReferenceImageConfig, RegularPolyInfo, RocksConfig,
         RoofConfig, RoofTexture, SceneConfig, ShapeKind, StairsConfig, SurfaceReliefOverride,
         TopParamsOverride, TopStyle, VectorObject, ViewMode, WallColumn, WallConfig, WallDoor,
@@ -827,6 +829,7 @@ mod tests {
             square_size_in: 1.0,
             snap_increment: 0.25,
             midpoint_snap: true,
+            grid_type: GridType::Square,
         };
         let mut cfg = ReferenceImageConfig::default();
         cfg.fit_to_grid(&grid, ref_data.width, ref_data.height);
@@ -8196,5 +8199,173 @@ mod tests {
         assert_watertight_2_manifold(&lod_mesh, "preview_lod_multi_floor");
         // Non-destructive: scene's original mesh step is untouched
         assert!((scene.texture.mesh_step_mm - orig_step).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hex_grid_geometry_snapping_segments_and_floor_engraving_watertight() {
+        use std::collections::HashSet;
+
+        // 1. Backward compatibility & JSON roundtrip
+        let legacy: GridConfig = serde_json::from_str(
+            r#"{"width_squares":8,"height_squares":8,"square_size_in":1.0,"snap_increment":0.25}"#,
+        )
+        .expect("legacy GridConfig deserializes");
+        assert_eq!(legacy.grid_type, GridType::Square);
+        assert!(!legacy.is_hex());
+
+        for gt in [GridType::HexPointyTop, GridType::HexFlatTop] {
+            let mut g = GridConfig::default();
+            g.grid_type = gt;
+            let json = serde_json::to_string(&g).expect("serialize hex GridConfig");
+            let back: GridConfig = serde_json::from_str(&json).expect("deserialize hex GridConfig");
+            assert_eq!(back.grid_type, gt);
+            assert!(back.is_hex());
+
+            // 2. Exact 1" flat-to-flat geometry & edge distance
+            let expected_edge = 1.0_f32 / 3.0_f32.sqrt();
+            let origin = hex_origin(1.0, gt);
+            let c0 = hex_axial_to_world(0, 0, 1.0, origin, gt);
+            let corners = hex_corners(c0, 1.0, gt);
+            for i in 0..6 {
+                let a = corners[i];
+                let b = corners[(i + 1) % 6];
+                assert!(
+                    (a.distance(b) - expected_edge).abs() < 1e-4,
+                    "hex edge length mismatch for {gt:?}: {} vs {expected_edge}",
+                    a.distance(b)
+                );
+                let mid = 0.5 * (a + b);
+                assert!(
+                    (c0.distance(mid) - 0.5).abs() < 1e-4,
+                    "hex apothem mismatch for {gt:?}: {}",
+                    c0.distance(mid)
+                );
+            }
+
+            let cell_mm = 25.4_f32;
+            let origin_mm = hex_origin(cell_mm, gt);
+            let c0_mm = hex_axial_to_world(0, 0, cell_mm, origin_mm, gt);
+            let corners_mm = hex_corners(c0_mm, cell_mm, gt);
+            assert!((grid_edge_distance_mm(c0_mm, cell_mm, gt) - 12.7).abs() < 0.01);
+            for i in 0..6 {
+                let a = corners_mm[i];
+                let b = corners_mm[(i + 1) % 6];
+                let mid = 0.5 * (a + b);
+                assert!(grid_edge_distance_mm(a, cell_mm, gt) < 0.01);
+                assert!(grid_edge_distance_mm(mid, cell_mm, gt) < 0.01);
+            }
+
+            // 3. Snapping at 1.0 (center & corners) and 0.5 (midpoints)
+            g.snap_increment = 1.0;
+            let near_c = c0 + Vec2::new(0.05, -0.04);
+            assert!(snap_point_for_grid(near_c, &g).distance(c0) < 1e-4);
+            let near_v = corners[0] + Vec2::new(0.03, 0.02);
+            assert!(snap_point_for_grid(near_v, &g).distance(corners[0]) < 1e-4);
+
+            g.snap_increment = 0.5;
+            let mid0 = 0.5 * (corners[0] + corners[1]);
+            let near_m = mid0 + Vec2::new(0.02, -0.02);
+            assert!(snap_point_for_grid(near_m, &g).distance(mid0) < 1e-4);
+
+            // 4. Deduplicated clipped segments inside [0, 8] x [0, 8]
+            let segs = build_hex_grid_segments(0.0, 0.0, 8.0, 8.0, 1.0, gt);
+            assert!(!segs.is_empty());
+            let mut seen = HashSet::new();
+            let qkey = |v: Vec2| ((v.x * 1000.0).round() as i32, (v.y * 1000.0).round() as i32);
+            for &(a, b) in &segs {
+                assert!(a.x >= -1e-4 && a.x <= 8.0 + 1e-4 && a.y >= -1e-4 && a.y <= 8.0 + 1e-4);
+                assert!(b.x >= -1e-4 && b.x <= 8.0 + 1e-4 && b.y >= -1e-4 && b.y <= 8.0 + 1e-4);
+                let ka = qkey(a);
+                let kb = qkey(b);
+                let key = if ka <= kb { (ka, kb) } else { (kb, ka) };
+                assert!(seen.insert(key), "duplicate hex edge emitted for {gt:?}: {key:?}");
+            }
+        }
+
+        // Hex translation delta snap for Pointy-Top at snap = 1.0
+        let mut gp = GridConfig::default();
+        gp.grid_type = GridType::HexPointyTop;
+        gp.snap_increment = 1.0;
+        let expected_step = Vec2::new(0.5, 3.0_f32.sqrt() * 0.5);
+        let snapped_d = snap_delta_for_grid(expected_step + Vec2::new(0.06, -0.05), &gp);
+        assert!(
+            snapped_d.distance(expected_step) < 1e-4,
+            "expected hex delta {expected_step:?}, got {snapped_d:?}"
+        );
+        assert!(snap_delta_for_grid(Vec2::new(0.04, -0.03), &gp).length() < 1e-4);
+
+        // 5. 3D engraved hex floor watertightness & groove placement
+        let make_floor_scene = |gt: GridType| {
+            let mut s = SceneConfig::empty();
+            s.grid.grid_type = gt;
+            s.texture.mesh_step_mm = 0.8;
+            let id = s.add_object(
+                "HexFloor".to_string(),
+                ShapeKind::Rectangle {
+                    min: [0.5, 0.5],
+                    max: [4.5, 4.5],
+                    rotation_rad: 0.0,
+                },
+                FillMode::Floor,
+            );
+            if let Some(o) = s.objects.iter_mut().find(|o| o.id == id) {
+                o.floor = Some(FloorConfig {
+                    texture: FloorTexture::None,
+                    thickness_mm: 3.5,
+                    relief_depth_mm: 0.0,
+                    show_grid: true,
+                    grid_depth_mm: 0.8,
+                    grid_width_mm: 1.4,
+                    ..FloorConfig::default()
+                });
+            }
+            s
+        };
+
+        let sq_mesh = build_scene_mesh(&make_floor_scene(GridType::Square), None);
+        for gt in [GridType::HexPointyTop, GridType::HexFlatTop] {
+            let s = make_floor_scene(gt);
+            let m = build_scene_mesh(&s, None);
+            assert_watertight_2_manifold(&m, &format!("hex_floor_{gt:?}"));
+            let cell_mm = s.grid.square_size_mm();
+            let mut depressed_near_edge = 0usize;
+            let mut flat_at_center = 0usize;
+            for v in &m.vertices {
+                if v.position[2] < 2.0 {
+                    continue;
+                }
+                let p = Vec2::new(v.position[0], v.position[1]);
+                let d_edge = grid_edge_distance_mm(p, cell_mm, gt);
+                if d_edge < 0.25 && v.position[2] < 3.15 {
+                    depressed_near_edge += 1;
+                }
+                if d_edge > 5.0 && (v.position[2] - 3.5).abs() < 0.08 {
+                    flat_at_center += 1;
+                }
+            }
+            assert!(
+                depressed_near_edge > 20,
+                "expected engraved hex groove vertices for {gt:?}, got {depressed_near_edge}"
+            );
+            assert!(
+                flat_at_center > 20,
+                "expected flat hex center vertices for {gt:?}, got {flat_at_center}"
+            );
+            // Differs from square floor groove heights
+            let sq_low = sq_mesh
+                .vertices
+                .iter()
+                .filter(|v| v.position[2] > 2.0 && v.position[2] < 3.15)
+                .count();
+            let hex_low = m
+                .vertices
+                .iter()
+                .filter(|v| v.position[2] > 2.0 && v.position[2] < 3.15)
+                .count();
+            assert_ne!(
+                sq_low, hex_low,
+                "expected hex floor engraving to differ from square floor for {gt:?}"
+            );
+        }
     }
 }

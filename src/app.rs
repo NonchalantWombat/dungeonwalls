@@ -9,7 +9,8 @@ use crate::canvas_2d::{
 };
 use crate::export_zip::{build_scene_zip, sanitize_filename, StlFormat};
 use crate::geometry_2d::{
-    boolean_enclosed_objects, delete_object_vertex, merge_open_lines, snap_scalar, BooleanOp,
+    boolean_enclosed_objects, delete_object_vertex, merge_open_lines, snap_point_for_grid,
+    BooleanOp,
 };
 use crate::heightmap::{Heightmap, ReferenceImageData};
 use crate::icon::draw_dungeonwalls_icon;
@@ -19,7 +20,7 @@ use crate::mesh_gen::{
 };
 use crate::model::{
     BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DetailTextureMode,
-    DoorFrameStyle, DoorSettingsOverride, DrawTool, FillMode, FloorConfig, FloorTexture,
+    DoorFrameStyle, DoorSettingsOverride, DrawTool, FillMode, FloorConfig, FloorTexture, GridType,
     GrimeOverride, LadderConfig, PolyRoofStyle, PolygonToolMode, PresetTexture, RailingMaterial,
     RectRoofStyle, RocksConfig, RoofConfig, RoofTexture, SceneConfig, ShapeKind, StairsConfig,
     SurfaceReliefOverride, TopParamsOverride, TopStyle, ViewMode, WindowFrameStyle,
@@ -2211,6 +2212,23 @@ impl eframe::App for DungeonWallsApp {
                             }
                             ui.add_space(4.0);
 
+                            ui.label("Grid Style");
+                            ui.horizontal(|ui| {
+                                for gt in GridType::ALL {
+                                    let active = self.scene.grid.grid_type == gt;
+                                    if ui.selectable_label(active, gt.label()).clicked() && !active
+                                    {
+                                        self.push_undo(self.scene.clone());
+                                        self.scene.grid.grid_type = gt;
+                                        self.grid_generation += 1;
+                                        self.dirty_mesh = true;
+                                        self.status_message =
+                                            format!("Grid style switched to {}.", gt.label());
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+
                             ui.label("Grid Width (squares)");
                             if ui
                                 .add(
@@ -2245,7 +2263,12 @@ impl eframe::App for DungeonWallsApp {
                                 self.dirty_mesh = true;
                             }
 
-                            ui.label("Square Size (default 1.00\" = 25.4 mm)");
+                            let cell_label = if self.scene.grid.is_hex() {
+                                "Hex Size — Flat-to-Flat (default 1.00\" = 25.4 mm)"
+                            } else {
+                                "Square Size (default 1.00\" = 25.4 mm)"
+                            };
+                            ui.label(cell_label);
                             if ui
                                 .add(
                                     egui::Slider::new(&mut self.scene.grid.square_size_in, 0.5..=2.0)
@@ -2269,14 +2292,32 @@ impl eframe::App for DungeonWallsApp {
                             ui.add_space(4.0);
                             ui.label("Grid Snap Increment");
                             ui.horizontal(|ui| {
-                                for (val, lbl) in [
-                                    (0.25_f32, "0.25"),
-                                    (0.50_f32, "0.50"),
-                                    (1.00_f32, "1.00"),
-                                    (0.0_f32, "Off"),
+                                for (val, lbl, tip) in [
+                                    (
+                                        0.25_f32,
+                                        "0.25",
+                                        "Quarter-cell snap (hex: corners, centers, edge midpoints, quarters, and half-spokes)",
+                                    ),
+                                    (
+                                        0.50_f32,
+                                        "0.50",
+                                        "Half-cell snap (hex: corners, centers, and edge midpoints)",
+                                    ),
+                                    (
+                                        1.00_f32,
+                                        "1.00",
+                                        "Full-cell snap (hex: corners and centers)",
+                                    ),
+                                    (0.0_f32, "Off", "Disable grid snapping"),
                                 ] {
                                     let active = (self.scene.grid.snap_increment - val).abs() < 1e-4;
-                                    if ui.selectable_label(active, lbl).clicked() {
+                                    let resp = ui.selectable_label(active, lbl);
+                                    let resp = if self.scene.grid.is_hex() {
+                                        resp.on_hover_text(tip)
+                                    } else {
+                                        resp
+                                    };
+                                    if resp.clicked() {
                                         self.scene.grid.snap_increment = val;
                                     }
                                 }
@@ -4934,8 +4975,13 @@ impl eframe::App for DungeonWallsApp {
                                     .show(ui, |ui| {
                                         ui.strong("Floor Slab");
                                         if let Some(floor) = &mut obj.floor {
-                                            if show_floor_config_controls(ui, floor, floor_id, sq_in)
-                                            {
+                                            if show_floor_config_controls(
+                                                ui,
+                                                floor,
+                                                floor_id,
+                                                sq_in,
+                                                self.scene.grid.grid_type,
+                                            ) {
                                                 obj_changed = true;
                                             }
                                         }
@@ -4999,8 +5045,11 @@ impl eframe::App for DungeonWallsApp {
                                         {
                                             if *snap_points && snap > 0.0 {
                                                 for p in points.iter_mut() {
-                                                    p[0] = snap_scalar(p[0], snap);
-                                                    p[1] = snap_scalar(p[1], snap);
+                                                    *p = snap_point_for_grid(
+                                                        glam::Vec2::from_array(*p),
+                                                        &self.scene.grid,
+                                                    )
+                                                    .to_array();
                                                 }
                                             }
                                             obj_changed = true;
@@ -6938,6 +6987,7 @@ fn show_floor_config_controls(
     floor: &mut FloorConfig,
     floor_id: u64,
     sq_in: f32,
+    grid_type: GridType,
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -7003,9 +7053,19 @@ fn show_floor_config_controls(
                 ui.end_row();
             }
         });
+    let grid_lbl = if grid_type.is_hex() {
+        format!("{sq_in:.2}\" Hex Grid Lines")
+    } else {
+        format!("{sq_in:.2}\" Grid Lines")
+    };
+    let grid_tip = if grid_type.is_hex() {
+        "Engrave world-aligned hex grid grooves into the top of the floor"
+    } else {
+        "Engrave world-aligned square grid grooves into the top of the floor"
+    };
     if ui
-        .checkbox(&mut floor.show_grid, format!("{sq_in:.2}\" Grid Lines"))
-        .on_hover_text("Engrave world-aligned square grid grooves into the top of the floor")
+        .checkbox(&mut floor.show_grid, grid_lbl)
+        .on_hover_text(grid_tip)
         .changed()
     {
         changed = true;

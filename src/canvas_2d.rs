@@ -7,21 +7,21 @@ use lyon_tessellation::{
 };
 
 use crate::geometry_2d::{
-    build_floor_footprints_for_scene_mm, build_shape_footprints_with_thickness,
-    collect_wall_priority_footprints, compute_polygon_apex_2d, compute_rock_placements, ensure_ccw,
-    hit_test_object, object_bounds_grid, object_column_vertices_grid, point_in_polygon,
+    build_floor_footprints_for_scene_mm, build_hex_grid_centers, build_hex_grid_segments,
+    build_shape_footprints_with_thickness, collect_wall_priority_footprints,
+    compute_polygon_apex_2d, compute_rock_placements, ensure_ccw, hit_test_object,
+    object_bounds_grid, object_column_vertices_grid, point_in_polygon,
     project_point_onto_centerline, project_point_onto_centerline_with_midpoint, rdp_simplify,
-    rect_corners_grid, rect_roof_frame_mm,
-    rotate_shape_from_snapshot, sample_centerline_at_t, sample_closed_loop_evenly,
-    shape_centerline_points_grid, shape_holes_grid, shape_holes_mm, snap_point,
-    snap_polygon_angle, snap_scalar, spiral_stairs_projection_loops_grid,
-    split_centerline_by_openings, translate_object,
+    rect_corners_grid, rect_roof_frame_mm, rotate_shape_from_snapshot, sample_centerline_at_t,
+    sample_closed_loop_evenly, shape_centerline_points_grid, shape_holes_grid, shape_holes_mm,
+    snap_delta_for_grid, snap_point, snap_point_for_grid, snap_polygon_angle, snap_scalar,
+    spiral_stairs_projection_loops_grid, split_centerline_by_openings, translate_object,
 };
 use crate::model::{
     ColumnMaterial, ColumnShape, ConnectorMaterial, DoorFrameStyle, DrawTool, FillMode,
-    FloorConfig, FloorTexture, PolyRoofStyle, PolygonToolMode, PresetTexture, RectRoofStyle,
-    RegularPolyInfo, RoofTexture, SceneConfig, ShapeKind, VectorObject, WallColumn, WallDoor,
-    WallPinHole, WallWindow, WindowFrameStyle, WindowShape,
+    FloorConfig, FloorTexture, GridConfig, GridType, PolyRoofStyle, PolygonToolMode,
+    PresetTexture, RectRoofStyle, RegularPolyInfo, RoofTexture, SceneConfig, ShapeKind,
+    VectorObject, WallColumn, WallDoor, WallPinHole, WallWindow, WindowFrameStyle, WindowShape,
 };
 use crate::theme::UiTheme;
 
@@ -265,7 +265,7 @@ impl Canvas2DState {
             .interact_pointer_pos()
             .or_else(|| ui.input(|i| i.pointer.hover_pos()));
         let world_raw = pointer_pos.map(|p| self.screen_to_grid(p, rect));
-        let world_snapped = world_raw.map(|w| snap_point(w, scene.grid.snap_increment));
+        let world_snapped = world_raw.map(|w| snap_point_for_grid(w, &scene.grid));
 
         // Handle tool interactions
         if let (Some(p_screen), Some(w_raw), Some(w_snap)) =
@@ -613,7 +613,7 @@ impl Canvas2DState {
 
         if response.dragged_by(egui::PointerButton::Primary) {
             let snap = scene.grid.snap_increment;
-            let snapped_w = snap_point(w_raw, snap);
+            let snapped_w = snap_point_for_grid(w_raw, &scene.grid);
             if let Some(op) = &mut self.drag_op {
                 match op {
                     DragOperation::MoveObjects {
@@ -622,7 +622,7 @@ impl Canvas2DState {
                         last_applied_delta,
                         undo_pushed,
                     } => {
-                        let total_delta = snap_point(w_raw - *start_world, snap);
+                        let total_delta = snap_delta_for_grid(w_raw - *start_world, &scene.grid);
                         let step = total_delta - *last_applied_delta;
                         if step.length_squared() > 1e-6 {
                             if !*undo_pushed {
@@ -1324,7 +1324,7 @@ impl Canvas2DState {
         undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
     ) -> Canvas2DAction {
         if response.drag_started_by(egui::PointerButton::Primary) {
-            let start = snap_point(w_raw, scene.grid.snap_increment);
+            let start = snap_point_for_grid(w_raw, &scene.grid);
             self.draft = ActiveDraft::Freehand {
                 points: vec![start],
             };
@@ -1348,10 +1348,9 @@ impl Canvas2DState {
                                 simp.pop();
                             }
                         } else {
-                            let inc = scene.grid.snap_increment;
-                            simp[0] = snap_point(simp[0], inc);
+                            simp[0] = snap_point_for_grid(simp[0], &scene.grid);
                             let last = simp.len() - 1;
-                            simp[last] = snap_point(simp[last], inc);
+                            simp[last] = snap_point_for_grid(simp[last], &scene.grid);
                         }
                         if (closed && simp.len() >= 3) || (!closed && simp.len() >= 2) {
                             undo_snapshot_cb(scene);
@@ -1452,7 +1451,7 @@ impl Canvas2DState {
         w_raw: Vec2,
         is_stairs: bool,
         facing_quadrant: u8,
-        snap_increment: f32,
+        grid: &GridConfig,
         stairs_length: f32,
         stairs_width: f32,
     ) -> ([f32; 2], [f32; 2], f32) {
@@ -1468,8 +1467,12 @@ impl Canvas2DState {
         } else {
             Vec2::new(uh * 0.5, uw * 0.5)
         };
-        let corner = snap_point(w_raw - eff_half, snap_increment);
-        let center = corner + eff_half;
+        let center = if grid.is_hex() {
+            snap_point_for_grid(w_raw, grid)
+        } else {
+            let corner = snap_point(w_raw - eff_half, grid.snap_increment);
+            corner + eff_half
+        };
         (
             [center.x - uw * 0.5, center.y - uh * 0.5],
             [center.x + uw * 0.5, center.y + uh * 0.5],
@@ -1494,7 +1497,7 @@ impl Canvas2DState {
             undo_snapshot_cb(scene);
             let n = scene.objects.len() + 1;
             if is_stairs && params.stairs_spiral {
-                let center = snap_point(w_raw, scene.grid.snap_increment);
+                let center = snap_point_for_grid(w_raw, &scene.grid);
                 let r = params.spiral_radius.clamp(0.5, 8.0);
                 let id = scene.add_object(
                     format!("Spiral Stairs {n}"),
@@ -1524,7 +1527,7 @@ impl Canvas2DState {
                 w_raw,
                 is_stairs,
                 params.facing_quadrant,
-                scene.grid.snap_increment,
+                &scene.grid,
                 params.stairs_length,
                 params.stairs_width,
             );
@@ -1641,14 +1644,27 @@ impl Canvas2DState {
             } = &mut self.draft
             {
                 let d = w_raw - *center;
-                *radius = snap_scalar(d.length(), inc).max(inc);
-                if d.length_squared() > 1e-4 {
-                    let raw_ang = d.y.atan2(d.x);
-                    *rotation_rad = if scene.grid.snap_increment > 0.0 {
-                        snap_polygon_angle(raw_ang, *sides)
+                if scene.grid.is_hex() && *sides == 6 && scene.grid.snap_increment > 0.0 {
+                    let d_snap = w_snap - *center;
+                    if d_snap.length() >= 0.15 {
+                        *radius = d_snap.length();
+                        *rotation_rad = snap_polygon_angle(d_snap.y.atan2(d_snap.x), *sides);
                     } else {
-                        raw_ang
-                    };
+                        *radius = snap_scalar(d.length(), inc).max(inc);
+                        if d.length_squared() > 1e-4 {
+                            *rotation_rad = snap_polygon_angle(d.y.atan2(d.x), *sides);
+                        }
+                    }
+                } else {
+                    *radius = snap_scalar(d.length(), inc).max(inc);
+                    if d.length_squared() > 1e-4 {
+                        let raw_ang = d.y.atan2(d.x);
+                        *rotation_rad = if scene.grid.snap_increment > 0.0 {
+                            snap_polygon_angle(raw_ang, *sides)
+                        } else {
+                            raw_ang
+                        };
+                    }
                 }
             }
         } else if response.drag_stopped() {
@@ -2074,7 +2090,7 @@ impl Canvas2DState {
                     }
                 }
                 if !snapped_vtx {
-                    probe = snap_point(w_raw, scene.grid.snap_increment);
+                    probe = snap_point_for_grid(w_raw, &scene.grid);
                 }
             }
             if let Some((t, pos, _, proj_dist)) =
@@ -2251,42 +2267,88 @@ impl Canvas2DState {
         let major_stroke = Stroke::new(1.0_f32, pal.grid_major);
         let border_stroke = Stroke::new(1.8_f32, pal.grid_border);
 
-        if self.px_per_sq >= 28.0 {
-            let sub_x_max = (gw * 4.0 - 1e-3).floor().max(0.0) as i32;
-            for ix in 1..=sub_x_max {
-                if ix % 4 == 0 {
-                    continue;
+        match scene.grid.grid_type {
+            GridType::Square => {
+                if self.px_per_sq >= 28.0 {
+                    let sub_x_max = (gw * 4.0 - 1e-3).floor().max(0.0) as i32;
+                    for ix in 1..=sub_x_max {
+                        if ix % 4 == 0 {
+                            continue;
+                        }
+                        let x = ix as f32 * 0.25;
+                        let a = self.grid_to_screen(Vec2::new(x, 0.0), rect);
+                        let b = self.grid_to_screen(Vec2::new(x, gh), rect);
+                        painter.line_segment([a, b], minor_stroke);
+                    }
+                    let sub_y_max = (gh * 4.0 - 1e-3).floor().max(0.0) as i32;
+                    for iy in 1..=sub_y_max {
+                        if iy % 4 == 0 {
+                            continue;
+                        }
+                        let y = iy as f32 * 0.25;
+                        let a = self.grid_to_screen(Vec2::new(0.0, y), rect);
+                        let b = self.grid_to_screen(Vec2::new(gw, y), rect);
+                        painter.line_segment([a, b], minor_stroke);
+                    }
                 }
-                let x = ix as f32 * 0.25;
-                let a = self.grid_to_screen(Vec2::new(x, 0.0), rect);
-                let b = self.grid_to_screen(Vec2::new(x, gh), rect);
-                painter.line_segment([a, b], minor_stroke);
-            }
-            let sub_y_max = (gh * 4.0 - 1e-3).floor().max(0.0) as i32;
-            for iy in 1..=sub_y_max {
-                if iy % 4 == 0 {
-                    continue;
-                }
-                let y = iy as f32 * 0.25;
-                let a = self.grid_to_screen(Vec2::new(0.0, y), rect);
-                let b = self.grid_to_screen(Vec2::new(gw, y), rect);
-                painter.line_segment([a, b], minor_stroke);
-            }
-        }
 
-        let maj_x_max = (gw - 1e-3).floor().max(0.0) as i32;
-        for ix in 1..=maj_x_max {
-            let x = ix as f32;
-            let a = self.grid_to_screen(Vec2::new(x, 0.0), rect);
-            let b = self.grid_to_screen(Vec2::new(x, gh), rect);
-            painter.line_segment([a, b], major_stroke);
-        }
-        let maj_y_max = (gh - 1e-3).floor().max(0.0) as i32;
-        for iy in 1..=maj_y_max {
-            let y = iy as f32;
-            let a = self.grid_to_screen(Vec2::new(0.0, y), rect);
-            let b = self.grid_to_screen(Vec2::new(gw, y), rect);
-            painter.line_segment([a, b], major_stroke);
+                let maj_x_max = (gw - 1e-3).floor().max(0.0) as i32;
+                for ix in 1..=maj_x_max {
+                    let x = ix as f32;
+                    let a = self.grid_to_screen(Vec2::new(x, 0.0), rect);
+                    let b = self.grid_to_screen(Vec2::new(x, gh), rect);
+                    painter.line_segment([a, b], major_stroke);
+                }
+                let maj_y_max = (gh - 1e-3).floor().max(0.0) as i32;
+                for iy in 1..=maj_y_max {
+                    let y = iy as f32;
+                    let a = self.grid_to_screen(Vec2::new(0.0, y), rect);
+                    let b = self.grid_to_screen(Vec2::new(gw, y), rect);
+                    painter.line_segment([a, b], major_stroke);
+                }
+            }
+            GridType::HexPointyTop | GridType::HexFlatTop => {
+                let vis_bl = self.screen_to_grid(Pos2::new(rect.left(), rect.bottom()), rect);
+                let vis_tr = self.screen_to_grid(Pos2::new(rect.right(), rect.top()), rect);
+                let cmin_x = vis_bl.x.max(0.0);
+                let cmin_y = vis_bl.y.max(0.0);
+                let cmax_x = vis_tr.x.min(gw);
+                let cmax_y = vis_tr.y.min(gh);
+                if cmax_x > cmin_x && cmax_y > cmin_y {
+                    if self.px_per_sq >= 28.0 {
+                        for c in build_hex_grid_centers(
+                            cmin_x,
+                            cmin_y,
+                            cmax_x,
+                            cmax_y,
+                            1.0,
+                            scene.grid.grid_type,
+                        ) {
+                            let sc = self.grid_to_screen(c, rect);
+                            painter.line_segment(
+                                [sc + EguiVec2::new(-3.0, 0.0), sc + EguiVec2::new(3.0, 0.0)],
+                                minor_stroke,
+                            );
+                            painter.line_segment(
+                                [sc + EguiVec2::new(0.0, -3.0), sc + EguiVec2::new(0.0, 3.0)],
+                                minor_stroke,
+                            );
+                        }
+                    }
+                    for (a, b) in build_hex_grid_segments(
+                        cmin_x,
+                        cmin_y,
+                        cmax_x,
+                        cmax_y,
+                        1.0,
+                        scene.grid.grid_type,
+                    ) {
+                        let sa = self.grid_to_screen(a, rect);
+                        let sb = self.grid_to_screen(b, rect);
+                        painter.line_segment([sa, sb], major_stroke);
+                    }
+                }
+            }
         }
 
         painter.rect_stroke(board_rect, 0.0, border_stroke);
@@ -3712,7 +3774,7 @@ impl Canvas2DState {
             if let Some(w_raw) = world_raw {
                 let is_stairs = tool == DrawTool::Stairs;
                 if is_stairs && connector_params.stairs_spiral {
-                    let c = snap_point(w_raw, scene.grid.snap_increment);
+                    let c = snap_point_for_grid(w_raw, &scene.grid);
                     let r = connector_params.spiral_radius.clamp(0.5, 8.0);
                     let start_deg = ((connector_params.facing_quadrant % 4) as f32 * 90.0) % 360.0;
                     self.draw_spiral_stairs_2d(
@@ -3742,7 +3804,7 @@ impl Canvas2DState {
                         w_raw,
                         is_stairs,
                         connector_params.facing_quadrant,
-                        scene.grid.snap_increment,
+                        &scene.grid,
                         connector_params.stairs_length,
                         connector_params.stairs_width,
                     );

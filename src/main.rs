@@ -19,7 +19,7 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1340.0, 840.0])
             .with_min_inner_size([880.0, 580.0])
-            .with_title("DungeonWalls v1.1 — 3D Tabletop Dungeon Wall Generator")
+            .with_title("DungeonWalls v1.2 — 3D Tabletop Dungeon Wall Generator")
             .with_icon(std::sync::Arc::new(icon::create_window_icon())),
         depth_buffer: 24,
         ..Default::default()

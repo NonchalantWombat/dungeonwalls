@@ -227,7 +227,7 @@ impl DungeonWallsApp {
             export_include_layout_config: true,
             export_stl_format: StlFormat::Binary,
             status_message:
-                "DungeonWalls v1.1 ready — draw in 2D Blueprint or switch to 3D Model to inspect & export."
+                "DungeonWalls v1.2 ready — draw in 2D Blueprint or switch to 3D Model to inspect & export."
                     .into(),
             gl_renderer: Arc::new(Mutex::new(gl_renderer)),
             async_inbox: Arc::new(Mutex::new(Vec::new())),
@@ -917,7 +917,7 @@ impl DungeonWallsApp {
         let stem = "dungeonwalls_scene";
         let default_name = format!("{stem}.stl");
         let bytes = match format {
-            StlFormat::Binary => to_binary_stl(&export_mesh, "DungeonWalls v1.1 Scene (mm)"),
+            StlFormat::Binary => to_binary_stl(&export_mesh, "DungeonWalls v1.2 Scene (mm)"),
             StlFormat::Ascii => to_ascii_stl(&export_mesh, stem).into_bytes(),
         };
         let inbox = self.async_inbox.clone();

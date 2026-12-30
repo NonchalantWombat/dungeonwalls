@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 
 use crate::canvas_2d::{
-    Canvas2DAction, Canvas2DState, ColumnToolParams, ConnectorToolParams, PinHoleToolParams,
-    WindowToolParams,
+    Canvas2DAction, Canvas2DState, CanvasTouchOptions, ColumnToolParams, ConnectorToolParams,
+    PinHoleToolParams, WindowToolParams,
 };
 use crate::export_zip::{build_scene_zip, sanitize_filename, StlFormat};
 use crate::geometry_2d::{
@@ -16,14 +16,14 @@ use crate::heightmap::{Heightmap, ReferenceImageData};
 use crate::icon::draw_dungeonwalls_icon;
 use crate::mesh_gen::{
     build_floor_mesh, build_scene_mesh, build_scene_mesh_with_options, build_single_object_mesh,
-    MeshBuildOptions, WallMesh, DEFAULT_PREVIEW_VERTEX_BUDGET,
+    MeshBuildOptions, WallMesh, DEFAULT_PREVIEW_VERTEX_BUDGET, MOBILE_PREVIEW_VERTEX_BUDGET,
 };
 use crate::model::{
     BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DetailTextureMode,
     DoorFrameStyle, DoorSettingsOverride, DrawTool, FillMode, FloorConfig, FloorTexture, GridType,
-    GrimeOverride, LadderConfig, PolyRoofStyle, PolygonToolMode, PresetTexture, RailingMaterial,
-    RectRoofStyle, RocksConfig, RoofConfig, RoofTexture, SceneConfig, ShapeKind, StairsConfig,
-    SurfaceReliefOverride, TopParamsOverride, TopStyle, ViewMode, WindowFrameStyle,
+    GrimeOverride, LadderConfig, LayoutMode, PolyRoofStyle, PolygonToolMode, PresetTexture,
+    RailingMaterial, RectRoofStyle, RocksConfig, RoofConfig, RoofTexture, SceneConfig, ShapeKind,
+    StairsConfig, SurfaceReliefOverride, TopParamsOverride, TopStyle, ViewMode, WindowFrameStyle,
     WindowSettingsOverride, WindowShape, MM_PER_INCH,
 };
 use crate::stl::{to_ascii_stl, to_binary_stl};
@@ -41,6 +41,16 @@ enum AsyncEvent {
 enum MergeKind {
     EnclosedShapes,
     OpenLines,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum MobileDrawer {
+    #[default]
+    None,
+    Tools,
+    Settings,
+    Objects,
+    FileExport,
 }
 
 pub struct DungeonWallsApp {
@@ -100,6 +110,13 @@ pub struct DungeonWallsApp {
     show_export_zip_window: bool,
     ui_theme: UiTheme,
     applied_ui_theme: Option<UiTheme>,
+    is_compact_layout: bool,
+    applied_compact_style: Option<bool>,
+    mobile_view_initialized: bool,
+    mobile_drawer: MobileDrawer,
+    touch_multi_select: bool,
+    touch_erase_mode: bool,
+    viewport_3d_mt_cooldown: u8,
     export_selected_ids: HashSet<u64>,
     export_include_combined: bool,
     export_include_per_floor: bool,
@@ -196,6 +213,13 @@ impl DungeonWallsApp {
             show_export_zip_window: false,
             ui_theme,
             applied_ui_theme: None,
+            is_compact_layout: false,
+            applied_compact_style: None,
+            mobile_view_initialized: false,
+            mobile_drawer: MobileDrawer::None,
+            touch_multi_select: false,
+            touch_erase_mode: false,
+            viewport_3d_mt_cooldown: 0,
             export_selected_ids,
             export_include_combined: true,
             export_include_per_floor: true,
@@ -732,11 +756,16 @@ impl DungeonWallsApp {
     }
 
     fn preview_mesh_options(&self) -> MeshBuildOptions {
+        let budget = if self.is_compact_layout {
+            MOBILE_PREVIEW_VERTEX_BUDGET
+        } else {
+            DEFAULT_PREVIEW_VERTEX_BUDGET
+        };
         MeshBuildOptions {
             geometry_only: self.geometry_only_preview,
             respect_floor_visibility: true,
             preview_vertex_budget: if self.auto_preview_lod {
-                Some(DEFAULT_PREVIEW_VERTEX_BUDGET)
+                Some(budget)
             } else {
                 None
             },
@@ -1119,6 +1148,7 @@ impl DungeonWallsApp {
     }
 
     fn show_2d_pane(&mut self, ui: &mut egui::Ui) {
+        let pane_rect = ui.available_rect_before_wrap();
         let mut pending_undo: Option<SceneConfig> = None;
         let mut sel = std::mem::take(&mut self.selected_ids);
         let ref_tex = match (&self.ref_image_tex, &self.ref_image_data) {
@@ -1157,6 +1187,11 @@ impl DungeonWallsApp {
                 stairs_length: self.stairs_length,
                 stairs_width: self.stairs_width,
             },
+            CanvasTouchOptions {
+                touch_friendly: self.is_compact_layout,
+                multi_select: self.touch_multi_select,
+                erase_mode: self.touch_erase_mode,
+            },
             self.ui_theme,
             &mut sel,
             ref_tex,
@@ -1191,6 +1226,9 @@ impl DungeonWallsApp {
                 }
             }
         }
+        if self.is_compact_layout && self.mobile_drawer == MobileDrawer::None {
+            self.show_floating_pane_zoom_controls(ui, pane_rect, true);
+        }
     }
 
     fn show_3d_pane(&mut self, ui: &mut egui::Ui) {
@@ -1198,13 +1236,30 @@ impl DungeonWallsApp {
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         let aspect = rect.width() / rect.height().max(1.0);
 
-        if response.dragged_by(egui::PointerButton::Primary) {
+        // Multi-touch 2-finger pan & pinch zoom
+        let mt = ui.input(|i| i.multi_touch());
+        if let Some(mt) = mt {
+            if response.hovered() || response.dragged() || rect.contains(mt.start_pos) {
+                self.camera.pan(mt.translation_delta.x, mt.translation_delta.y);
+                if (mt.zoom_delta - 1.0).abs() > 1e-4 {
+                    self.camera.distance =
+                        (self.camera.distance / mt.zoom_delta).clamp(30.0, 6500.0);
+                }
+                self.viewport_3d_mt_cooldown = 4;
+            }
+        } else if self.viewport_3d_mt_cooldown > 0 {
+            self.viewport_3d_mt_cooldown -= 1;
+        }
+
+        let single_touch_ok = mt.is_none() && self.viewport_3d_mt_cooldown == 0;
+        if single_touch_ok && response.dragged_by(egui::PointerButton::Primary) {
             let delta = response.drag_delta();
             self.camera.yaw -= delta.x * 0.009;
             self.camera.pitch = (self.camera.pitch + delta.y * 0.009).clamp(0.05, 1.54);
         }
-        if response.dragged_by(egui::PointerButton::Secondary)
-            || response.dragged_by(egui::PointerButton::Middle)
+        if single_touch_ok
+            && (response.dragged_by(egui::PointerButton::Secondary)
+                || response.dragged_by(egui::PointerButton::Middle))
         {
             let delta = response.drag_delta();
             self.camera.pan(delta.x, delta.y);
@@ -1220,20 +1275,21 @@ impl DungeonWallsApp {
         let active_floor_z = self.scene.floor_base_z_mm(active_floor);
         let lower_opacity = self.scene.floors.lower_floor_opacity;
 
-        if response.double_clicked() {
+        if single_touch_ok && response.double_clicked() {
             self.camera = OrbitCamera::for_grid(
                 self.scene.grid.width_mm(),
                 self.scene.grid.height_mm(),
                 self.scene.wall.height_mm,
             );
             self.camera.target.z = active_floor_z + self.scene.wall.height_mm * 0.35;
-        } else if response.clicked_by(egui::PointerButton::Primary) {
+        } else if single_touch_ok && response.clicked_by(egui::PointerButton::Primary) {
             if let Some(pos) = response.interact_pointer_pos() {
                 let ndc_x = ((pos.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0;
                 let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height().max(1.0)) * 2.0;
                 let (ray_origin, ray_dir) = self.camera.ndc_ray(ndc_x, ndc_y, aspect);
                 let hit_id = pick_object_id(&self.mesh, ray_origin, ray_dir);
-                let multi = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
+                let multi = self.touch_multi_select
+                    || ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
                 if let Some(id) = hit_id.filter(|id| {
                     self.scene
                         .objects
@@ -1333,6 +1389,883 @@ impl DungeonWallsApp {
             )),
         };
         ui.painter().add(callback);
+        if self.is_compact_layout && self.mobile_drawer == MobileDrawer::None {
+            self.show_floating_pane_zoom_controls(ui, rect, false);
+        }
+    }
+
+    fn show_floating_pane_zoom_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        pane_rect: egui::Rect,
+        is_2d: bool,
+    ) {
+        let pal = self.ui_theme.palette();
+        let btn_size = egui::vec2(32.0, 28.0);
+        let pad = 8.0_f32;
+        let overlay_w = btn_size.x * 3.0 + 18.0;
+        let overlay_h = btn_size.y + 8.0;
+        let origin = egui::Pos2::new(
+            (pane_rect.right() - overlay_w - pad).max(pane_rect.left() + 4.0),
+            (pane_rect.bottom() - overlay_h - pad).max(pane_rect.top() + 4.0),
+        );
+        let area_id = ui.id().with(if is_2d { "mob_zoom_2d" } else { "mob_zoom_3d" });
+        egui::Area::new(area_id)
+            .fixed_pos(origin)
+            .order(egui::Order::Middle)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::none()
+                    .fill(pal.list_bg.gamma_multiply(0.90))
+                    .stroke(egui::Stroke::new(1.0_f32, pal.list_stroke))
+                    .rounding(egui::Rounding::same(6.0))
+                    .inner_margin(egui::Margin::same(4.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if ui.add_sized(btn_size, egui::Button::new("−")).clicked() {
+                                if is_2d {
+                                    self.canvas_2d.zoom_by(0.8);
+                                } else {
+                                    self.camera.distance =
+                                        (self.camera.distance * 1.25).clamp(30.0, 6500.0);
+                                }
+                            }
+                            if ui.add_sized(btn_size, egui::Button::new("+")).clicked() {
+                                if is_2d {
+                                    self.canvas_2d.zoom_by(1.25);
+                                } else {
+                                    self.camera.distance =
+                                        (self.camera.distance * 0.8).clamp(30.0, 6500.0);
+                                }
+                            }
+                            if ui.add_sized(btn_size, egui::Button::new("Fit")).clicked() {
+                                if is_2d {
+                                    self.canvas_2d.initialized_fit = false;
+                                } else {
+                                    let active_f = self.scene.effective_active_floor();
+                                    self.camera = OrbitCamera::for_grid(
+                                        self.scene.grid.width_mm(),
+                                        self.scene.grid.height_mm(),
+                                        self.scene.wall.height_mm,
+                                    );
+                                    self.camera.target.z = self.scene.floor_base_z_mm(active_f)
+                                        + self.scene.wall.height_mm * 0.35;
+                                }
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn tool_has_params(tool: DrawTool) -> bool {
+        matches!(
+            tool,
+            DrawTool::Polygon
+                | DrawTool::Door
+                | DrawTool::Window
+                | DrawTool::Column
+                | DrawTool::PinHole
+                | DrawTool::Stairs
+                | DrawTool::Ladder
+        )
+    }
+
+    fn show_active_tool_params(&mut self, ui: &mut egui::Ui) {
+        if self.active_tool == DrawTool::Polygon {
+            ui.separator();
+            let is_free = matches!(self.polygon_mode, PolygonToolMode::FreeClick);
+            if ui.selectable_label(is_free, "Free-Click").clicked() {
+                self.polygon_mode = PolygonToolMode::FreeClick;
+                self.canvas_2d.cancel_draft();
+            }
+            let sides = match self.polygon_mode {
+                PolygonToolMode::Regular { sides } => sides,
+                PolygonToolMode::FreeClick => 6,
+            };
+            if ui
+                .selectable_label(!is_free, "Regular")
+                .on_hover_text("Drag out a regular N-sided polygon")
+                .clicked()
+            {
+                self.polygon_mode = PolygonToolMode::Regular { sides };
+                self.canvas_2d.cancel_draft();
+            }
+            if let PolygonToolMode::Regular { sides: ref mut s } = self.polygon_mode {
+                ui.add(egui::DragValue::new(s).range(3..=12).suffix(" sides"));
+            }
+        }
+        if self.active_tool == DrawTool::Door {
+            ui.separator();
+            ui.label("Door Width:");
+            ui.add(
+                egui::DragValue::new(&mut self.door_width_squares)
+                    .range(0.25..=4.0)
+                    .speed(0.05)
+                    .suffix(" sq"),
+            );
+            ui.small(format!(
+                "({:.1} mm)",
+                self.door_width_squares * self.scene.grid.square_size_mm()
+            ));
+            ui.label("Height:");
+            ui.add(
+                egui::Slider::new(&mut self.door_height_pct, 20.0..=100.0)
+                    .step_by(1.0)
+                    .max_decimals(0)
+                    .suffix("%"),
+            )
+            .on_hover_text("Door opening height (% of wall height), locked to the floor");
+            ui.label("Frame:");
+            egui::ComboBox::from_id_salt("toolbar_door_frame")
+                .width(115.0)
+                .selected_text(self.scene.wall.door_frame_style.short_label())
+                .show_ui(ui, |ui| {
+                    for style in DoorFrameStyle::ALL {
+                        if ui
+                            .selectable_value(
+                                &mut self.scene.wall.door_frame_style,
+                                style,
+                                style.label(),
+                            )
+                            .changed()
+                        {
+                            self.dirty_mesh = true;
+                        }
+                    }
+                });
+            if self.scene.wall.door_frame_style != DoorFrameStyle::None
+                && ui
+                    .checkbox(&mut self.scene.wall.door_frame_lintel, "Beam / Arch")
+                    .on_hover_text("Add an overhead beam, stone arch, or lintel spanning the doorway")
+                    .changed()
+            {
+                self.dirty_mesh = true;
+            }
+            ui.checkbox(&mut self.scene.grid.midpoint_snap, "Midpoint Snap").on_hover_text(
+                "Snap doors to the exact center of straight wall segments (overrides grid snap)",
+            );
+        }
+        if self.active_tool == DrawTool::Window {
+            ui.separator();
+            ui.label("Width:");
+            ui.add(
+                egui::DragValue::new(&mut self.window_width_squares)
+                    .range(0.25..=4.0)
+                    .speed(0.05)
+                    .suffix(" sq"),
+            );
+            ui.label("Height:");
+            ui.add(
+                egui::Slider::new(&mut self.window_height_pct, 20.0..=100.0)
+                    .step_by(1.0)
+                    .max_decimals(0)
+                    .suffix("%"),
+            )
+            .on_hover_text(
+                "Scales window height (20–100% of available vertical space), centered at the vertical midpoint of the face",
+            );
+            ui.label("Frame:");
+            egui::ComboBox::from_id_salt("toolbar_window_frame")
+                .width(115.0)
+                .selected_text(self.scene.wall.window_frame_style.short_label())
+                .show_ui(ui, |ui| {
+                    for style in WindowFrameStyle::ALL {
+                        if ui
+                            .selectable_value(
+                                &mut self.scene.wall.window_frame_style,
+                                style,
+                                style.label(),
+                            )
+                            .changed()
+                        {
+                            self.dirty_mesh = true;
+                        }
+                    }
+                });
+            ui.label("Shape:");
+            egui::ComboBox::from_id_salt("toolbar_window_shape")
+                .width(105.0)
+                .selected_text(self.scene.wall.window_shape.short_label())
+                .show_ui(ui, |ui| {
+                    for shape in WindowShape::ALL {
+                        if ui
+                            .selectable_value(&mut self.scene.wall.window_shape, shape, shape.label())
+                            .changed()
+                        {
+                            self.dirty_mesh = true;
+                        }
+                    }
+                });
+            ui.checkbox(&mut self.scene.grid.midpoint_snap, "Midpoint Snap").on_hover_text(
+                "Snap windows to the exact center of straight wall segments (overrides grid snap)",
+            );
+        }
+        if self.active_tool == DrawTool::Column {
+            ui.separator();
+            ui.label("Shape:");
+            egui::ComboBox::from_id_salt("toolbar_column_shape")
+                .width(85.0)
+                .selected_text(self.column_shape.label())
+                .show_ui(ui, |ui| {
+                    for shape in ColumnShape::ALL {
+                        ui.selectable_value(&mut self.column_shape, shape, shape.label());
+                    }
+                });
+            ui.label("Material:");
+            egui::ComboBox::from_id_salt("toolbar_column_material")
+                .width(72.0)
+                .selected_text(self.column_material.label())
+                .show_ui(ui, |ui| {
+                    for mat in ColumnMaterial::ALL {
+                        ui.selectable_value(&mut self.column_material, mat, mat.label());
+                    }
+                });
+            ui.label("Size:");
+            ui.add(
+                egui::DragValue::new(&mut self.column_size_mm)
+                    .range(4.0..=35.0)
+                    .speed(0.5)
+                    .suffix(" mm"),
+            );
+        }
+        if self.active_tool == DrawTool::PinHole {
+            ui.separator();
+            ui.label("Dia:");
+            ui.add(
+                egui::DragValue::new(&mut self.pin_hole_diameter_mm)
+                    .range(1.0..=8.0)
+                    .speed(0.1)
+                    .fixed_decimals(1)
+                    .suffix(" mm"),
+            )
+            .on_hover_text("Pin hole diameter (2.5 mm fits 1.75 mm filament dowels)");
+            ui.label("Depth:");
+            ui.add(
+                egui::DragValue::new(&mut self.pin_hole_depth_mm)
+                    .range(1.0..=15.0)
+                    .speed(0.2)
+                    .fixed_decimals(1)
+                    .suffix(" mm"),
+            )
+            .on_hover_text("Blind hole depth into top wall and matching underside above");
+        }
+        if self.active_tool == DrawTool::Stairs || self.active_tool == DrawTool::Ladder {
+            ui.separator();
+            let is_stairs = self.active_tool == DrawTool::Stairs;
+            if is_stairs {
+                ui.selectable_value(&mut self.stairs_spiral_mode, false, "Straight");
+                ui.selectable_value(&mut self.stairs_spiral_mode, true, "Spiral");
+            }
+            if is_stairs && self.stairs_spiral_mode {
+                ui.label("R:");
+                ui.add(
+                    egui::DragValue::new(&mut self.spiral_stairs_radius)
+                        .range(0.5..=8.0)
+                        .speed(0.05)
+                        .fixed_decimals(2)
+                        .suffix("\""),
+                );
+                if self.spiral_stairs_width > self.spiral_stairs_radius {
+                    self.spiral_stairs_width = self.spiral_stairs_radius;
+                }
+                ui.label("W:");
+                ui.add(
+                    egui::DragValue::new(&mut self.spiral_stairs_width)
+                        .range(0.25..=self.spiral_stairs_radius)
+                        .speed(0.05)
+                        .fixed_decimals(2)
+                        .suffix("\""),
+                );
+                ui.label("Sweep:");
+                ui.add(
+                    egui::DragValue::new(&mut self.spiral_stairs_sweep_deg)
+                        .range(45.0..=360.0)
+                        .speed(1.0)
+                        .fixed_decimals(0)
+                        .suffix("°"),
+                );
+                ui.checkbox(&mut self.spiral_stairs_clockwise, "CW");
+            } else {
+                if is_stairs {
+                    ui.label("L:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.stairs_length)
+                            .range(0.5..=20.0)
+                            .speed(0.05)
+                            .fixed_decimals(2)
+                            .suffix(" sq"),
+                    );
+                    ui.label("W:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.stairs_width)
+                            .range(0.25..=12.0)
+                            .speed(0.05)
+                            .fixed_decimals(2)
+                            .suffix(" sq"),
+                    );
+                }
+                let dir_lbl = match self.connector_facing_quadrant % 4 {
+                    0 => "East",
+                    1 => "North",
+                    2 => "West",
+                    _ => "South",
+                };
+                ui.label(format!("Facing: {dir_lbl}"));
+            }
+            if ui
+                .button("Rotate 90°")
+                .on_hover_text("Rotate placement direction 90° (or right-click canvas)")
+                .clicked()
+            {
+                self.connector_facing_quadrant = (self.connector_facing_quadrant + 1) % 4;
+            }
+            ui.label("Material:");
+            let mat_ref = if is_stairs {
+                &mut self.stairs_material
+            } else {
+                &mut self.ladder_material
+            };
+            egui::ComboBox::from_id_salt("toolbar_connector_mat")
+                .width(72.0)
+                .selected_text(mat_ref.label())
+                .show_ui(ui, |ui| {
+                    for mat in ConnectorMaterial::ALL {
+                        ui.selectable_value(mat_ref, mat, mat.label());
+                    }
+                });
+        }
+    }
+
+    fn show_external_links(&self, ui: &mut egui::Ui, ctx: &egui::Context, compact: bool) {
+        let h = if compact { 30.0 } else { 32.0 };
+        let tip_btn = egui::Button::new(
+            egui::RichText::new("Open to Tips ☕")
+                .color(egui::Color32::BLACK)
+                .strong()
+                .size(if compact { 12.5 } else { 14.0 }),
+        )
+        .fill(egui::Color32::from_rgb(0xFF, 0xDD, 0x00))
+        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::BLACK))
+        .rounding(egui::Rounding::same(6.0))
+        .min_size(egui::vec2(if compact { 112.0 } else { 130.0 }, h));
+        if ui
+            .add(tip_btn)
+            .on_hover_text("Support DungeonWalls on Buy Me a Coffee")
+            .clicked()
+        {
+            ctx.open_url(egui::OpenUrl::new_tab(
+                "https://www.buymeacoffee.com/NonchalantWombat",
+            ));
+        }
+
+        let gh_btn = egui::Button::new(
+            egui::RichText::new("GitHub")
+                .color(egui::Color32::WHITE)
+                .strong()
+                .size(if compact { 12.5 } else { 14.0 }),
+        )
+        .fill(egui::Color32::from_rgb(0x24, 0x29, 0x2F))
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            egui::Color32::from_rgb(0x6E, 0x76, 0x81),
+        ))
+        .rounding(egui::Rounding::same(6.0))
+        .min_size(egui::vec2(if compact { 68.0 } else { 78.0 }, h));
+        if ui
+            .add(gh_btn)
+            .on_hover_text("View source & releases on GitHub (NonchalantWombat/dungeonwalls)")
+            .clicked()
+        {
+            ctx.open_url(egui::OpenUrl::new_tab(
+                "https://github.com/NonchalantWombat/dungeonwalls",
+            ));
+        }
+
+        let dice_btn = egui::Button::new(
+            egui::RichText::new("DiceCraft")
+                .color(egui::Color32::from_rgb(0xDC, 0xEC, 0xFF))
+                .strong()
+                .size(if compact { 12.5 } else { 14.0 }),
+        )
+        .fill(egui::Color32::from_rgb(0x24, 0x44, 0x76))
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            egui::Color32::from_rgb(0x5C, 0x9C, 0xE4),
+        ))
+        .rounding(egui::Rounding::same(6.0))
+        .min_size(egui::vec2(if compact { 80.0 } else { 92.0 }, h));
+        if ui
+            .add(dice_btn)
+            .on_hover_text("Design 3D-printable polyhedral dice at dicecraft.studio")
+            .clicked()
+        {
+            ctx.open_url(egui::OpenUrl::new_tab("https://dicecraft.studio"));
+        }
+    }
+
+    fn show_mobile_tools_drawer_contents(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Drawing Tools").strong());
+        egui::Grid::new("mobile_tools_grid")
+            .num_columns(2)
+            .spacing([6.0, 6.0])
+            .show(ui, |ui| {
+                for (i, tool) in DrawTool::ALL.iter().copied().enumerate() {
+                    let selected = self.active_tool == tool;
+                    if ui
+                        .add_sized(
+                            egui::vec2(120.0, 32.0),
+                            egui::SelectableLabel::new(selected, tool.label()),
+                        )
+                        .clicked()
+                    {
+                        if self.active_tool != tool {
+                            self.canvas_2d.cancel_draft();
+                            self.active_tool = tool;
+                            self.touch_erase_mode = false;
+                            if !self.view_mode.shows_2d() {
+                                self.view_mode = ViewMode::View2D;
+                            }
+                        }
+                        if !Self::tool_has_params(tool) {
+                            self.mobile_drawer = MobileDrawer::None;
+                        }
+                    }
+                    if i % 2 == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+
+        if self.active_tool == DrawTool::Select {
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.touch_multi_select, "Multi-Select Mode")
+                .on_hover_text("Tap multiple objects to select for Merge / Union / Subtract / Intersect");
+        } else if matches!(
+            self.active_tool,
+            DrawTool::Door | DrawTool::Window | DrawTool::Column | DrawTool::PinHole
+        ) {
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.touch_erase_mode, "Tap to Erase Existing")
+                .on_hover_text("When ON, tapping an existing door/window/column/pin hole removes it");
+        }
+
+        if Self::tool_has_params(self.active_tool) {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!("{} Options", self.active_tool.label())).strong(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                self.show_active_tool_params(ui);
+            });
+        }
+    }
+
+    fn show_mobile_file_export_contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.strong("File & Layout");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Save Layout").clicked() {
+                self.trigger_save_layout();
+                self.mobile_drawer = MobileDrawer::None;
+            }
+            if ui.button("Load Layout").clicked() {
+                self.trigger_load_layout();
+                self.mobile_drawer = MobileDrawer::None;
+            }
+            if ui.button("Import Battlemap…").clicked() {
+                self.trigger_open_reference_image();
+                self.mobile_drawer = MobileDrawer::None;
+            }
+            if ui.button("Demo").clicked() {
+                self.push_undo(self.scene.clone());
+                self.scene = SceneConfig::demo_scene();
+                let pal = self.ui_theme.palette();
+                self.scene.wall_color = pal.default_wall_color;
+                self.scene.top_color = pal.default_top_color;
+                self.sync_selection_and_export();
+                self.dirty_heightmap = true;
+                self.dirty_mesh = true;
+                self.grid_generation += 1;
+                self.canvas_2d.initialized_fit = false;
+                self.camera = OrbitCamera::for_grid(
+                    self.scene.grid.width_mm(),
+                    self.scene.grid.height_mm(),
+                    self.scene.wall.height_mm,
+                );
+                self.status_message = "Loaded D&D demo dungeon layout.".into();
+                self.mobile_drawer = MobileDrawer::None;
+            }
+            if ui.button("Clear").clicked() {
+                self.push_undo(self.scene.clone());
+                self.scene.objects.clear();
+                self.selected_ids.clear();
+                self.dirty_mesh = true;
+                self.status_message = "Cleared all objects.".into();
+                self.mobile_drawer = MobileDrawer::None;
+            }
+        });
+
+        ui.separator();
+        ui.strong("Export 3D Models");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Export STL (Binary)").clicked() {
+                self.trigger_export_stl(StlFormat::Binary);
+            }
+            if ui.button("Export STL (ASCII)").clicked() {
+                self.trigger_export_stl(StlFormat::Ascii);
+            }
+            if ui.button("Export Pieces (.zip)…").clicked() {
+                self.show_export_zip_window = true;
+                self.mobile_drawer = MobileDrawer::None;
+            }
+        });
+
+        ui.separator();
+        ui.strong("Preview Options");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Reset View").clicked() {
+                self.canvas_2d.initialized_fit = false;
+                self.camera = OrbitCamera::for_grid(
+                    self.scene.grid.width_mm(),
+                    self.scene.grid.height_mm(),
+                    self.scene.wall.height_mm,
+                );
+            }
+            ui.checkbox(&mut self.wireframe, "Wireframe");
+            if ui.checkbox(&mut self.geometry_only_preview, "No Textures (Fast)").changed() {
+                self.dirty_mesh = true;
+            }
+            if ui
+                .add_enabled(
+                    !self.geometry_only_preview,
+                    egui::Checkbox::new(&mut self.auto_preview_lod, "Auto LOD"),
+                )
+                .changed()
+            {
+                self.dirty_mesh = true;
+            }
+        });
+
+        if self.scene.floors.enabled {
+            ui.separator();
+            ui.strong("Building Floors");
+            let active_f = self.scene.effective_active_floor();
+            ui.horizontal_wrapped(|ui| {
+                for f in 0..self.scene.floors.count.max(1) {
+                    if ui
+                        .selectable_label(active_f == f, format!("F{}", f + 1))
+                        .clicked()
+                    {
+                        self.scene.floors.active_floor = f;
+                        if !self.scene.floors.is_floor_visible(f) {
+                            self.scene.floors.set_floor_visible(f, true);
+                            self.dirty_mesh = true;
+                        }
+                        self.grid_generation += 1;
+                        self.camera.target.z =
+                            self.scene.floor_base_z_mm(f) + self.scene.wall.height_mm * 0.35;
+                    }
+                }
+                if self.scene.floors.count < crate::model::MAX_FLOORS {
+                    if ui.small_button("+").clicked() {
+                        self.add_new_upper_floor(self.duplicate_on_new_floor);
+                    }
+                    if ui.small_button("+Copy").clicked() {
+                        self.add_new_upper_floor(true);
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Active Only").clicked() {
+                    self.scene.floors.show_only_floor(active_f);
+                    self.dirty_mesh = true;
+                    self.grid_generation += 1;
+                }
+                if ui.small_button("Show All").clicked() {
+                    self.scene.floors.show_all_floors();
+                    self.dirty_mesh = true;
+                    self.grid_generation += 1;
+                }
+            });
+        }
+
+        ui.separator();
+        ui.strong("Scene Info");
+        let gl_err = self
+            .gl_renderer
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|r| r.last_upload_error().map(str::to_string)));
+        if let Some(err) = gl_err {
+            ui.colored_label(egui::Color32::from_rgb(245, 110, 100), err);
+        } else {
+            ui.small(&self.status_message);
+        }
+        ui.small(format!(
+            "{:.1}\" × {:.1}\" ({:.0} × {:.0} mm) | {} objs | {} tris | {} verts",
+            self.scene.grid.width_in(),
+            self.scene.grid.height_in(),
+            self.scene.grid.width_mm(),
+            self.scene.grid.height_mm(),
+            self.scene.objects.len(),
+            self.mesh.triangle_count(),
+            self.mesh.vertices.len(),
+        ));
+        if let Some(lod) = self.mesh.preview_lod {
+            ui.colored_label(
+                egui::Color32::from_rgb(242, 186, 92),
+                format!(
+                    "Auto LOD {:.1}× ({:.2} mm preview step; exports keep {:.2} mm)",
+                    lod.scale_factor, lod.effective_step_mm, lod.base_step_mm
+                ),
+            );
+        }
+
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            self.show_external_links(ui, ctx, true);
+        });
+    }
+
+    fn show_mobile_drawer_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        layout: LayoutMode,
+        top_bottom: f32,
+        bottom_top: f32,
+    ) {
+        let screen = ctx.screen_rect();
+        let pal = self.ui_theme.palette();
+        let (title, pos, drawer_w, drawer_h) = if layout.landscape {
+            let w = (screen.width() * 0.45).clamp(260.0, 350.0).min(screen.width() - 12.0);
+            let h = (bottom_top - top_bottom - 10.0).max(160.0);
+            let (title, x) = match self.mobile_drawer {
+                MobileDrawer::Tools => ("Tools", screen.left() + 6.0),
+                MobileDrawer::Settings => ("Settings", screen.left() + 6.0),
+                MobileDrawer::Objects => ("Objects", screen.right() - w - 6.0),
+                MobileDrawer::FileExport => ("Menu & Export", screen.right() - w - 6.0),
+                MobileDrawer::None => return,
+            };
+            (title, egui::Pos2::new(x, top_bottom + 4.0), w, h)
+        } else {
+            let w = (screen.width() - 12.0).max(200.0);
+            let avail_h = (bottom_top - top_bottom - 10.0).max(180.0);
+            let h = (screen.height() * 0.56).clamp(220.0, avail_h);
+            let title = match self.mobile_drawer {
+                MobileDrawer::Tools => "Tools",
+                MobileDrawer::Settings => "Settings",
+                MobileDrawer::Objects => "Objects",
+                MobileDrawer::FileExport => "Menu & Export",
+                MobileDrawer::None => return,
+            };
+            (
+                title,
+                egui::Pos2::new(screen.left() + 6.0, bottom_top - h - 4.0),
+                w,
+                h,
+            )
+        };
+
+        let mut close_clicked = false;
+        egui::Area::new(egui::Id::new("mobile_overlay_drawer"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(ctx.style().visuals.panel_fill)
+                    .stroke(egui::Stroke::new(1.2_f32, pal.wall_outline_selected))
+                    .rounding(egui::Rounding::same(8.0))
+                    .inner_margin(egui::Margin::same(8.0))
+                    .show(ui, |ui| {
+                        ui.set_width((drawer_w - 16.0).max(180.0));
+                        ui.set_max_height((drawer_h - 16.0).max(120.0));
+                        ui.horizontal(|ui| {
+                            ui.strong(title);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("✕ Close").clicked() {
+                                        close_clicked = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.separator();
+                        let scroll_h = (drawer_h - 54.0).max(80.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("mobile_drawer_scroll", title))
+                            .max_height(scroll_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match self.mobile_drawer {
+                                MobileDrawer::Tools => self.show_mobile_tools_drawer_contents(ui),
+                                MobileDrawer::Settings => self.show_global_panel_contents(ui),
+                                MobileDrawer::Objects => self.show_object_panel_contents(ui),
+                                MobileDrawer::FileExport => {
+                                    self.show_mobile_file_export_contents(ui, ctx)
+                                }
+                                MobileDrawer::None => {}
+                            });
+                    });
+            });
+        if close_clicked {
+            self.mobile_drawer = MobileDrawer::None;
+        }
+    }
+
+    fn show_central_viewport(&mut self, ctx: &egui::Context, layout: LayoutMode) {
+        let stack_vertical = layout.compact && !layout.landscape;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(self.ui_theme.palette().canvas_backdrop))
+            .show(ctx, |ui| match self.view_mode {
+                ViewMode::View2D => self.show_2d_pane(ui),
+                ViewMode::View3D => self.show_3d_pane(ui),
+                ViewMode::Split if stack_vertical => {
+                    let total_rect = ui.available_rect_before_wrap();
+                    let sep_h = 8.0_f32;
+                    let usable_h = (total_rect.height() - sep_h).max(2.0);
+                    let min_pane = (usable_h * 0.2).min(100.0);
+                    let top_h = (usable_h * self.split_ratio)
+                        .clamp(min_pane, (usable_h - min_pane).max(min_pane));
+
+                    let top_rect = egui::Rect::from_min_max(
+                        total_rect.min,
+                        egui::Pos2::new(total_rect.right(), total_rect.top() + top_h),
+                    );
+                    let sep_rect = egui::Rect::from_min_max(
+                        egui::Pos2::new(total_rect.left(), top_rect.bottom()),
+                        egui::Pos2::new(total_rect.right(), top_rect.bottom() + sep_h),
+                    );
+                    let bot_rect = egui::Rect::from_min_max(
+                        egui::Pos2::new(total_rect.left(), sep_rect.bottom()),
+                        total_rect.max,
+                    );
+
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top_rect), |ui| {
+                        ui.set_clip_rect(top_rect);
+                        self.show_2d_pane(ui);
+                    });
+                    if self.dirty_mesh {
+                        self.rebuild_mesh_now();
+                    }
+                    let sep_resp = ui.interact(
+                        sep_rect,
+                        ui.id().with("view_mode_split_divider_v"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if sep_resp.hovered() || sep_resp.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    }
+                    if sep_resp.dragged() {
+                        self.split_ratio =
+                            ((top_h + sep_resp.drag_delta().y) / usable_h).clamp(0.2, 0.8);
+                    }
+                    if sep_resp.double_clicked() {
+                        self.split_ratio = 0.5;
+                    }
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bot_rect), |ui| {
+                        ui.set_clip_rect(bot_rect);
+                        self.show_3d_pane(ui);
+                    });
+
+                    let pal = self.ui_theme.palette();
+                    let painter = ui.painter();
+                    painter.rect_filled(sep_rect, 0.0, pal.list_bg);
+                    let grip_col = if sep_resp.hovered() || sep_resp.dragged() {
+                        pal.wall_outline_selected
+                    } else {
+                        pal.list_stroke
+                    };
+                    let grip_rect =
+                        egui::Rect::from_center_size(sep_rect.center(), egui::vec2(36.0, 2.5));
+                    painter.rect_filled(grip_rect, 1.0, grip_col);
+                    ui.advance_cursor_after_rect(total_rect);
+                }
+                ViewMode::Split => {
+                    let total_rect = ui.available_rect_before_wrap();
+                    let sep_w = 6.0_f32;
+                    let usable_w = (total_rect.width() - sep_w).max(2.0);
+                    let min_pane = (usable_w * 0.2).min(140.0);
+                    let left_w = (usable_w * self.split_ratio)
+                        .clamp(min_pane, (usable_w - min_pane).max(min_pane));
+
+                    let left_rect = egui::Rect::from_min_max(
+                        total_rect.min,
+                        egui::Pos2::new(total_rect.left() + left_w, total_rect.bottom()),
+                    );
+                    let sep_rect = egui::Rect::from_min_max(
+                        egui::Pos2::new(left_rect.right(), total_rect.top()),
+                        egui::Pos2::new(left_rect.right() + sep_w, total_rect.bottom()),
+                    );
+                    let right_rect = egui::Rect::from_min_max(
+                        egui::Pos2::new(sep_rect.right(), total_rect.top()),
+                        total_rect.max,
+                    );
+
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+                        ui.set_clip_rect(left_rect);
+                        self.show_2d_pane(ui);
+                    });
+
+                    if self.dirty_mesh {
+                        self.rebuild_mesh_now();
+                    }
+
+                    let sep_resp = ui.interact(
+                        sep_rect,
+                        ui.id().with("view_mode_split_divider"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if sep_resp.hovered() || sep_resp.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    if sep_resp.dragged() {
+                        self.split_ratio =
+                            ((left_w + sep_resp.drag_delta().x) / usable_w).clamp(0.2, 0.8);
+                    }
+                    if sep_resp.double_clicked() {
+                        self.split_ratio = 0.5;
+                    }
+
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                        ui.set_clip_rect(right_rect);
+                        self.show_3d_pane(ui);
+                    });
+
+                    let pal = self.ui_theme.palette();
+                    let painter = ui.painter();
+                    painter.rect_filled(sep_rect, 0.0, pal.list_bg);
+                    let grip_col = if sep_resp.hovered() || sep_resp.dragged() {
+                        pal.wall_outline_selected
+                    } else {
+                        pal.list_stroke
+                    };
+                    let grip_rect =
+                        egui::Rect::from_center_size(sep_rect.center(), egui::vec2(2.0, 32.0));
+                    painter.rect_filled(grip_rect, 1.0, grip_col);
+
+                    for (pane_rect, tag) in [(left_rect, "2D"), (right_rect, "3D")] {
+                        let badge_rect = egui::Rect::from_min_size(
+                            egui::Pos2::new(pane_rect.right() - 34.0, pane_rect.top() + 8.0),
+                            egui::vec2(26.0, 18.0),
+                        );
+                        painter.rect_filled(badge_rect, 4.0, pal.list_bg);
+                        painter.rect_stroke(
+                            badge_rect,
+                            4.0,
+                            egui::Stroke::new(1.0_f32, pal.list_stroke),
+                        );
+                        painter.text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            tag,
+                            egui::FontId::proportional(10.5),
+                            pal.axis_label,
+                        );
+                    }
+
+                    ui.advance_cursor_after_rect(total_rect);
+                }
+            });
     }
 }
 
@@ -1345,11 +2278,44 @@ impl eframe::App for DungeonWallsApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let screen = ctx.screen_rect();
+        let layout = LayoutMode::from_viewport(screen.width(), screen.height());
+        if self.is_compact_layout != layout.compact {
+            self.is_compact_layout = layout.compact;
+            if self.auto_preview_lod {
+                self.dirty_mesh = true;
+            }
+            if !layout.compact {
+                self.mobile_drawer = MobileDrawer::None;
+                self.touch_multi_select = false;
+                self.touch_erase_mode = false;
+            }
+        }
+        if layout.compact && !self.mobile_view_initialized {
+            self.view_mode = ViewMode::View2D;
+            self.mobile_view_initialized = true;
+        }
         if self.applied_ui_theme != Some(self.ui_theme) {
             ctx.set_visuals(self.ui_theme.build_egui_visuals());
             self.applied_ui_theme = Some(self.ui_theme);
+            self.applied_compact_style = None;
             self.grid_generation += 1;
         }
+        if self.applied_compact_style != Some(layout.compact) {
+            ctx.style_mut(|s| {
+                if layout.compact {
+                    s.spacing.interact_size.y = 28.0;
+                    s.spacing.item_spacing = egui::vec2(6.0, 5.0);
+                    s.spacing.slider_width = 130.0;
+                } else {
+                    s.spacing.interact_size.y = 18.0;
+                    s.spacing.item_spacing = egui::vec2(8.0, 3.0);
+                    s.spacing.slider_width = 100.0;
+                }
+            });
+            self.applied_compact_style = Some(layout.compact);
+        }
+
         self.poll_async_events();
         self.handle_shortcuts(ctx);
         self.rebuild_heightmap_if_needed(ctx);
@@ -1359,62 +2325,337 @@ impl eframe::App for DungeonWallsApp {
             self.rebuild_mesh_now();
         }
 
-        // Top toolbar (DiceCraft 2-row studio layout + top-right Tips / GitHub / DiceCraft links)
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                draw_dungeonwalls_icon(ui, 52.0, self.ui_theme);
-                ui.separator();
+        let mut top_bar_bottom = screen.top();
+        let mut bottom_bar_top = screen.bottom();
 
-                let mid_max_w = (ui.available_width() - 326.0).max(240.0);
-                ui.vertical(|ui| {
-                    ui.set_max_width(mid_max_w);
-                    // Row 1: View Mode Toggle (2D / 3D / Split) + 2D Vector Tools + Undo/Redo + Demo/Clear
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .selectable_label(
-                                self.view_mode.shows_2d(),
-                                egui::RichText::new("2D Blueprint").strong(),
-                            )
-                            .on_hover_text(
-                                "Toggle 2D Blueprint pane (leave both on for side-by-side split view)",
-                            )
-                            .clicked()
-                        {
-                            let next = self.view_mode.toggle_2d();
-                            if next != self.view_mode {
-                                self.view_mode = next;
-                                self.status_message = format!("View mode: {}.", next.label());
-                            }
+        if layout.compact {
+            // Compact Top Bar (single horizontal row for both landscape & portrait mobile)
+            let top_resp = egui::TopBottomPanel::top("mobile_top_bar").show(ctx, |ui| {
+                ui.add_space(1.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .selectable_label(self.view_mode == ViewMode::View2D, "2D")
+                        .clicked()
+                    {
+                        self.view_mode = ViewMode::View2D;
+                    }
+                    if ui
+                        .selectable_label(self.view_mode == ViewMode::View3D, "3D")
+                        .clicked()
+                    {
+                        self.view_mode = ViewMode::View3D;
+                        if self.dirty_mesh {
+                            self.rebuild_mesh_now();
                         }
-                        if ui
-                            .selectable_label(
-                                self.view_mode.shows_3d(),
-                                egui::RichText::new("3D Model").strong(),
-                            )
-                            .on_hover_text(
-                                "Toggle 3D Model pane (leave both on for side-by-side split view)",
-                            )
-                            .clicked()
-                        {
-                            let next = self.view_mode.toggle_3d();
-                            if next != self.view_mode {
-                                self.view_mode = next;
-                                if next.shows_3d() && self.dirty_mesh {
-                                    self.rebuild_mesh_now();
-                                }
-                                self.status_message = format!("View mode: {}.", next.label());
-                            }
+                    }
+                    if ui
+                        .selectable_label(self.view_mode == ViewMode::Split, "Split")
+                        .clicked()
+                    {
+                        self.view_mode = ViewMode::Split;
+                        if self.dirty_mesh {
+                            self.rebuild_mesh_now();
                         }
+                    }
 
+                    if layout.landscape {
                         ui.separator();
-                        for tool in DrawTool::ALL {
-                            let selected = self.active_tool == tool;
-                            let resp = ui
-                                .selectable_label(selected, tool.label())
-                                .on_hover_text(tool.hint());
-                            if resp.clicked() {
-                                if self.active_tool != tool {
+                        let t_open = self.mobile_drawer == MobileDrawer::Tools;
+                        if ui
+                            .selectable_label(t_open, format!("Tool: {}", self.active_tool.label()))
+                            .clicked()
+                        {
+                            self.mobile_drawer = if t_open {
+                                MobileDrawer::None
+                            } else {
+                                MobileDrawer::Tools
+                            };
+                        }
+                    }
+
+                    ui.separator();
+                    if ui
+                        .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
+                        .clicked()
+                    {
+                        self.perform_undo();
+                    }
+                    if ui
+                        .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
+                        .clicked()
+                    {
+                        self.perform_redo();
+                    }
+
+                    // Contextual touch action pills (replace right-click / Shift shortcuts)
+                    if let Some((pt_count, is_poly)) = self.canvas_2d.active_polyline_point_count() {
+                        let min_pts = if is_poly { 3 } else { 2 };
+                        if pt_count >= min_pts && ui.button("Done").clicked() {
+                            let mut pending_undo: Option<SceneConfig> = None;
+                            let mut sel = std::mem::take(&mut self.selected_ids);
+                            if let Some(Canvas2DAction::SceneModified { status, .. }) =
+                                self.canvas_2d.finish_polyline_draft(
+                                    &mut self.scene,
+                                    &mut sel,
+                                    &mut |snap| pending_undo = Some(snap.clone()),
+                                )
+                            {
+                                self.selected_ids = sel;
+                                if let Some(snap) = pending_undo {
+                                    self.push_undo(snap);
+                                }
+                                self.sync_selection_and_export();
+                                self.dirty_mesh = true;
+                                if let Some(msg) = status {
+                                    self.status_message = msg;
+                                }
+                            } else {
+                                self.selected_ids = sel;
+                            }
+                        }
+                        if pt_count >= 3 && ui.button("Close").clicked() {
+                            let mut pending_undo: Option<SceneConfig> = None;
+                            let mut sel = std::mem::take(&mut self.selected_ids);
+                            if let Some(Canvas2DAction::SceneModified { status, .. }) =
+                                self.canvas_2d.close_polyline_draft(
+                                    &mut self.scene,
+                                    &mut sel,
+                                    &mut |snap| pending_undo = Some(snap.clone()),
+                                )
+                            {
+                                self.selected_ids = sel;
+                                if let Some(snap) = pending_undo {
+                                    self.push_undo(snap);
+                                }
+                                self.sync_selection_and_export();
+                                self.dirty_mesh = true;
+                                if let Some(msg) = status {
+                                    self.status_message = msg;
+                                }
+                            } else {
+                                self.selected_ids = sel;
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.canvas_2d.cancel_draft();
+                        }
+                    } else if matches!(self.active_tool, DrawTool::Stairs | DrawTool::Ladder) {
+                        if ui.button("Rotate 90°").clicked() {
+                            self.connector_facing_quadrant =
+                                (self.connector_facing_quadrant + 1) % 4;
+                        }
+                    } else if matches!(
+                        self.active_tool,
+                        DrawTool::Door | DrawTool::Window | DrawTool::Column | DrawTool::PinHole
+                    ) {
+                        let e_lbl = if self.touch_erase_mode {
+                            egui::RichText::new("Erase ON")
+                                .color(egui::Color32::from_rgb(255, 130, 120))
+                                .strong()
+                        } else {
+                            egui::RichText::new("Erase")
+                        };
+                        if ui.selectable_label(self.touch_erase_mode, e_lbl).clicked() {
+                            self.touch_erase_mode = !self.touch_erase_mode;
+                        }
+                    } else if self.active_tool == DrawTool::Select {
+                        if ui
+                            .selectable_label(self.touch_multi_select, "Multi")
+                            .clicked()
+                        {
+                            self.touch_multi_select = !self.touch_multi_select;
+                        }
+                        if !self.selected_ids.is_empty()
+                            && ui.button("Del").clicked()
+                        {
+                            self.push_undo(self.scene.clone());
+                            self.scene
+                                .objects
+                                .retain(|o| !self.selected_ids.contains(&o.id));
+                            self.selected_ids.clear();
+                            self.dirty_mesh = true;
+                            self.status_message = "Deleted selected object(s).".into();
+                        }
+                    }
+
+                    if self.scene.floors.enabled {
+                        ui.separator();
+                        let active_f = self.scene.effective_active_floor();
+                        let max_f = self.scene.floors.count.max(1) - 1;
+                        if ui
+                            .add_enabled(active_f > 0, egui::Button::new("<"))
+                            .clicked()
+                        {
+                            let nf = active_f - 1;
+                            self.scene.floors.active_floor = nf;
+                            if !self.scene.floors.is_floor_visible(nf) {
+                                self.scene.floors.set_floor_visible(nf, true);
+                                self.dirty_mesh = true;
+                            }
+                            self.grid_generation += 1;
+                            self.camera.target.z =
+                                self.scene.floor_base_z_mm(nf) + self.scene.wall.height_mm * 0.35;
+                        }
+                        ui.label(format!("F{}", active_f + 1));
+                        if ui
+                            .add_enabled(active_f < max_f, egui::Button::new(">"))
+                            .clicked()
+                        {
+                            let nf = active_f + 1;
+                            self.scene.floors.active_floor = nf;
+                            if !self.scene.floors.is_floor_visible(nf) {
+                                self.scene.floors.set_floor_visible(nf, true);
+                                self.dirty_mesh = true;
+                            }
+                            self.grid_generation += 1;
+                            self.camera.target.z =
+                                self.scene.floor_base_z_mm(nf) + self.scene.wall.height_mm * 0.35;
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let m_open = self.mobile_drawer == MobileDrawer::FileExport;
+                        if ui.selectable_label(m_open, "Menu").clicked() {
+                            self.mobile_drawer = if m_open {
+                                MobileDrawer::None
+                            } else {
+                                MobileDrawer::FileExport
+                            };
+                        }
+                        if layout.landscape {
+                            let o_open = self.mobile_drawer == MobileDrawer::Objects;
+                            let o_lbl = format!("Objs ({})", self.scene.objects.len());
+                            if ui.selectable_label(o_open, o_lbl).clicked() {
+                                self.mobile_drawer = if o_open {
+                                    MobileDrawer::None
+                                } else {
+                                    MobileDrawer::Objects
+                                };
+                            }
+                            let s_open = self.mobile_drawer == MobileDrawer::Settings;
+                            if ui.selectable_label(s_open, "Settings").clicked() {
+                                self.mobile_drawer = if s_open {
+                                    MobileDrawer::None
+                                } else {
+                                    MobileDrawer::Settings
+                                };
+                            }
+                            if let Some(lod) = self.mesh.preview_lod {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(242, 186, 92),
+                                    format!("LOD {:.1}×", lod.scale_factor),
+                                );
+                            }
+                        }
+                    });
+                });
+                ui.add_space(1.0);
+            });
+            top_bar_bottom = top_resp.response.rect.bottom();
+
+            // Portrait-only thumb-friendly bottom navigation bar
+            if !layout.landscape {
+                let bot_resp = egui::TopBottomPanel::bottom("mobile_bottom_bar").show(ctx, |ui| {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        let btn_w = ((ui.available_width() - 18.0) / 4.0).max(60.0);
+                        let h = 32.0_f32;
+                        for (drawer, label) in [
+                            (MobileDrawer::Tools, "Tools".to_string()),
+                            (MobileDrawer::Settings, "Settings".to_string()),
+                            (
+                                MobileDrawer::Objects,
+                                format!("Objs ({})", self.scene.objects.len()),
+                            ),
+                        ] {
+                            let active = self.mobile_drawer == drawer;
+                            if ui
+                                .add_sized(egui::vec2(btn_w, h), egui::SelectableLabel::new(active, label))
+                                .clicked()
+                            {
+                                self.mobile_drawer = if active {
+                                    MobileDrawer::None
+                                } else {
+                                    drawer
+                                };
+                            }
+                        }
+                        if ui
+                            .add_sized(egui::vec2(btn_w, h), egui::Button::new("Fit"))
+                            .clicked()
+                        {
+                            self.canvas_2d.initialized_fit = false;
+                            let active_f = self.scene.effective_active_floor();
+                            self.camera = OrbitCamera::for_grid(
+                                self.scene.grid.width_mm(),
+                                self.scene.grid.height_mm(),
+                                self.scene.wall.height_mm,
+                            );
+                            self.camera.target.z =
+                                self.scene.floor_base_z_mm(active_f) + self.scene.wall.height_mm * 0.35;
+                        }
+                    });
+                    ui.add_space(2.0);
+                });
+                bottom_bar_top = bot_resp.response.rect.top();
+            }
+        } else {
+            // Desktop Top toolbar (DiceCraft 2-row studio layout + top-right Tips / GitHub / DiceCraft links)
+            egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    draw_dungeonwalls_icon(ui, 52.0, self.ui_theme);
+                    ui.separator();
+
+                    let mid_max_w = (ui.available_width() - 326.0).max(240.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(mid_max_w);
+                        // Row 1: View Mode Toggle (2D / 3D / Split) + 2D Vector Tools + Undo/Redo + Demo/Clear
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .selectable_label(
+                                    self.view_mode.shows_2d(),
+                                    egui::RichText::new("2D Blueprint").strong(),
+                                )
+                                .on_hover_text(
+                                    "Toggle 2D Blueprint pane (leave both on for side-by-side split view)",
+                                )
+                                .clicked()
+                            {
+                                let next = self.view_mode.toggle_2d();
+                                if next != self.view_mode {
+                                    self.view_mode = next;
+                                    self.status_message = format!("View mode: {}.", next.label());
+                                }
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.view_mode.shows_3d(),
+                                    egui::RichText::new("3D Model").strong(),
+                                )
+                                .on_hover_text(
+                                    "Toggle 3D Model pane (leave both on for side-by-side split view)",
+                                )
+                                .clicked()
+                            {
+                                let next = self.view_mode.toggle_3d();
+                                if next != self.view_mode {
+                                    self.view_mode = next;
+                                    if next.shows_3d() && self.dirty_mesh {
+                                        self.rebuild_mesh_now();
+                                    }
+                                    self.status_message = format!("View mode: {}.", next.label());
+                                }
+                            }
+
+                            ui.separator();
+                            for tool in DrawTool::ALL {
+                                let selected = self.active_tool == tool;
+                                let resp = ui
+                                    .selectable_label(selected, tool.label())
+                                    .on_hover_text(tool.hint());
+                                if resp.clicked() && self.active_tool != tool {
                                     self.canvas_2d.cancel_draft();
                                     self.active_tool = tool;
                                     if !self.view_mode.shows_2d() {
@@ -1422,606 +2663,254 @@ impl eframe::App for DungeonWallsApp {
                                     }
                                 }
                             }
-                        }
 
-                        if self.active_tool == DrawTool::Polygon {
+                            self.show_active_tool_params(ui);
+
                             ui.separator();
-                            let is_free = matches!(self.polygon_mode, PolygonToolMode::FreeClick);
-                            if ui.selectable_label(is_free, "Free-Click").clicked() {
-                                self.polygon_mode = PolygonToolMode::FreeClick;
-                                self.canvas_2d.cancel_draft();
-                            }
-                            let mut sides = match self.polygon_mode {
-                                PolygonToolMode::Regular { sides } => sides,
-                                PolygonToolMode::FreeClick => 6,
-                            };
+                            let merge_kind = self.selected_merge_kind();
+                            let can_merge = merge_kind.is_some();
+                            let can_bool = merge_kind == Some(MergeKind::EnclosedShapes);
                             if ui
-                                .selectable_label(!is_free, "Regular")
-                                .on_hover_text("Drag out a regular N-sided polygon")
+                                .add_enabled(can_merge, egui::Button::new("Merge / Union"))
+                                .on_hover_text(
+                                    "Union 2+ overlapping enclosed shapes (preserving holes), or join 2+ endpoint-connected lines into a chain (M)",
+                                )
                                 .clicked()
                             {
-                                self.polygon_mode = PolygonToolMode::Regular { sides };
-                                self.canvas_2d.cancel_draft();
+                                self.perform_merge_selected();
                             }
-                            if let PolygonToolMode::Regular { sides: ref mut s } = self.polygon_mode {
-                                ui.add(
-                                    egui::DragValue::new(s)
-                                        .range(3..=12)
-                                        .suffix(" sides"),
-                                );
-                                sides = *s;
+                            if ui
+                                .add_enabled(can_bool, egui::Button::new("Subtract"))
+                                .on_hover_text(
+                                    "Cut the 2nd+ selected enclosed shapes out of the 1st selected base shape (supports interior holes like a torus/donut)",
+                                )
+                                .clicked()
+                            {
+                                self.perform_boolean_selected(BooleanOp::Subtract);
                             }
-                            let _ = sides;
-                        }
-                        if self.active_tool == DrawTool::Door {
+                            if ui
+                                .add_enabled(can_bool, egui::Button::new("Intersect"))
+                                .on_hover_text(
+                                    "Keep only the overlapping area shared by all selected enclosed shapes (e.g., lens/ellipse from two circles)",
+                                )
+                                .clicked()
+                            {
+                                self.perform_boolean_selected(BooleanOp::Intersect);
+                            }
+
                             ui.separator();
-                            ui.label("Door Width:");
-                            ui.add(
-                                egui::DragValue::new(&mut self.door_width_squares)
-                                    .range(0.25..=4.0)
-                                    .speed(0.05)
-                                    .suffix(" sq"),
-                            );
-                            ui.small(format!(
-                                "({:.1} mm)",
-                                self.door_width_squares * self.scene.grid.square_size_mm()
-                            ));
-                            ui.label("Height:");
-                            ui.add(
-                                egui::Slider::new(&mut self.door_height_pct, 20.0..=100.0)
-                                    .step_by(1.0)
-                                    .max_decimals(0)
-                                    .suffix("%"),
-                            )
-                            .on_hover_text(
-                                "Door opening height (% of wall height), locked to the floor",
-                            );
-                            ui.label("Frame:");
-                            egui::ComboBox::from_id_salt("toolbar_door_frame")
-                                .width(115.0)
-                                .selected_text(self.scene.wall.door_frame_style.short_label())
-                                .show_ui(ui, |ui| {
-                                    for style in DoorFrameStyle::ALL {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.scene.wall.door_frame_style,
-                                                style,
-                                                style.label(),
-                                            )
-                                            .changed()
-                                        {
-                                            self.dirty_mesh = true;
-                                        }
-                                    }
-                                });
-                            if self.scene.wall.door_frame_style != DoorFrameStyle::None
-                                && ui
-                                    .checkbox(
-                                        &mut self.scene.wall.door_frame_lintel,
-                                        "Beam / Arch",
-                                    )
+                            if ui
+                                .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
+                                .clicked()
+                            {
+                                self.perform_undo();
+                            }
+                            if ui
+                                .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
+                                .clicked()
+                            {
+                                self.perform_redo();
+                            }
+
+                            ui.separator();
+                            if ui
+                                .button("Demo")
+                                .on_hover_text("Load sample D&D room, pillar, wall, and cavern")
+                                .clicked()
+                            {
+                                self.push_undo(self.scene.clone());
+                                self.scene = SceneConfig::demo_scene();
+                                let pal = self.ui_theme.palette();
+                                self.scene.wall_color = pal.default_wall_color;
+                                self.scene.top_color = pal.default_top_color;
+                                self.sync_selection_and_export();
+                                self.dirty_heightmap = true;
+                                self.dirty_mesh = true;
+                                self.grid_generation += 1;
+                                self.canvas_2d.initialized_fit = false;
+                                self.camera = OrbitCamera::for_grid(
+                                    self.scene.grid.width_mm(),
+                                    self.scene.grid.height_mm(),
+                                    self.scene.wall.height_mm,
+                                );
+                                self.status_message = "Loaded D&D demo dungeon layout.".into();
+                            }
+                            if ui
+                                .button("Clear")
+                                .on_hover_text("Remove all vector objects from the scene")
+                                .clicked()
+                            {
+                                self.push_undo(self.scene.clone());
+                                self.scene.objects.clear();
+                                self.selected_ids.clear();
+                                self.dirty_mesh = true;
+                                self.status_message = "Cleared all objects.".into();
+                            }
+                        });
+
+                        // Row 2: STL Export, Presets, and View controls
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Export STL (Binary)").clicked() {
+                                self.trigger_export_stl(StlFormat::Binary);
+                            }
+                            if ui.button("Export STL (ASCII)").clicked() {
+                                self.trigger_export_stl(StlFormat::Ascii);
+                            }
+                            if ui
+                                .selectable_label(self.show_export_zip_window, "Export Pieces (.zip)…")
+                                .on_hover_text("Export individual wall pieces and combined scene as .zip")
+                                .clicked()
+                            {
+                                self.show_export_zip_window = !self.show_export_zip_window;
+                            }
+
+                            ui.separator();
+                            if ui.button("Save Layout").clicked() {
+                                self.trigger_save_layout();
+                            }
+                            if ui.button("Load Layout").clicked() {
+                                self.trigger_load_layout();
+                            }
+                            if ui
+                                .button("Import Battlemap…")
+                                .on_hover_text(
+                                    "Import a 2D battlemap or floorplan image onto the 2D/3D grid as a drawing reference",
+                                )
+                                .clicked()
+                            {
+                                self.trigger_open_reference_image();
+                            }
+
+                            ui.separator();
+                            if ui.button("Reset View").clicked() {
+                                self.canvas_2d.initialized_fit = false;
+                                self.camera = OrbitCamera::for_grid(
+                                    self.scene.grid.width_mm(),
+                                    self.scene.grid.height_mm(),
+                                    self.scene.wall.height_mm,
+                                );
+                            }
+                            if self.view_mode.shows_3d() {
+                                ui.checkbox(&mut self.wireframe, "Wireframe");
+                                if ui
+                                    .checkbox(&mut self.geometry_only_preview, "No Textures (Fast)")
                                     .on_hover_text(
-                                        "Add an overhead beam, stone arch, or lintel spanning the doorway",
+                                        "Disable surface textures, grime, floor grooves, and fine roof/rock tessellation in 3D preview for higher framerate (STL/ZIP exports keep full textures).",
                                     )
                                     .changed()
-                            {
-                                self.dirty_mesh = true;
-                            }
-                            ui.checkbox(&mut self.scene.grid.midpoint_snap, "Midpoint Snap")
-                                .on_hover_text(
-                                    "Snap doors to the exact center of straight wall segments (overrides grid snap)",
-                                );
-                        }
-                        if self.active_tool == DrawTool::Window {
-                            ui.separator();
-                            ui.label("Width:");
-                            ui.add(
-                                egui::DragValue::new(&mut self.window_width_squares)
-                                    .range(0.25..=4.0)
-                                    .speed(0.05)
-                                    .suffix(" sq"),
-                            );
-                            ui.label("Height:");
-                            ui.add(
-                                egui::Slider::new(&mut self.window_height_pct, 20.0..=100.0)
-                                    .step_by(1.0)
-                                    .max_decimals(0)
-                                    .suffix("%"),
-                            )
-                            .on_hover_text(
-                                "Scales window height (20–100% of available vertical space), centered at the vertical midpoint of the face",
-                            );
-                            ui.label("Frame:");
-                            egui::ComboBox::from_id_salt("toolbar_window_frame")
-                                .width(115.0)
-                                .selected_text(self.scene.wall.window_frame_style.short_label())
-                                .show_ui(ui, |ui| {
-                                    for style in WindowFrameStyle::ALL {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.scene.wall.window_frame_style,
-                                                style,
-                                                style.label(),
-                                            )
-                                            .changed()
-                                        {
-                                            self.dirty_mesh = true;
-                                        }
-                                    }
-                                });
-                            ui.label("Shape:");
-                            egui::ComboBox::from_id_salt("toolbar_window_shape")
-                                .width(105.0)
-                                .selected_text(self.scene.wall.window_shape.short_label())
-                                .show_ui(ui, |ui| {
-                                    for shape in WindowShape::ALL {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.scene.wall.window_shape,
-                                                shape,
-                                                shape.label(),
-                                            )
-                                            .changed()
-                                        {
-                                            self.dirty_mesh = true;
-                                        }
-                                    }
-                                });
-                            ui.checkbox(&mut self.scene.grid.midpoint_snap, "Midpoint Snap")
-                                .on_hover_text(
-                                    "Snap windows to the exact center of straight wall segments (overrides grid snap)",
-                                );
-                        }
-                        if self.active_tool == DrawTool::Column {
-                            ui.separator();
-                            ui.label("Shape:");
-                            egui::ComboBox::from_id_salt("toolbar_column_shape")
-                                .width(85.0)
-                                .selected_text(self.column_shape.label())
-                                .show_ui(ui, |ui| {
-                                    for shape in ColumnShape::ALL {
-                                        ui.selectable_value(
-                                            &mut self.column_shape,
-                                            shape,
-                                            shape.label(),
-                                        );
-                                    }
-                                });
-                            ui.label("Material:");
-                            egui::ComboBox::from_id_salt("toolbar_column_material")
-                                .width(72.0)
-                                .selected_text(self.column_material.label())
-                                .show_ui(ui, |ui| {
-                                    for mat in ColumnMaterial::ALL {
-                                        ui.selectable_value(
-                                            &mut self.column_material,
-                                            mat,
-                                            mat.label(),
-                                        );
-                                    }
-                                });
-                            ui.label("Size:");
-                            ui.add(
-                                egui::DragValue::new(&mut self.column_size_mm)
-                                    .range(4.0..=35.0)
-                                    .speed(0.5)
-                                    .suffix(" mm"),
-                            );
-                        }
-                        if self.active_tool == DrawTool::PinHole {
-                            ui.separator();
-                            ui.label("Dia:");
-                            ui.add(
-                                egui::DragValue::new(&mut self.pin_hole_diameter_mm)
-                                    .range(1.0..=8.0)
-                                    .speed(0.1)
-                                    .fixed_decimals(1)
-                                    .suffix(" mm"),
-                            )
-                            .on_hover_text("Pin hole diameter (2.5 mm fits 1.75 mm filament dowels)");
-                            ui.label("Depth:");
-                            ui.add(
-                                egui::DragValue::new(&mut self.pin_hole_depth_mm)
-                                    .range(1.0..=15.0)
-                                    .speed(0.2)
-                                    .fixed_decimals(1)
-                                    .suffix(" mm"),
-                            )
-                            .on_hover_text("Blind hole depth into top wall and matching underside above");
-                        }
-                        if self.active_tool == DrawTool::Stairs || self.active_tool == DrawTool::Ladder {
-                            ui.separator();
-                            let is_stairs = self.active_tool == DrawTool::Stairs;
-                            if is_stairs {
-                                ui.selectable_value(&mut self.stairs_spiral_mode, false, "Straight");
-                                ui.selectable_value(&mut self.stairs_spiral_mode, true, "Spiral");
-                            }
-                            if is_stairs && self.stairs_spiral_mode {
-                                ui.label("R:");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.spiral_stairs_radius)
-                                        .range(0.5..=8.0)
-                                        .speed(0.05)
-                                        .fixed_decimals(2)
-                                        .suffix("\""),
-                                );
-                                if self.spiral_stairs_width > self.spiral_stairs_radius {
-                                    self.spiral_stairs_width = self.spiral_stairs_radius;
-                                }
-                                ui.label("W:");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.spiral_stairs_width)
-                                        .range(0.25..=self.spiral_stairs_radius)
-                                        .speed(0.05)
-                                        .fixed_decimals(2)
-                                        .suffix("\""),
-                                );
-                                ui.label("Sweep:");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.spiral_stairs_sweep_deg)
-                                        .range(45.0..=360.0)
-                                        .speed(1.0)
-                                        .fixed_decimals(0)
-                                        .suffix("°"),
-                                );
-                                ui.checkbox(&mut self.spiral_stairs_clockwise, "CW");
-                            } else {
-                                if is_stairs {
-                                    ui.label("L:");
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.stairs_length)
-                                            .range(0.5..=20.0)
-                                            .speed(0.05)
-                                            .fixed_decimals(2)
-                                            .suffix(" sq"),
-                                    );
-                                    ui.label("W:");
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.stairs_width)
-                                            .range(0.25..=12.0)
-                                            .speed(0.05)
-                                            .fixed_decimals(2)
-                                            .suffix(" sq"),
-                                    );
-                                }
-                                let dir_lbl = match self.connector_facing_quadrant % 4 {
-                                    0 => "East",
-                                    1 => "North",
-                                    2 => "West",
-                                    _ => "South",
-                                };
-                                ui.label(format!("Facing: {dir_lbl}"));
-                            }
-                            if ui
-                                .button("Rotate 90°")
-                                .on_hover_text("Rotate placement direction 90° (or right-click canvas)")
-                                .clicked()
-                            {
-                                self.connector_facing_quadrant =
-                                    (self.connector_facing_quadrant + 1) % 4;
-                            }
-                            ui.label("Material:");
-                            let mat_ref = if is_stairs {
-                                &mut self.stairs_material
-                            } else {
-                                &mut self.ladder_material
-                            };
-                            egui::ComboBox::from_id_salt("toolbar_connector_mat")
-                                .width(72.0)
-                                .selected_text(mat_ref.label())
-                                .show_ui(ui, |ui| {
-                                    for mat in ConnectorMaterial::ALL {
-                                        ui.selectable_value(mat_ref, mat, mat.label());
-                                    }
-                                });
-                        }
-
-                        ui.separator();
-                        let merge_kind = self.selected_merge_kind();
-                        let can_merge = merge_kind.is_some();
-                        let can_bool = merge_kind == Some(MergeKind::EnclosedShapes);
-                        if ui
-                            .add_enabled(can_merge, egui::Button::new("Merge / Union"))
-                            .on_hover_text(
-                                "Union 2+ overlapping enclosed shapes (preserving holes), or join 2+ endpoint-connected lines into a chain (M)",
-                            )
-                            .clicked()
-                        {
-                            self.perform_merge_selected();
-                        }
-                        if ui
-                            .add_enabled(can_bool, egui::Button::new("Subtract"))
-                            .on_hover_text(
-                                "Cut the 2nd+ selected enclosed shapes out of the 1st selected base shape (supports interior holes like a torus/donut)",
-                            )
-                            .clicked()
-                        {
-                            self.perform_boolean_selected(BooleanOp::Subtract);
-                        }
-                        if ui
-                            .add_enabled(can_bool, egui::Button::new("Intersect"))
-                            .on_hover_text(
-                                "Keep only the overlapping area shared by all selected enclosed shapes (e.g., lens/ellipse from two circles)",
-                            )
-                            .clicked()
-                        {
-                            self.perform_boolean_selected(BooleanOp::Intersect);
-                        }
-
-                        ui.separator();
-                        if ui
-                            .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
-                            .clicked()
-                        {
-                            self.perform_undo();
-                        }
-                        if ui
-                            .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
-                            .clicked()
-                        {
-                            self.perform_redo();
-                        }
-
-                        ui.separator();
-                        if ui
-                            .button("Demo")
-                            .on_hover_text("Load sample D&D room, pillar, wall, and cavern")
-                            .clicked()
-                        {
-                            self.push_undo(self.scene.clone());
-                            self.scene = SceneConfig::demo_scene();
-                            let pal = self.ui_theme.palette();
-                            self.scene.wall_color = pal.default_wall_color;
-                            self.scene.top_color = pal.default_top_color;
-                            self.sync_selection_and_export();
-                            self.dirty_heightmap = true;
-                            self.dirty_mesh = true;
-                            self.grid_generation += 1;
-                            self.canvas_2d.initialized_fit = false;
-                            self.camera = OrbitCamera::for_grid(
-                                self.scene.grid.width_mm(),
-                                self.scene.grid.height_mm(),
-                                self.scene.wall.height_mm,
-                            );
-                            self.status_message = "Loaded D&D demo dungeon layout.".into();
-                        }
-                        if ui
-                            .button("Clear")
-                            .on_hover_text("Remove all vector objects from the scene")
-                            .clicked()
-                        {
-                            self.push_undo(self.scene.clone());
-                            self.scene.objects.clear();
-                            self.selected_ids.clear();
-                            self.dirty_mesh = true;
-                            self.status_message = "Cleared all objects.".into();
-                        }
-                    });
-
-                    // Row 2: STL Export, Presets, and View controls
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Export STL (Binary)").clicked() {
-                            self.trigger_export_stl(StlFormat::Binary);
-                        }
-                        if ui.button("Export STL (ASCII)").clicked() {
-                            self.trigger_export_stl(StlFormat::Ascii);
-                        }
-                        if ui
-                            .selectable_label(self.show_export_zip_window, "Export Pieces (.zip)…")
-                            .on_hover_text("Export individual wall pieces and combined scene as .zip")
-                            .clicked()
-                        {
-                            self.show_export_zip_window = !self.show_export_zip_window;
-                        }
-
-                        ui.separator();
-                        if ui.button("Save Layout").clicked() {
-                            self.trigger_save_layout();
-                        }
-                        if ui.button("Load Layout").clicked() {
-                            self.trigger_load_layout();
-                        }
-                        if ui
-                            .button("Import Battlemap…")
-                            .on_hover_text(
-                                "Import a 2D battlemap or floorplan image onto the 2D/3D grid as a drawing reference",
-                            )
-                            .clicked()
-                        {
-                            self.trigger_open_reference_image();
-                        }
-
-                        ui.separator();
-                        if ui.button("Reset View").clicked() {
-                            self.canvas_2d.initialized_fit = false;
-                            self.camera = OrbitCamera::for_grid(
-                                self.scene.grid.width_mm(),
-                                self.scene.grid.height_mm(),
-                                self.scene.wall.height_mm,
-                            );
-                        }
-                        if self.view_mode.shows_3d() {
-                            ui.checkbox(&mut self.wireframe, "Wireframe");
-                            if ui
-                                .checkbox(&mut self.geometry_only_preview, "No Textures (Fast)")
-                                .on_hover_text(
-                                    "Disable surface textures, grime, floor grooves, and fine roof/rock tessellation in 3D preview for higher framerate (STL/ZIP exports keep full textures).",
-                                )
-                                .changed()
-                            {
-                                self.dirty_mesh = true;
-                                self.status_message = if self.geometry_only_preview {
-                                    "Fast geometry-only 3D preview enabled (textures skipped in viewport; exports keep full detail).".into()
-                                } else {
-                                    "Restored full textured 3D preview.".into()
-                                };
-                            }
-                            if ui
-                                .add_enabled(
-                                    !self.geometry_only_preview,
-                                    egui::Checkbox::new(&mut self.auto_preview_lod, "Auto LOD"),
-                                )
-                                .on_hover_text(
-                                    "Automatically coarsen 3D preview tessellation when large multi-floor scenes exceed the ~1.5M vertex viewport budget to prevent GPU buffer overflow. STL/ZIP exports always keep 100% full detail.",
-                                )
-                                .changed()
-                            {
-                                self.dirty_mesh = true;
-                                self.status_message = if self.auto_preview_lod {
-                                    "Auto 3D preview LOD enabled (1.5M vertex budget; exports stay full resolution).".into()
-                                } else {
-                                    "Auto 3D preview LOD disabled (full viewport detail; very large scenes may exceed GPU buffer limits).".into()
-                                };
-                            }
-                        }
-                        if self.scene.floors.enabled {
-                            ui.separator();
-                            let active_f = self.scene.effective_active_floor();
-                            ui.label("Floor:");
-                            for f in 0..self.scene.floors.count.max(1) {
-                                let f_vis = self.scene.floors.is_floor_visible(f);
-                                let f_lbl = if f_vis {
-                                    egui::RichText::new(format!("F{}", f + 1))
-                                } else {
-                                    egui::RichText::new(format!("F{}", f + 1))
-                                        .color(egui::Color32::from_gray(120))
-                                };
-                                let f_tip = if f_vis {
-                                    format!(
-                                        "Switch to Floor {} (Z = {:.1} mm)",
-                                        f + 1,
-                                        self.scene.floor_base_z_mm(f)
-                                    )
-                                } else {
-                                    format!(
-                                        "Floor {} view is currently hidden (click to switch to and show Floor {}, Z = {:.1} mm)",
-                                        f + 1,
-                                        f + 1,
-                                        self.scene.floor_base_z_mm(f)
-                                    )
-                                };
-                                if ui
-                                    .selectable_label(active_f == f, f_lbl)
-                                    .on_hover_text(f_tip)
-                                    .clicked()
                                 {
-                                    self.scene.floors.active_floor = f;
-                                    if !self.scene.floors.is_floor_visible(f) {
-                                        self.scene.floors.set_floor_visible(f, true);
-                                        self.dirty_mesh = true;
-                                    }
-                                    self.grid_generation += 1;
-                                    self.camera.target.z =
-                                        self.scene.floor_base_z_mm(f) + self.scene.wall.height_mm * 0.35;
-                                }
-                            }
-                            if self.scene.floors.count < crate::model::MAX_FLOORS {
-                                if ui
-                                    .small_button("+")
-                                    .on_hover_text(if self.duplicate_on_new_floor {
-                                        "Add another upper floor duplicating current floor elements"
+                                    self.dirty_mesh = true;
+                                    self.status_message = if self.geometry_only_preview {
+                                        "Fast geometry-only 3D preview enabled (textures skipped in viewport; exports keep full detail).".into()
                                     } else {
-                                        "Add another upper floor"
-                                    })
-                                    .clicked()
-                                {
-                                    self.add_new_upper_floor(self.duplicate_on_new_floor);
+                                        "Restored full textured 3D preview.".into()
+                                    };
                                 }
                                 if ui
-                                    .small_button("+Copy")
-                                    .on_hover_text(
-                                        "Add another upper floor copying all elements from the active floor",
+                                    .add_enabled(
+                                        !self.geometry_only_preview,
+                                        egui::Checkbox::new(&mut self.auto_preview_lod, "Auto LOD"),
                                     )
-                                    .clicked()
+                                    .on_hover_text(
+                                        "Automatically coarsen 3D preview tessellation when large multi-floor scenes exceed the ~1.5M vertex viewport budget to prevent GPU buffer overflow. STL/ZIP exports always keep 100% full detail.",
+                                    )
+                                    .changed()
                                 {
-                                    self.add_new_upper_floor(true);
+                                    self.dirty_mesh = true;
+                                    self.status_message = if self.auto_preview_lod {
+                                        "Auto 3D preview LOD enabled (1.5M vertex budget; exports stay full resolution).".into()
+                                    } else {
+                                        "Auto 3D preview LOD disabled (full viewport detail; very large scenes may exceed GPU buffer limits).".into()
+                                    };
                                 }
                             }
-                        }
+                            if self.scene.floors.enabled {
+                                ui.separator();
+                                let active_f = self.scene.effective_active_floor();
+                                ui.label("Floor:");
+                                for f in 0..self.scene.floors.count.max(1) {
+                                    let f_vis = self.scene.floors.is_floor_visible(f);
+                                    let f_lbl = if f_vis {
+                                        egui::RichText::new(format!("F{}", f + 1))
+                                    } else {
+                                        egui::RichText::new(format!("F{}", f + 1))
+                                            .color(egui::Color32::from_gray(120))
+                                    };
+                                    let f_tip = if f_vis {
+                                        format!(
+                                            "Switch to Floor {} (Z = {:.1} mm)",
+                                            f + 1,
+                                            self.scene.floor_base_z_mm(f)
+                                        )
+                                    } else {
+                                        format!(
+                                            "Floor {} view is currently hidden (click to switch to and show Floor {}, Z = {:.1} mm)",
+                                            f + 1,
+                                            f + 1,
+                                            self.scene.floor_base_z_mm(f)
+                                        )
+                                    };
+                                    if ui
+                                        .selectable_label(active_f == f, f_lbl)
+                                        .on_hover_text(f_tip)
+                                        .clicked()
+                                    {
+                                        self.scene.floors.active_floor = f;
+                                        if !self.scene.floors.is_floor_visible(f) {
+                                            self.scene.floors.set_floor_visible(f, true);
+                                            self.dirty_mesh = true;
+                                        }
+                                        self.grid_generation += 1;
+                                        self.camera.target.z =
+                                            self.scene.floor_base_z_mm(f) + self.scene.wall.height_mm * 0.35;
+                                    }
+                                }
+                                if self.scene.floors.count < crate::model::MAX_FLOORS {
+                                    if ui
+                                        .small_button("+")
+                                        .on_hover_text(if self.duplicate_on_new_floor {
+                                            "Add another upper floor duplicating current floor elements"
+                                        } else {
+                                            "Add another upper floor"
+                                        })
+                                        .clicked()
+                                    {
+                                        self.add_new_upper_floor(self.duplicate_on_new_floor);
+                                    }
+                                    if ui
+                                        .small_button("+Copy")
+                                        .on_hover_text(
+                                            "Add another upper floor copying all elements from the active floor",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.add_new_upper_floor(true);
+                                    }
+                                }
+                            }
+                        });
+                    });
+
+                    // Farthest right of the upper menu region
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.show_external_links(ui, ctx, false);
                     });
                 });
-
-                // Farthest right of the upper menu region
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let tip_btn = egui::Button::new(
-                        egui::RichText::new("Open to Tips ☕")
-                            .color(egui::Color32::BLACK)
-                            .strong()
-                            .size(14.0),
-                    )
-                    .fill(egui::Color32::from_rgb(0xFF, 0xDD, 0x00))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::BLACK))
-                    .rounding(egui::Rounding::same(6.0))
-                    .min_size(egui::vec2(130.0, 32.0));
-                    if ui
-                        .add(tip_btn)
-                        .on_hover_text("Support DungeonWalls on Buy Me a Coffee")
-                        .clicked()
-                    {
-                        ctx.open_url(egui::OpenUrl::new_tab(
-                            "https://www.buymeacoffee.com/NonchalantWombat",
-                        ));
-                    }
-
-                    let gh_btn = egui::Button::new(
-                        egui::RichText::new("GitHub")
-                            .color(egui::Color32::WHITE)
-                            .strong()
-                            .size(14.0),
-                    )
-                    .fill(egui::Color32::from_rgb(0x24, 0x29, 0x2F))
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        egui::Color32::from_rgb(0x6E, 0x76, 0x81),
-                    ))
-                    .rounding(egui::Rounding::same(6.0))
-                    .min_size(egui::vec2(78.0, 32.0));
-                    if ui
-                        .add(gh_btn)
-                        .on_hover_text(
-                            "View source & releases on GitHub (NonchalantWombat/dungeonwalls)",
-                        )
-                        .clicked()
-                    {
-                        ctx.open_url(egui::OpenUrl::new_tab(
-                            "https://github.com/NonchalantWombat/dungeonwalls",
-                        ));
-                    }
-
-                    let dice_btn = egui::Button::new(
-                        egui::RichText::new("DiceCraft")
-                            .color(egui::Color32::from_rgb(0xDC, 0xEC, 0xFF))
-                            .strong()
-                            .size(14.0),
-                    )
-                    .fill(egui::Color32::from_rgb(0x24, 0x44, 0x76))
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        egui::Color32::from_rgb(0x5C, 0x9C, 0xE4),
-                    ))
-                    .rounding(egui::Rounding::same(6.0))
-                    .min_size(egui::vec2(92.0, 32.0));
-                    if ui
-                        .add(dice_btn)
-                        .on_hover_text("Design 3D-printable polyhedral dice at dicecraft.studio")
-                        .clicked()
-                    {
-                        ctx.open_url(egui::OpenUrl::new_tab("https://dicecraft.studio"));
-                    }
-                });
+                ui.add_space(2.0);
             });
-            ui.add_space(2.0);
-        });
+        }
 
         // Batch Export Pieces (.zip) Modal Window
         if self.show_export_zip_window {
             let mut open = self.show_export_zip_window;
             let mut do_export_zip = false;
+            let max_w = (screen.width() - 20.0).max(220.0);
             egui::Window::new("Export Scene Pieces (.zip)")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(340.0)
+                .default_width(340.0_f32.min(max_w))
+                .max_width(max_w)
                 .show(ctx, |ui| {
                     ui.label("Select wall objects to package as individual .stl files:");
                     ui.add_space(4.0);
@@ -2113,56 +3002,87 @@ impl eframe::App for DungeonWallsApp {
             }
         }
 
-        // Bottom Status Bar
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let gl_err = self
-                    .gl_renderer
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().and_then(|r| r.last_upload_error().map(str::to_string)));
-                if let Some(err) = gl_err {
-                    ui.colored_label(egui::Color32::from_rgb(245, 110, 100), err);
-                } else {
-                    ui.label(&self.status_message);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let w_in = self.scene.grid.width_in();
-                    let h_in = self.scene.grid.height_in();
-                    ui.label(format!(
-                        "{:.1}\" × {:.1}\" ({:.0} × {:.0} mm)  |  {} objects  |  {} tris  |  {} verts",
-                        w_in,
-                        h_in,
-                        self.scene.grid.width_mm(),
-                        self.scene.grid.height_mm(),
-                        self.scene.objects.len(),
-                        self.mesh.triangle_count(),
-                        self.mesh.vertices.len(),
-                    ));
-                    if let Some(lod) = self.mesh.preview_lod {
-                        ui.separator();
-                        ui.colored_label(
-                            egui::Color32::from_rgb(242, 186, 92),
-                            format!("LOD {:.1}× ({:.2} mm)", lod.scale_factor, lod.effective_step_mm),
-                        )
-                        .on_hover_text(format!(
-                            "Auto 3D preview LOD active:\nEstimated full scene: ~{} verts (budget: {} verts)\nPreview mesh step: {:.2} mm → {:.2} mm\nSTL/ZIP exports always use full {:.2} mm detail.",
-                            lod.estimated_full_verts,
-                            lod.vertex_budget,
-                            lod.base_step_mm,
-                            lod.effective_step_mm,
-                            lod.base_step_mm,
-                        ));
+        // Bottom Status Bar (desktop only; compact mobile shows status/info inside Menu & top bar)
+        if !layout.compact {
+            egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let gl_err = self
+                        .gl_renderer
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().and_then(|r| r.last_upload_error().map(str::to_string)));
+                    if let Some(err) = gl_err {
+                        ui.colored_label(egui::Color32::from_rgb(245, 110, 100), err);
+                    } else {
+                        ui.label(&self.status_message);
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let w_in = self.scene.grid.width_in();
+                        let h_in = self.scene.grid.height_in();
+                        ui.label(format!(
+                            "{:.1}\" × {:.1}\" ({:.0} × {:.0} mm)  |  {} objects  |  {} tris  |  {} verts",
+                            w_in,
+                            h_in,
+                            self.scene.grid.width_mm(),
+                            self.scene.grid.height_mm(),
+                            self.scene.objects.len(),
+                            self.mesh.triangle_count(),
+                            self.mesh.vertices.len(),
+                        ));
+                        if let Some(lod) = self.mesh.preview_lod {
+                            ui.separator();
+                            ui.colored_label(
+                                egui::Color32::from_rgb(242, 186, 92),
+                                format!("LOD {:.1}× ({:.2} mm)", lod.scale_factor, lod.effective_step_mm),
+                            )
+                            .on_hover_text(format!(
+                                "Auto 3D preview LOD active:\nEstimated full scene: ~{} verts (budget: {} verts)\nPreview mesh step: {:.2} mm → {:.2} mm\nSTL/ZIP exports always use full {:.2} mm detail.",
+                                lod.estimated_full_verts,
+                                lod.vertex_budget,
+                                lod.base_step_mm,
+                                lod.effective_step_mm,
+                                lod.base_step_mm,
+                            ));
+                        }
+                    });
                 });
             });
-        });
 
-        // Left Sidebar: Grid Dimensions, 3D Wall Dimensions, Heightmap Relief Texture, Appearance
-        egui::SidePanel::left("global_panel")
-            .resizable(true)
-            .default_width(275.0)
-            .show(ctx, |ui| {
+            // Desktop Left & Right Sidebars (reuse exact same panel content helpers as mobile drawers)
+            egui::SidePanel::left("global_panel")
+                .resizable(true)
+                .default_width(275.0)
+                .show(ctx, |ui| {
+                    self.show_global_panel_contents(ui);
+                });
+            egui::SidePanel::right("object_panel")
+                .resizable(true)
+                .default_width(270.0)
+                .show(ctx, |ui| {
+                    self.show_object_panel_contents(ui);
+                });
+        }
+
+        // Central Panel: 2D Blueprint Canvas, 3D Model Viewport, or Split
+        self.show_central_viewport(ctx, layout);
+
+        // Mobile overlay drawer sheet (landscape side sheet / portrait bottom sheet)
+        if layout.compact && self.mobile_drawer != MobileDrawer::None {
+            self.show_mobile_drawer_overlay(ctx, layout, top_bar_bottom, bottom_bar_top);
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            if let Some(renderer) = self.gl_renderer.lock().unwrap().take() {
+                renderer.destroy(gl);
+            }
+        }
+    }
+}
+
+impl DungeonWallsApp {
+    fn show_global_panel_contents(&mut self, ui: &mut egui::Ui) {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let mut open_img_clicked = false;
                     let mut open_ref_clicked = false;
@@ -3572,13 +4492,9 @@ impl eframe::App for DungeonWallsApp {
                         self.trigger_open_reference_image();
                     }
                 });
-            });
+    }
 
-        // Right Sidebar: Scene Objects & Selected Object Inspector
-        egui::SidePanel::right("object_panel")
-            .resizable(true)
-            .default_width(270.0)
-            .show(ctx, |ui| {
+    fn show_object_panel_contents(&mut self, ui: &mut egui::Ui) {
                 ui.heading("Scene Objects");
                 ui.separator();
 
@@ -3592,7 +4508,8 @@ impl eframe::App for DungeonWallsApp {
                 let mut toggle_vis_id: Option<u64> = None;
                 let mut dup_id: Option<u64> = None;
                 let mut del_id: Option<u64> = None;
-                let shift_or_ctrl = ctx.input(|i| i.modifiers.shift || i.modifiers.command);
+                let shift_or_ctrl = self.touch_multi_select
+                    || ui.ctx().input(|i| i.modifiers.shift || i.modifiers.command);
 
                 list_frame.show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -6824,112 +7741,6 @@ impl eframe::App for DungeonWallsApp {
                 } else if obj_changed {
                     self.dirty_mesh = true;
                 }
-            });
-
-        // Central Panel: 2D Blueprint Canvas, 3D Model Viewport, or Side-by-Side Split
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(self.ui_theme.palette().canvas_backdrop))
-            .show(ctx, |ui| match self.view_mode {
-                ViewMode::View2D => self.show_2d_pane(ui),
-                ViewMode::View3D => self.show_3d_pane(ui),
-                ViewMode::Split => {
-                    let total_rect = ui.available_rect_before_wrap();
-                    let sep_w = 6.0_f32;
-                    let usable_w = (total_rect.width() - sep_w).max(2.0);
-                    let min_pane = (usable_w * 0.2).min(140.0);
-                    let left_w = (usable_w * self.split_ratio)
-                        .clamp(min_pane, (usable_w - min_pane).max(min_pane));
-
-                    let left_rect = egui::Rect::from_min_max(
-                        total_rect.min,
-                        egui::Pos2::new(total_rect.left() + left_w, total_rect.bottom()),
-                    );
-                    let sep_rect = egui::Rect::from_min_max(
-                        egui::Pos2::new(left_rect.right(), total_rect.top()),
-                        egui::Pos2::new(left_rect.right() + sep_w, total_rect.bottom()),
-                    );
-                    let right_rect = egui::Rect::from_min_max(
-                        egui::Pos2::new(sep_rect.right(), total_rect.top()),
-                        total_rect.max,
-                    );
-
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_rect), |ui| {
-                        ui.set_clip_rect(left_rect);
-                        self.show_2d_pane(ui);
-                    });
-
-                    // Ensure edits in the 2D pane update the 3D pane immediately on the same frame
-                    if self.dirty_mesh {
-                        self.rebuild_mesh_now();
-                    }
-
-                    let sep_resp = ui.interact(
-                        sep_rect,
-                        ui.id().with("view_mode_split_divider"),
-                        egui::Sense::click_and_drag(),
-                    );
-                    if sep_resp.hovered() || sep_resp.dragged() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                    }
-                    if sep_resp.dragged() {
-                        self.split_ratio =
-                            ((left_w + sep_resp.drag_delta().x) / usable_w).clamp(0.2, 0.8);
-                    }
-                    if sep_resp.double_clicked() {
-                        self.split_ratio = 0.5;
-                    }
-
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
-                        ui.set_clip_rect(right_rect);
-                        self.show_3d_pane(ui);
-                    });
-
-                    // Paint divider, grip, and subtle corner pane badges
-                    let pal = self.ui_theme.palette();
-                    let painter = ui.painter();
-                    painter.rect_filled(sep_rect, 0.0, pal.list_bg);
-                    let grip_col = if sep_resp.hovered() || sep_resp.dragged() {
-                        pal.wall_outline_selected
-                    } else {
-                        pal.list_stroke
-                    };
-                    let grip_rect = egui::Rect::from_center_size(
-                        sep_rect.center(),
-                        egui::vec2(2.0, 32.0),
-                    );
-                    painter.rect_filled(grip_rect, 1.0, grip_col);
-
-                    for (pane_rect, tag) in [(left_rect, "2D"), (right_rect, "3D")] {
-                        let badge_rect = egui::Rect::from_min_size(
-                            egui::Pos2::new(pane_rect.right() - 34.0, pane_rect.top() + 8.0),
-                            egui::vec2(26.0, 18.0),
-                        );
-                        painter.rect_filled(badge_rect, 4.0, pal.list_bg);
-                        painter.rect_stroke(
-                            badge_rect,
-                            4.0,
-                            egui::Stroke::new(1.0_f32, pal.list_stroke),
-                        );
-                        painter.text(
-                            badge_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            tag,
-                            egui::FontId::proportional(10.5),
-                            pal.axis_label,
-                        );
-                    }
-
-                    ui.advance_cursor_after_rect(total_rect);
-                }
-            });
-    }
-
-    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        if let Some(gl) = gl {
-            if let Some(renderer) = self.gl_renderer.lock().unwrap().take() {
-                renderer.destroy(gl);
-            }
-        }
     }
 }
 

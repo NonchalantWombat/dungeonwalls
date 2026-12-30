@@ -25,6 +25,13 @@ use crate::model::{
 };
 use crate::theme::UiTheme;
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CanvasTouchOptions {
+    pub touch_friendly: bool,
+    pub multi_select: bool,
+    pub erase_mode: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct WindowToolParams {
     pub width_squares: f32,
@@ -141,6 +148,7 @@ pub struct Canvas2DState {
     pub selected_vertex: Option<(u64, usize)>,
     draft: ActiveDraft,
     drag_op: Option<DragOperation>,
+    multi_touch_cooldown: u8,
 }
 
 impl Default for Canvas2DState {
@@ -152,11 +160,78 @@ impl Default for Canvas2DState {
             selected_vertex: None,
             draft: ActiveDraft::None,
             drag_op: None,
+            multi_touch_cooldown: 0,
         }
     }
 }
 
 impl Canvas2DState {
+    pub fn zoom_by(&mut self, factor: f32) {
+        self.px_per_sq = (self.px_per_sq * factor).clamp(6.0, 260.0);
+    }
+
+    pub fn active_polyline_point_count(&self) -> Option<(usize, bool)> {
+        if let ActiveDraft::Polyline { points, is_polygon } = &self.draft {
+            Some((points.len(), *is_polygon))
+        } else {
+            None
+        }
+    }
+
+    pub fn finish_polyline_draft(
+        &mut self,
+        scene: &mut SceneConfig,
+        selected_ids: &mut Vec<u64>,
+        undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
+    ) -> Option<Canvas2DAction> {
+        self.commit_polyline_draft(scene, selected_ids, undo_snapshot_cb)
+    }
+
+    pub fn close_polyline_draft(
+        &mut self,
+        scene: &mut SceneConfig,
+        selected_ids: &mut Vec<u64>,
+        undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
+    ) -> Option<Canvas2DAction> {
+        let can_close = matches!(
+            &self.draft,
+            ActiveDraft::Polyline { points, .. } if points.len() >= 3
+        );
+        if !can_close {
+            return None;
+        }
+        let draft = std::mem::replace(&mut self.draft, ActiveDraft::None);
+        if let ActiveDraft::Polyline { points, is_polygon } = draft {
+            undo_snapshot_cb(scene);
+            let pts: Vec<[f32; 2]> = points.iter().map(|p| p.to_array()).collect();
+            let n = scene.objects.len() + 1;
+            let id = if is_polygon {
+                scene.add_object(
+                    format!("Polygon {n}"),
+                    ShapeKind::Polygon {
+                        points: pts,
+                        holes: Vec::new(),
+                        regular_info: None,
+                    },
+                    crate::model::FillMode::Hollow,
+                )
+            } else {
+                scene.add_object(
+                    format!("Wall Loop {n}"),
+                    ShapeKind::StraightPolyline {
+                        points: pts,
+                        closed: true,
+                    },
+                    crate::model::FillMode::Hollow,
+                )
+            };
+            *selected_ids = vec![id];
+            return Some(Canvas2DAction::SceneModified {
+                status: Some("Created enclosed shape.".into()),
+            });
+        }
+        None
+    }
     pub fn fit_grid(&mut self, scene: &SceneConfig, rect: Rect) {
         let gw = scene.grid.width_squares.max(1.0);
         let gh = scene.grid.height_squares.max(1.0);
@@ -210,6 +285,7 @@ impl Canvas2DState {
         column_params: ColumnToolParams,
         pin_hole_params: PinHoleToolParams,
         connector_params: ConnectorToolParams,
+        touch: CanvasTouchOptions,
         ui_theme: UiTheme,
         selected_ids: &mut Vec<u64>,
         ref_tex: Option<(&egui::TextureHandle, u32, u32)>,
@@ -254,6 +330,29 @@ impl Canvas2DState {
             self.center_grid.y += delta.y / self.px_per_sq;
         }
 
+        // Multi-touch 2-finger pan & pinch zoom
+        let mt = ui.input(|i| i.multi_touch());
+        if let Some(mt) = mt {
+            if response.hovered() || response.dragged() || rect.contains(mt.start_pos) {
+                self.center_grid.x -= mt.translation_delta.x / self.px_per_sq;
+                self.center_grid.y += mt.translation_delta.y / self.px_per_sq;
+                if (mt.zoom_delta - 1.0).abs() > 1e-4 {
+                    let anchor = ui
+                        .input(|i| i.pointer.latest_pos())
+                        .filter(|p| rect.contains(*p))
+                        .unwrap_or(rect.center());
+                    let before_grid = self.screen_to_grid(anchor, rect);
+                    self.px_per_sq = (self.px_per_sq * mt.zoom_delta).clamp(6.0, 260.0);
+                    let after_grid = self.screen_to_grid(anchor, rect);
+                    self.center_grid += before_grid - after_grid;
+                }
+                self.drag_op = None;
+                self.multi_touch_cooldown = 4;
+            }
+        } else if self.multi_touch_cooldown > 0 {
+            self.multi_touch_cooldown -= 1;
+        }
+
         // Keyboard shortcuts during active draft
         if !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             if let Some(a) = self.commit_polyline_draft(scene, selected_ids, undo_snapshot_cb) {
@@ -267,7 +366,8 @@ impl Canvas2DState {
         let world_raw = pointer_pos.map(|p| self.screen_to_grid(p, rect));
         let world_snapped = world_raw.map(|w| snap_point_for_grid(w, &scene.grid));
 
-        // Handle tool interactions
+        // Handle tool interactions (suppressed during/right after multi-touch gestures)
+        if mt.is_none() && self.multi_touch_cooldown == 0 {
         if let (Some(p_screen), Some(w_raw), Some(w_snap)) =
             (pointer_pos, world_raw, world_snapped)
         {
@@ -280,6 +380,7 @@ impl Canvas2DState {
                         p_screen,
                         w_raw,
                         w_snap,
+                        touch,
                         scene,
                         selected_ids,
                         undo_snapshot_cb,
@@ -389,6 +490,7 @@ impl Canvas2DState {
                         w_raw,
                         door_width_squares,
                         door_height_pct,
+                        touch,
                         scene,
                         selected_ids,
                         undo_snapshot_cb,
@@ -404,6 +506,7 @@ impl Canvas2DState {
                         p_screen,
                         w_raw,
                         window_params,
+                        touch,
                         scene,
                         selected_ids,
                         undo_snapshot_cb,
@@ -418,6 +521,7 @@ impl Canvas2DState {
                         rect,
                         p_screen,
                         column_params,
+                        touch,
                         scene,
                         selected_ids,
                         undo_snapshot_cb,
@@ -433,6 +537,7 @@ impl Canvas2DState {
                         p_screen,
                         w_raw,
                         pin_hole_params,
+                        touch,
                         scene,
                         selected_ids,
                         undo_snapshot_cb,
@@ -456,6 +561,7 @@ impl Canvas2DState {
                     }
                 }
             }
+        }
         }
 
         // Draw everything
@@ -491,6 +597,7 @@ impl Canvas2DState {
         p_screen: Pos2,
         w_raw: Vec2,
         _w_snap: Vec2,
+        touch: CanvasTouchOptions,
         scene: &mut SceneConfig,
         selected_ids: &mut Vec<u64>,
         undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
@@ -503,7 +610,8 @@ impl Canvas2DState {
         {
             self.selected_vertex = None;
         }
-        let shift_or_ctrl = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+        let shift_or_ctrl =
+            touch.multi_select || ui.input(|i| i.modifiers.shift || i.modifiers.command);
 
         if response.drag_started_by(egui::PointerButton::Primary) || response.clicked() {
             let press_pos = ui
@@ -522,7 +630,8 @@ impl Canvas2DState {
                         && scene.is_floor_view_visible(o.floor_level)
                         && o.floor_level == active_floor
                 }) {
-                    if let Some(op) = self.find_handle_hit(obj, press_pos, press_world, rect) {
+                    if let Some(op) = self.find_handle_hit(obj, press_pos, press_world, rect, touch)
+                    {
                         self.selected_vertex = match &op {
                             DragOperation::MoveVertex {
                                 obj_id,
@@ -551,7 +660,11 @@ impl Canvas2DState {
 
             if !started_handle {
                 self.selected_vertex = None;
-                let tol = (12.0 / self.px_per_sq).max(0.18);
+                let tol = if touch.touch_friendly {
+                    (24.0 / self.px_per_sq).max(0.24)
+                } else {
+                    (12.0 / self.px_per_sq).max(0.18)
+                };
                 let hit_id = scene
                     .objects
                     .iter()
@@ -1081,10 +1194,12 @@ impl Canvas2DState {
         p_screen: Pos2,
         w_raw: Vec2,
         rect: Rect,
+        touch: CanvasTouchOptions,
     ) -> Option<DragOperation> {
-        let hit_r = 9.0_f32;
+        let hit_r = if touch.touch_friendly { 20.0_f32 } else { 9.0_f32 };
+        let rot_hit_r = if touch.touch_friendly { 22.0_f32 } else { 10.5_f32 };
         if let Some((pivot, _, knob_scr)) = self.rotation_handle_geometry(obj, rect) {
-            if knob_scr.distance(p_screen) <= 10.5 {
+            if knob_scr.distance(p_screen) <= rot_hit_r {
                 let d = w_raw - pivot;
                 let start_ang = if d.length_squared() > 1e-6 {
                     d.y.atan2(d.x)
@@ -1775,14 +1890,18 @@ impl Canvas2DState {
         w_raw: Vec2,
         door_width_squares: f32,
         door_height_pct: f32,
+        touch: CanvasTouchOptions,
         scene: &mut SceneConfig,
         selected_ids: &mut Vec<u64>,
         undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
     ) -> Canvas2DAction {
         let active_floor = scene.effective_active_floor();
-        if response.secondary_clicked() {
+        let remove_clicked = response.secondary_clicked()
+            || (touch.erase_mode && response.clicked_by(egui::PointerButton::Primary));
+        if remove_clicked {
             let mut hit_door: Option<(usize, usize)> = None;
             let mut best_px = f32::MAX;
+            let min_px = if touch.touch_friendly { 24.0 } else { 12.0 };
             for (oi, obj) in scene.objects.iter().enumerate().rev() {
                 if !scene.is_object_active_in_scene(obj)
                     || !scene.is_floor_view_visible(obj.floor_level)
@@ -1796,7 +1915,7 @@ impl Canvas2DState {
                 for (di, d) in obj.doors.iter().enumerate() {
                     if let Some((pos, _)) = sample_centerline_at_t(&pts, closed, d.t) {
                         let d_px = self.grid_to_screen(pos, rect).distance(p_screen);
-                        let max_px = (d.width_squares * 0.5 * self.px_per_sq).max(12.0);
+                        let max_px = (d.width_squares * 0.5 * self.px_per_sq).max(min_px);
                         if d_px <= max_px && d_px < best_px {
                             best_px = d_px;
                             hit_door = Some((oi, di));
@@ -1810,6 +1929,9 @@ impl Canvas2DState {
                 return Canvas2DAction::SceneModified {
                     status: Some("Removed door.".into()),
                 };
+            }
+            if touch.erase_mode {
+                return Canvas2DAction::None;
             }
         }
 
@@ -1860,14 +1982,18 @@ impl Canvas2DState {
         p_screen: Pos2,
         w_raw: Vec2,
         params: WindowToolParams,
+        touch: CanvasTouchOptions,
         scene: &mut SceneConfig,
         selected_ids: &mut Vec<u64>,
         undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
     ) -> Canvas2DAction {
         let active_floor = scene.effective_active_floor();
-        if response.secondary_clicked() {
+        let remove_clicked = response.secondary_clicked()
+            || (touch.erase_mode && response.clicked_by(egui::PointerButton::Primary));
+        if remove_clicked {
             let mut hit_win: Option<(usize, usize)> = None;
             let mut best_px = f32::MAX;
+            let min_px = if touch.touch_friendly { 24.0 } else { 12.0 };
             for (oi, obj) in scene.objects.iter().enumerate().rev() {
                 if !scene.is_object_active_in_scene(obj)
                     || !scene.is_floor_view_visible(obj.floor_level)
@@ -1881,7 +2007,7 @@ impl Canvas2DState {
                 for (wi, w) in obj.windows.iter().enumerate() {
                     if let Some((pos, _)) = sample_centerline_at_t(&pts, closed, w.t) {
                         let d_px = self.grid_to_screen(pos, rect).distance(p_screen);
-                        let max_px = (w.width_squares * 0.5 * self.px_per_sq).max(12.0);
+                        let max_px = (w.width_squares * 0.5 * self.px_per_sq).max(min_px);
                         if d_px <= max_px && d_px < best_px {
                             best_px = d_px;
                             hit_win = Some((oi, wi));
@@ -1895,6 +2021,9 @@ impl Canvas2DState {
                 return Canvas2DAction::SceneModified {
                     status: Some("Removed window.".into()),
                 };
+            }
+            if touch.erase_mode {
+                return Canvas2DAction::None;
             }
         }
 
@@ -1976,14 +2105,18 @@ impl Canvas2DState {
         rect: Rect,
         p_screen: Pos2,
         params: ColumnToolParams,
+        touch: CanvasTouchOptions,
         scene: &mut SceneConfig,
         selected_ids: &mut Vec<u64>,
         undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
     ) -> Canvas2DAction {
         let active_floor = scene.effective_active_floor();
-        if response.secondary_clicked() {
+        let remove_clicked = response.secondary_clicked()
+            || (touch.erase_mode && response.clicked_by(egui::PointerButton::Primary));
+        if remove_clicked {
             let mut hit_col: Option<(usize, usize)> = None;
             let mut best_px = f32::MAX;
+            let max_px = if touch.touch_friendly { 26.0 } else { 16.0 };
             for (oi, obj) in scene.objects.iter().enumerate().rev() {
                 if !scene.is_object_active_in_scene(obj)
                     || !scene.is_floor_view_visible(obj.floor_level)
@@ -1996,7 +2129,7 @@ impl Canvas2DState {
                 for (ci, col) in obj.columns.iter().enumerate() {
                     if let Some(&(pos_g, _)) = verts.get(col.vertex_idx) {
                         let d_px = self.grid_to_screen(pos_g, rect).distance(p_screen);
-                        if d_px <= 16.0 && d_px < best_px {
+                        if d_px <= max_px && d_px < best_px {
                             best_px = d_px;
                             hit_col = Some((oi, ci));
                         }
@@ -2009,6 +2142,9 @@ impl Canvas2DState {
                 return Canvas2DAction::SceneModified {
                     status: Some("Removed column.".into()),
                 };
+            }
+            if touch.erase_mode {
+                return Canvas2DAction::None;
             }
         }
 
@@ -2116,14 +2252,18 @@ impl Canvas2DState {
         p_screen: Pos2,
         w_raw: Vec2,
         params: PinHoleToolParams,
+        touch: CanvasTouchOptions,
         scene: &mut SceneConfig,
         selected_ids: &mut Vec<u64>,
         undo_snapshot_cb: &mut dyn FnMut(&SceneConfig),
     ) -> Canvas2DAction {
         let active_floor = scene.effective_active_floor();
-        if response.secondary_clicked() {
+        let remove_clicked = response.secondary_clicked()
+            || (touch.erase_mode && response.clicked_by(egui::PointerButton::Primary));
+        if remove_clicked {
             let mut hit_pin: Option<(usize, usize)> = None;
             let mut best_px = f32::MAX;
+            let max_px = if touch.touch_friendly { 24.0 } else { 14.0 };
             for (oi, obj) in scene.objects.iter().enumerate().rev() {
                 if !scene.is_object_active_in_scene(obj)
                     || !scene.is_floor_view_visible(obj.floor_level)
@@ -2137,7 +2277,7 @@ impl Canvas2DState {
                 for (pi, pin) in obj.pin_holes.iter().enumerate() {
                     if let Some((pos, _)) = sample_centerline_at_t(&pts, closed, pin.t) {
                         let d_px = self.grid_to_screen(pos, rect).distance(p_screen);
-                        if d_px <= 14.0 && d_px < best_px {
+                        if d_px <= max_px && d_px < best_px {
                             best_px = d_px;
                             hit_pin = Some((oi, pi));
                         }
@@ -2150,6 +2290,9 @@ impl Canvas2DState {
                 return Canvas2DAction::SceneModified {
                     status: Some("Removed alignment pin hole.".into()),
                 };
+            }
+            if touch.erase_mode {
+                return Canvas2DAction::None;
             }
         }
 

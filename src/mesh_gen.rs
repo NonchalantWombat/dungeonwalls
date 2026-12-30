@@ -38,6 +38,7 @@ pub struct MeshVertex {
 }
 
 pub const DEFAULT_PREVIEW_VERTEX_BUDGET: usize = 1_500_000;
+pub const MOBILE_PREVIEW_VERTEX_BUDGET: usize = 450_000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PreviewLodInfo {

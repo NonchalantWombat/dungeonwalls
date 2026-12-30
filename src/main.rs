@@ -93,17 +93,17 @@ mod tests {
     use crate::mesh_gen::{
         build_floor_mesh, build_scene_mesh, build_scene_mesh_with_options,
         build_single_object_mesh, door_opening_top_z, window_vertical_bounds_for_window,
-        MeshBuildOptions, WallMesh, DEFAULT_PREVIEW_VERTEX_BUDGET,
+        MeshBuildOptions, WallMesh, DEFAULT_PREVIEW_VERTEX_BUDGET, MOBILE_PREVIEW_VERTEX_BUDGET,
     };
     use crate::model::{
         BuildPlatePreset, ColumnMaterial, ColumnShape, ConnectorMaterial, DetailTextureMode,
         DoorFrameStyle, DoorSettingsOverride, FillMode, FloorConfig, FloorTexture, GlobalOverrides,
-        GridConfig, GridType, GrimeOverride, LadderConfig, ObjectOverrides, PolyRoofStyle, PresetTexture,
-        RailingMaterial, RectRoofStyle, ReferenceImageConfig, RegularPolyInfo, RocksConfig,
-        RoofConfig, RoofTexture, SceneConfig, ShapeKind, StairsConfig, SurfaceReliefOverride,
-        TopParamsOverride, TopStyle, VectorObject, ViewMode, WallColumn, WallConfig, WallDoor,
-        WallPinHole, WallWindow, WindowFrameStyle, WindowSettingsOverride, WindowShape, MAX_FLOORS,
-        MAX_GRID_SQUARES, MAX_ROOF_HEIGHT_MM,
+        GridConfig, GridType, GrimeOverride, LadderConfig, LayoutMode, ObjectOverrides,
+        PolyRoofStyle, PresetTexture, RailingMaterial, RectRoofStyle, ReferenceImageConfig,
+        RegularPolyInfo, RocksConfig, RoofConfig, RoofTexture, SceneConfig, ShapeKind,
+        StairsConfig, SurfaceReliefOverride, TopParamsOverride, TopStyle, VectorObject, ViewMode,
+        WallColumn, WallConfig, WallDoor, WallPinHole, WallWindow, WindowFrameStyle,
+        WindowSettingsOverride, WindowShape, MAX_FLOORS, MAX_GRID_SQUARES, MAX_ROOF_HEIGHT_MM,
     };
     use crate::stl::{to_ascii_stl, to_binary_stl};
     use crate::viewport::{build_wireframe_edge_indices, pick_object_id, OrbitCamera};
@@ -8367,5 +8367,78 @@ mod tests {
                 "expected hex floor engraving to differ from square floor for {gt:?}"
             );
         }
+    }
+
+    #[test]
+    fn responsive_mobile_layout_touch_helpers_and_mobile_lod_budget() {
+        // 1. LayoutMode classification across desktop, phone landscape, phone portrait, and tablet
+        let desktop = LayoutMode::from_viewport(1280.0, 800.0);
+        assert!(!desktop.compact && desktop.landscape);
+
+        let phone_land = LayoutMode::from_viewport(844.0, 390.0);
+        assert!(phone_land.compact && phone_land.landscape);
+
+        let phone_port = LayoutMode::from_viewport(390.0, 844.0);
+        assert!(phone_port.compact && !phone_port.landscape);
+
+        let wide_short = LayoutMode::from_viewport(1000.0, 460.0);
+        assert!(wide_short.compact && wide_short.landscape);
+
+        let narrow_tablet = LayoutMode::from_viewport(800.0, 700.0);
+        assert!(narrow_tablet.compact && narrow_tablet.landscape);
+
+        // 2. Touch zoom clamping & draft helper safety
+        let mut c2d = Canvas2DState::default();
+        let start_z = c2d.px_per_sq;
+        c2d.zoom_by(1.25);
+        assert!(c2d.px_per_sq > start_z);
+        c2d.zoom_by(100.0);
+        assert!((c2d.px_per_sq - 260.0).abs() < 1e-4);
+        c2d.zoom_by(0.0001);
+        assert!((c2d.px_per_sq - 6.0).abs() < 1e-4);
+        assert!(c2d.active_polyline_point_count().is_none());
+
+        let mut s = SceneConfig::empty();
+        let mut sel = Vec::new();
+        assert!(c2d.finish_polyline_draft(&mut s, &mut sel, &mut |_| {}).is_none());
+        assert!(c2d.close_polyline_draft(&mut s, &mut sel, &mut |_| {}).is_none());
+
+        // 3. Mobile LOD budget is strictly tighter than desktop and stays watertight
+        assert!(MOBILE_PREVIEW_VERTEX_BUDGET < DEFAULT_PREVIEW_VERTEX_BUDGET);
+        s.grid.width_squares = 32.0;
+        s.grid.height_squares = 24.0;
+        s.wall.height_mm = 120.0;
+        s.texture.preset = PresetTexture::Cobblestone;
+        s.texture.relief_depth_mm = 1.2;
+        s.texture.mesh_step_mm = 0.8;
+        s.floors.enabled = true;
+        s.floors.count = 3;
+        for f in 0..3 {
+            s.floors.active_floor = f;
+            s.add_object(
+                format!("MobKeep{f}"),
+                ShapeKind::Rectangle {
+                    min: [2.0, 2.0],
+                    max: [14.0, 10.0],
+                    rotation_rad: 0.0,
+                },
+                FillMode::Hollow,
+            );
+        }
+        let hm = Heightmap::from_preset(PresetTexture::Cobblestone).expect("cobblestone preset");
+        let mob_mesh = build_scene_mesh_with_options(
+            &s,
+            Some(&hm),
+            MeshBuildOptions {
+                geometry_only: false,
+                respect_floor_visibility: true,
+                preview_vertex_budget: Some(MOBILE_PREVIEW_VERTEX_BUDGET),
+            },
+        );
+        assert!(
+            mob_mesh.preview_lod.is_some(),
+            "Expected mobile LOD budget to engage on large 3-floor textured scene"
+        );
+        assert_watertight_2_manifold(&mob_mesh, "mobile_lod_preview");
     }
 }

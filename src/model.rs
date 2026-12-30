@@ -43,6 +43,21 @@ impl ViewMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutMode {
+    pub compact: bool,
+    pub landscape: bool,
+}
+
+impl LayoutMode {
+    pub fn from_viewport(width: f32, height: f32) -> Self {
+        Self {
+            compact: width < 960.0 || height < 540.0,
+            landscape: width >= height,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DrawTool {
     Select,

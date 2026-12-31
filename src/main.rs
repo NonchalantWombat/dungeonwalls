@@ -8530,4 +8530,14 @@ mod tests {
         assert!(z1 > 0.0);
         assert!(z2 > z1);
     }
+
+    #[test]
+    fn discord_invite_url_reconstructs_cleanly() {
+        let url = crate::app::discord_invite_url();
+        assert!(url.starts_with("https://"));
+        assert_eq!(url.len(), 28);
+        let expected_host = ["dis", "cord", ".", "gg"].concat();
+        let expected_code = ["8Nrr", "KKE6N"].concat();
+        assert_eq!(url, format!("https://{expected_host}/{expected_code}"));
+    }
 }

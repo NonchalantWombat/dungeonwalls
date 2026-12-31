@@ -1845,69 +1845,151 @@ impl DungeonWallsApp {
     }
 
     fn show_external_links(&self, ui: &mut egui::Ui, ctx: &egui::Context, compact: bool) {
+        let two_rows = !compact && ctx.screen_rect().width() < 1360.0;
+
+        let make_tip_btn = |min_w: f32, h: f32, font_sz: f32| {
+            egui::Button::new(
+                egui::RichText::new("Open to Tips ☕")
+                    .color(egui::Color32::BLACK)
+                    .strong()
+                    .size(font_sz),
+            )
+            .fill(egui::Color32::from_rgb(0xFF, 0xDD, 0x00))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::BLACK))
+            .rounding(egui::Rounding::same(6.0))
+            .min_size(egui::vec2(min_w, h))
+        };
+
+        let make_gh_btn = |min_w: f32, h: f32, font_sz: f32| {
+            egui::Button::new(
+                egui::RichText::new("GitHub")
+                    .color(egui::Color32::WHITE)
+                    .strong()
+                    .size(font_sz),
+            )
+            .fill(egui::Color32::from_rgb(0x24, 0x29, 0x2F))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgb(0x6E, 0x76, 0x81),
+            ))
+            .rounding(egui::Rounding::same(6.0))
+            .min_size(egui::vec2(min_w, h))
+        };
+
+        let make_discord_btn = |min_w: f32, h: f32, font_sz: f32| {
+            egui::Button::new(
+                egui::RichText::new("Discord")
+                    .color(egui::Color32::WHITE)
+                    .strong()
+                    .size(font_sz),
+            )
+            .fill(egui::Color32::from_rgb(0x58, 0x65, 0xF2))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgb(0x8E, 0xA1, 0xE1),
+            ))
+            .rounding(egui::Rounding::same(6.0))
+            .min_size(egui::vec2(min_w, h))
+        };
+
+        let make_dice_btn = |min_w: f32, h: f32, font_sz: f32| {
+            egui::Button::new(
+                egui::RichText::new("DiceCraft")
+                    .color(egui::Color32::from_rgb(0xDC, 0xEC, 0xFF))
+                    .strong()
+                    .size(font_sz),
+            )
+            .fill(egui::Color32::from_rgb(0x24, 0x44, 0x76))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgb(0x5C, 0x9C, 0xE4),
+            ))
+            .rounding(egui::Rounding::same(6.0))
+            .min_size(egui::vec2(min_w, h))
+        };
+
+        if two_rows {
+            let h = 24.0_f32;
+            let font_sz = 12.5_f32;
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(make_tip_btn(122.0, h, font_sz))
+                        .on_hover_text("Support DungeonWalls on Buy Me a Coffee")
+                        .clicked()
+                    {
+                        open_external_url_safe(
+                            ctx,
+                            "https://www.buymeacoffee.com/NonchalantWombat",
+                        );
+                    }
+                    if ui
+                        .add(make_dice_btn(110.0, h, font_sz))
+                        .on_hover_text("Design 3D-printable polyhedral dice at dicecraft.studio")
+                        .clicked()
+                    {
+                        open_external_url_safe(ctx, "https://dicecraft.studio");
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(make_gh_btn(122.0, h, font_sz))
+                        .on_hover_text(
+                            "View source & releases on GitHub (NonchalantWombat/dungeonwalls)",
+                        )
+                        .clicked()
+                    {
+                        open_external_url_safe(
+                            ctx,
+                            "https://github.com/NonchalantWombat/dungeonwalls",
+                        );
+                    }
+                    if ui
+                        .add(make_discord_btn(110.0, h, font_sz))
+                        .on_hover_text("Join the community on Discord (opens in a new tab)")
+                        .clicked()
+                    {
+                        open_external_url_safe(ctx, &discord_invite_url());
+                    }
+                });
+            });
+            return;
+        }
+
         let h = if compact { 30.0 } else { 32.0 };
-        let tip_btn = egui::Button::new(
-            egui::RichText::new("Open to Tips ☕")
-                .color(egui::Color32::BLACK)
-                .strong()
-                .size(if compact { 12.5 } else { 14.0 }),
-        )
-        .fill(egui::Color32::from_rgb(0xFF, 0xDD, 0x00))
-        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::BLACK))
-        .rounding(egui::Rounding::same(6.0))
-        .min_size(egui::vec2(if compact { 112.0 } else { 130.0 }, h));
+        let font_sz = if compact { 12.5 } else { 14.0 };
+
         if ui
-            .add(tip_btn)
+            .add(make_tip_btn(if compact { 112.0 } else { 130.0 }, h, font_sz))
             .on_hover_text("Support DungeonWalls on Buy Me a Coffee")
             .clicked()
         {
-            ctx.open_url(egui::OpenUrl::new_tab(
-                "https://www.buymeacoffee.com/NonchalantWombat",
-            ));
+            open_external_url_safe(ctx, "https://www.buymeacoffee.com/NonchalantWombat");
         }
 
-        let gh_btn = egui::Button::new(
-            egui::RichText::new("GitHub")
-                .color(egui::Color32::WHITE)
-                .strong()
-                .size(if compact { 12.5 } else { 14.0 }),
-        )
-        .fill(egui::Color32::from_rgb(0x24, 0x29, 0x2F))
-        .stroke(egui::Stroke::new(
-            1.0_f32,
-            egui::Color32::from_rgb(0x6E, 0x76, 0x81),
-        ))
-        .rounding(egui::Rounding::same(6.0))
-        .min_size(egui::vec2(if compact { 68.0 } else { 78.0 }, h));
         if ui
-            .add(gh_btn)
+            .add(make_gh_btn(if compact { 68.0 } else { 78.0 }, h, font_sz))
             .on_hover_text("View source & releases on GitHub (NonchalantWombat/dungeonwalls)")
             .clicked()
         {
-            ctx.open_url(egui::OpenUrl::new_tab(
-                "https://github.com/NonchalantWombat/dungeonwalls",
-            ));
+            open_external_url_safe(ctx, "https://github.com/NonchalantWombat/dungeonwalls");
         }
 
-        let dice_btn = egui::Button::new(
-            egui::RichText::new("DiceCraft")
-                .color(egui::Color32::from_rgb(0xDC, 0xEC, 0xFF))
-                .strong()
-                .size(if compact { 12.5 } else { 14.0 }),
-        )
-        .fill(egui::Color32::from_rgb(0x24, 0x44, 0x76))
-        .stroke(egui::Stroke::new(
-            1.0_f32,
-            egui::Color32::from_rgb(0x5C, 0x9C, 0xE4),
-        ))
-        .rounding(egui::Rounding::same(6.0))
-        .min_size(egui::vec2(if compact { 80.0 } else { 92.0 }, h));
         if ui
-            .add(dice_btn)
+            .add(make_discord_btn(if compact { 72.0 } else { 82.0 }, h, font_sz))
+            .on_hover_text("Join the community on Discord (opens in a new tab)")
+            .clicked()
+        {
+            open_external_url_safe(ctx, &discord_invite_url());
+        }
+
+        if ui
+            .add(make_dice_btn(if compact { 80.0 } else { 92.0 }, h, font_sz))
             .on_hover_text("Design 3D-printable polyhedral dice at dicecraft.studio")
             .clicked()
         {
-            ctx.open_url(egui::OpenUrl::new_tab("https://dicecraft.studio"));
+            open_external_url_safe(ctx, "https://dicecraft.studio");
         }
     }
 
@@ -2715,14 +2797,19 @@ impl eframe::App for DungeonWallsApp {
                 bottom_bar_top = bot_resp.response.rect.top();
             }
         } else {
-            // Desktop Top toolbar (DiceCraft 2-row studio layout + top-right Tips / GitHub / DiceCraft links)
+            // Desktop Top toolbar (DiceCraft 2-row studio layout + top-right Tips / GitHub / Discord / DiceCraft links)
             egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     draw_dungeonwalls_icon(ui, 52.0, self.ui_theme);
                     ui.separator();
 
-                    let mid_max_w = (ui.available_width() - 326.0).max(240.0);
+                    let ext_links_reserve = if ctx.screen_rect().width() < 1360.0 {
+                        256.0
+                    } else {
+                        420.0
+                    };
+                    let mid_max_w = (ui.available_width() - ext_links_reserve).max(240.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(mid_max_w);
                         // Row 1: View Mode Toggle (2D / 3D / Split) + 2D Vector Tools + Undo/Redo + Demo/Clear
@@ -8382,4 +8469,40 @@ where
         Ok(()) => on_done(format!("Downloaded {default_name}")),
         Err(e) => on_done(format!("Browser download failed: {e:?}")),
     }
+}
+
+/// Reconstruct the Discord invite URL at click time so neither source nor compiled
+/// binaries contain a contiguous invite literal for automated scrapers.
+pub(crate) fn discord_invite_url() -> String {
+    const PARTS_REV: [&str; 7] = ["sptth", "//:", "drocsid", "gg.", "/", "rrN8", "N6EKK"];
+    let mut url = String::with_capacity(32);
+    for part in PARTS_REV {
+        for ch in part.chars().rev() {
+            url.push(ch);
+        }
+    }
+    url
+}
+
+#[cfg(target_arch = "wasm32")]
+fn open_external_url_safe(ctx: &egui::Context, url: &str) {
+    use wasm_bindgen::JsCast;
+    let opened = (|| -> Result<(), wasm_bindgen::JsValue> {
+        let window = web_sys::window().ok_or("no window")?;
+        let document = window.document().ok_or("no document")?;
+        let a: web_sys::HtmlAnchorElement = document.create_element("a")?.dyn_into()?;
+        a.set_href(url);
+        a.set_target("_blank");
+        a.set_rel("noopener noreferrer nofollow");
+        a.click();
+        Ok(())
+    })();
+    if opened.is_err() {
+        ctx.open_url(egui::OpenUrl::new_tab(url));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_external_url_safe(ctx: &egui::Context, url: &str) {
+    ctx.open_url(egui::OpenUrl::new_tab(url));
 }

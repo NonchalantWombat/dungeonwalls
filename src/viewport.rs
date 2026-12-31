@@ -1,3 +1,6 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Vec3, Vec4};
 
@@ -9,6 +12,8 @@ use crate::theme::UiTheme;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RefPlaneQuad {
+    pub floor_level: u32,
+    pub z_mm: f32,
     pub min_mm: [f32; 2],
     pub max_mm: [f32; 2],
     pub opacity: f32,
@@ -183,8 +188,7 @@ pub struct WallGlRenderer {
     ref_program: glow::Program,
     ref_vao: glow::VertexArray,
     ref_vbo: glow::Buffer,
-    ref_tex: Option<glow::Texture>,
-    uploaded_ref_gen: u64,
+    ref_textures: HashMap<u32, (glow::Texture, u64)>,
 
     last_upload_error: Option<String>,
 }
@@ -444,8 +448,7 @@ void main() {{
                 ref_program,
                 ref_vao,
                 ref_vbo,
-                ref_tex: None,
-                uploaded_ref_gen: 0,
+                ref_textures: HashMap::new(),
                 last_upload_error: None,
             }
         }
@@ -709,69 +712,109 @@ void main() {{
         self.uploaded_grid_gen = generation;
     }
 
-    pub fn upload_reference_image_if_needed(
+    pub fn upload_reference_images_if_needed(
         &mut self,
         gl: &glow::Context,
-        img: Option<&ReferenceImageData>,
-        generation: u64,
+        images: &[(u32, Arc<ReferenceImageData>, u64)],
     ) {
-        if self.uploaded_ref_gen == generation {
-            return;
-        }
+        let active_floors: HashSet<u32> = images.iter().map(|(f, _, _)| *f).collect();
+        let stale_floors: Vec<u32> = self
+            .ref_textures
+            .keys()
+            .copied()
+            .filter(|f| !active_floors.contains(f))
+            .collect();
         unsafe {
-            match img {
-                None => {
-                    if let Some(tex) = self.ref_tex.take() {
-                        gl.delete_texture(tex);
-                    }
-                }
-                Some(data) => {
-                    let tex = match self.ref_tex {
-                        Some(t) => t,
-                        None => {
-                            let t = gl.create_texture().expect("Cannot create reference texture");
-                            self.ref_tex = Some(t);
-                            t
-                        }
-                    };
-                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                    gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_MIN_FILTER,
-                        glow::LINEAR as i32,
-                    );
-                    gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_MAG_FILTER,
-                        glow::LINEAR as i32,
-                    );
-                    gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_WRAP_S,
-                        glow::CLAMP_TO_EDGE as i32,
-                    );
-                    gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_WRAP_T,
-                        glow::CLAMP_TO_EDGE as i32,
-                    );
-                    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-                    gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        glow::RGBA8 as i32,
-                        data.width as i32,
-                        data.height as i32,
-                        0,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        Some(&data.rgba),
-                    );
-                    gl.bind_texture(glow::TEXTURE_2D, None);
+            for f in stale_floors {
+                if let Some((tex, _)) = self.ref_textures.remove(&f) {
+                    gl.delete_texture(tex);
                 }
             }
+            for (floor, data, gen) in images {
+                if self.ref_textures.get(floor).is_some_and(|&(_, g)| g == *gen) {
+                    continue;
+                }
+                let tex = match self.ref_textures.get(floor) {
+                    Some(&(t, _)) => t,
+                    None => gl.create_texture().expect("Cannot create reference texture"),
+                };
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::LINEAR as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MAG_FILTER,
+                    glow::LINEAR as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_WRAP_S,
+                    glow::CLAMP_TO_EDGE as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_WRAP_T,
+                    glow::CLAMP_TO_EDGE as i32,
+                );
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    data.width as i32,
+                    data.height as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    Some(&data.rgba),
+                );
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                self.ref_textures.insert(*floor, (tex, *gen));
+            }
         }
-        self.uploaded_ref_gen = generation;
+    }
+
+    unsafe fn draw_ref_quad(&self, gl: &glow::Context, mvp: &Mat4, quad: &RefPlaneQuad) {
+        let Some(&(tex, _)) = self.ref_textures.get(&quad.floor_level) else {
+            return;
+        };
+        let z = quad.z_mm;
+        let [x0, y0] = quad.min_mm;
+        let [x1, y1] = quad.max_mm;
+        let verts = [
+            RefVertex { pos: [x0, y0, z], uv: [0.0, 1.0] },
+            RefVertex { pos: [x1, y0, z], uv: [1.0, 1.0] },
+            RefVertex { pos: [x1, y1, z], uv: [1.0, 0.0] },
+            RefVertex { pos: [x0, y0, z], uv: [0.0, 1.0] },
+            RefVertex { pos: [x1, y1, z], uv: [1.0, 0.0] },
+            RefVertex { pos: [x0, y1, z], uv: [0.0, 0.0] },
+        ];
+        gl.use_program(Some(self.ref_program));
+        gl.bind_vertex_array(Some(self.ref_vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.ref_vbo));
+        let bytes = std::slice::from_raw_parts(
+            verts.as_ptr() as *const u8,
+            std::mem::size_of_val(&verts),
+        );
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::DYNAMIC_DRAW);
+
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+
+        let loc_mvp = gl.get_uniform_location(self.ref_program, "u_mvp");
+        let loc_tex = gl.get_uniform_location(self.ref_program, "u_tex");
+        let loc_op = gl.get_uniform_location(self.ref_program, "u_opacity");
+        gl.uniform_matrix_4_f32_slice(loc_mvp.as_ref(), false, mvp.as_ref());
+        gl.uniform_1_i32(loc_tex.as_ref(), 0);
+        gl.uniform_1_f32(loc_op.as_ref(), quad.opacity.clamp(0.0, 1.0));
+
+        gl.draw_arrays(glow::TRIANGLES, 0, 6);
+
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.bind_vertex_array(None);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -783,7 +826,7 @@ void main() {{
         wall_color: [f32; 3],
         top_color: [f32; 3],
         selected_ids: &[u64],
-        ref_plane: Option<RefPlaneQuad>,
+        ref_planes: &[RefPlaneQuad],
         wireframe: bool,
         active_floor_z: f32,
         lower_floor_opacity: f32,
@@ -799,44 +842,16 @@ void main() {{
             gl.depth_func(glow::LESS);
             gl.clear(glow::DEPTH_BUFFER_BIT);
 
-            // Draw optional 3D reference battlemap quad beneath the grid & walls
-            if let (Some(tex), Some(quad)) = (self.ref_tex, ref_plane) {
-                let z = -0.05_f32;
-                let [x0, y0] = quad.min_mm;
-                let [x1, y1] = quad.max_mm;
-                let verts = [
-                    RefVertex { pos: [x0, y0, z], uv: [0.0, 1.0] },
-                    RefVertex { pos: [x1, y0, z], uv: [1.0, 1.0] },
-                    RefVertex { pos: [x1, y1, z], uv: [1.0, 0.0] },
-                    RefVertex { pos: [x0, y0, z], uv: [0.0, 1.0] },
-                    RefVertex { pos: [x1, y1, z], uv: [1.0, 0.0] },
-                    RefVertex { pos: [x0, y1, z], uv: [0.0, 0.0] },
-                ];
+            // Draw ground-floor reference battlemap quad(s) beneath the grid & walls
+            let has_ground_refs = ref_planes.iter().any(|q| q.z_mm < 0.0);
+            if has_ground_refs {
                 gl.enable(glow::BLEND);
                 gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-                gl.use_program(Some(self.ref_program));
-                gl.bind_vertex_array(Some(self.ref_vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.ref_vbo));
-                let bytes = std::slice::from_raw_parts(
-                    verts.as_ptr() as *const u8,
-                    std::mem::size_of_val(&verts),
-                );
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::DYNAMIC_DRAW);
-
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-
-                let loc_mvp = gl.get_uniform_location(self.ref_program, "u_mvp");
-                let loc_tex = gl.get_uniform_location(self.ref_program, "u_tex");
-                let loc_op = gl.get_uniform_location(self.ref_program, "u_opacity");
-                gl.uniform_matrix_4_f32_slice(loc_mvp.as_ref(), false, mvp.as_ref());
-                gl.uniform_1_i32(loc_tex.as_ref(), 0);
-                gl.uniform_1_f32(loc_op.as_ref(), quad.opacity.clamp(0.0, 1.0));
-
-                gl.draw_arrays(glow::TRIANGLES, 0, 6);
-
-                gl.bind_texture(glow::TEXTURE_2D, None);
-                gl.bind_vertex_array(None);
+                gl.depth_mask(false);
+                for quad in ref_planes.iter().filter(|q| q.z_mm < 0.0) {
+                    self.draw_ref_quad(gl, &mvp, quad);
+                }
+                gl.depth_mask(true);
                 gl.disable(glow::BLEND);
             }
 
@@ -968,6 +983,30 @@ void main() {{
                 gl.disable(glow::CULL_FACE);
             }
 
+            // Draw elevated upper-floor battlemap reference quads back-to-front relative to camera Z
+            let mut upper_refs: Vec<RefPlaneQuad> = ref_planes
+                .iter()
+                .copied()
+                .filter(|q| q.z_mm >= 0.0)
+                .collect();
+            if !upper_refs.is_empty() {
+                upper_refs.sort_by(|a, b| {
+                    (b.z_mm - eye.z)
+                        .abs()
+                        .total_cmp(&(a.z_mm - eye.z).abs())
+                });
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                gl.depth_func(glow::LEQUAL);
+                gl.depth_mask(false);
+                for quad in &upper_refs {
+                    self.draw_ref_quad(gl, &mvp, quad);
+                }
+                gl.depth_mask(true);
+                gl.depth_func(glow::LESS);
+                gl.disable(glow::BLEND);
+            }
+
             gl.use_program(None);
             gl.disable(glow::DEPTH_TEST);
         }
@@ -988,7 +1027,7 @@ void main() {{
             gl.delete_program(self.ref_program);
             gl.delete_vertex_array(self.ref_vao);
             gl.delete_buffer(self.ref_vbo);
-            if let Some(tex) = self.ref_tex {
+            for &(tex, _) in self.ref_textures.values() {
                 gl.delete_texture(tex);
             }
         }

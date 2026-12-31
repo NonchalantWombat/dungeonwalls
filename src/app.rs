@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
@@ -24,7 +24,7 @@ use crate::model::{
     GrimeOverride, LadderConfig, LayoutMode, PolyRoofStyle, PolygonToolMode, PresetTexture,
     RailingMaterial, RectRoofStyle, RocksConfig, RoofConfig, RoofTexture, SceneConfig, ShapeKind,
     StairsConfig, SurfaceReliefOverride, TopParamsOverride, TopStyle, ViewMode, WindowFrameStyle,
-    WindowSettingsOverride, WindowShape, MM_PER_INCH,
+    WindowSettingsOverride, WindowShape, MAX_FLOORS, MM_PER_INCH,
 };
 use crate::stl::{to_ascii_stl, to_binary_stl};
 use crate::theme::{ThemePalette, UiTheme, UI_THEME_STORAGE_KEY};
@@ -32,7 +32,10 @@ use crate::viewport::{pick_object_id, OrbitCamera, RefPlaneQuad, WallGlRenderer}
 
 enum AsyncEvent {
     LoadedImage { name: String, bytes: Vec<u8> },
-    LoadedReferenceImage { name: String, bytes: Vec<u8> },
+    LoadedReferenceImages {
+        start_floor: u32,
+        files: Vec<(String, Vec<u8>)>,
+    },
     LoadedScene(SceneConfig),
     Status(String),
 }
@@ -96,10 +99,11 @@ pub struct DungeonWallsApp {
     active_heightmap: Option<Heightmap>,
     heightmap_preview_tex: Option<egui::TextureHandle>,
 
-    ref_image_data: Option<Arc<ReferenceImageData>>,
-    ref_image_tex: Option<egui::TextureHandle>,
-    ref_image_generation: u64,
-    dirty_ref_tex: bool,
+    ref_images: HashMap<u32, Arc<ReferenceImageData>>,
+    ref_image_texes: HashMap<u32, egui::TextureHandle>,
+    ref_image_generations: HashMap<u32, u64>,
+    dirty_ref_floors: HashSet<u32>,
+    next_ref_gen: u64,
 
     mesh: Arc<WallMesh>,
     mesh_generation: u64,
@@ -201,10 +205,11 @@ impl DungeonWallsApp {
             custom_heightmap: None,
             active_heightmap,
             heightmap_preview_tex: None,
-            ref_image_data: None,
-            ref_image_tex: None,
-            ref_image_generation: 1,
-            dirty_ref_tex: false,
+            ref_images: HashMap::new(),
+            ref_image_texes: HashMap::new(),
+            ref_image_generations: HashMap::new(),
+            dirty_ref_floors: HashSet::new(),
+            next_ref_gen: 1,
             mesh: Arc::new(WallMesh::default()),
             mesh_generation: 1,
             grid_generation: 1,
@@ -705,23 +710,26 @@ impl DungeonWallsApp {
     }
 
     fn rebuild_ref_tex_if_needed(&mut self, ctx: &egui::Context) {
-        if !self.dirty_ref_tex {
+        if self.dirty_ref_floors.is_empty() {
             return;
         }
-        if let Some(data) = &self.ref_image_data {
-            let img = egui::ColorImage::from_rgba_unmultiplied(
-                [data.width as usize, data.height as usize],
-                &data.rgba,
-            );
-            self.ref_image_tex = Some(ctx.load_texture(
-                "dungeonwalls_ref_battlemap",
-                img,
-                egui::TextureOptions::LINEAR,
-            ));
-        } else {
-            self.ref_image_tex = None;
+        let floors: Vec<u32> = self.dirty_ref_floors.drain().collect();
+        for floor in floors {
+            if let Some(data) = self.ref_images.get(&floor) {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [data.width as usize, data.height as usize],
+                    &data.rgba,
+                );
+                let tex = ctx.load_texture(
+                    format!("dungeonwalls_ref_battlemap_f{floor}"),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.ref_image_texes.insert(floor, tex);
+            } else {
+                self.ref_image_texes.remove(&floor);
+            }
         }
-        self.dirty_ref_tex = false;
     }
 
     fn rebuild_heightmap_if_needed(&mut self, ctx: &egui::Context) {
@@ -825,24 +833,97 @@ impl DungeonWallsApp {
                         }
                     }
                 }
-                AsyncEvent::LoadedReferenceImage { name, bytes } => {
-                    match ReferenceImageData::from_image_bytes(&bytes) {
-                        Ok(data) => {
-                            let w = data.width;
-                            let h = data.height;
-                            self.scene.reference_image.name = Some(name.clone());
-                            self.scene.reference_image.visible = true;
-                            self.scene.reference_image.fit_to_grid(&self.scene.grid, w, h);
-                            self.ref_image_data = Some(Arc::new(data));
-                            self.ref_image_generation += 1;
-                            self.dirty_ref_tex = true;
-                            self.status_message = format!(
-                                "Imported battlemap '{name}' ({w}×{h} px), centered & scaled to grid."
-                            );
+                AsyncEvent::LoadedReferenceImages {
+                    start_floor,
+                    mut files,
+                } => {
+                    if files.len() > 1 {
+                        files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+                    }
+                    let mut imported: Vec<(u32, String, u32, u32)> = Vec::new();
+                    let mut errors: Vec<String> = Vec::new();
+                    let mut skipped_over_max = 0usize;
+                    let prev_floors_enabled = self.scene.floors.enabled;
+                    let prev_floors_count = self.scene.floors.count;
+
+                    for (idx, (name, bytes)) in files.into_iter().enumerate() {
+                        let target_floor = start_floor.saturating_add(idx as u32);
+                        if target_floor >= MAX_FLOORS {
+                            skipped_over_max += 1;
+                            continue;
                         }
-                        Err(e) => {
-                            self.status_message = e;
+                        match ReferenceImageData::from_image_bytes(&bytes) {
+                            Ok(data) => {
+                                let w = data.width;
+                                let h = data.height;
+                                if target_floor > 0 {
+                                    self.scene.floors.enabled = true;
+                                    self.scene.floors.count = self
+                                        .scene
+                                        .floors
+                                        .count
+                                        .max(target_floor + 1)
+                                        .min(MAX_FLOORS);
+                                    self.scene.floors.set_floor_visible(target_floor, true);
+                                }
+                                let grid_snap = self.scene.grid.clone();
+                                let cfg = self.scene.reference_image_for_floor_mut(target_floor);
+                                cfg.name = Some(name.clone());
+                                cfg.visible = true;
+                                cfg.fit_to_grid(&grid_snap, w, h);
+                                self.ref_images.insert(target_floor, Arc::new(data));
+                                self.next_ref_gen += 1;
+                                self.ref_image_generations
+                                    .insert(target_floor, self.next_ref_gen);
+                                self.dirty_ref_floors.insert(target_floor);
+                                imported.push((target_floor, name, w, h));
+                            }
+                            Err(e) => {
+                                errors.push(format!("{name}: {e}"));
+                            }
                         }
+                    }
+
+                    if self.scene.floors.enabled != prev_floors_enabled
+                        || self.scene.floors.count != prev_floors_count
+                    {
+                        self.dirty_mesh = true;
+                        self.grid_generation += 1;
+                    }
+
+                    if imported.len() == 1 && errors.is_empty() && skipped_over_max == 0 {
+                        let (fl, ref name, w, h) = imported[0];
+                        self.status_message = format!(
+                            "Imported battlemap '{name}' ({w}×{h} px) onto Floor {}.",
+                            fl + 1
+                        );
+                    } else if !imported.is_empty() {
+                        let first_fl = imported.first().map(|x| x.0 + 1).unwrap_or(1);
+                        let last_fl = imported.last().map(|x| x.0 + 1).unwrap_or(first_fl);
+                        let range_txt = if first_fl == last_fl {
+                            format!("Floor {first_fl}")
+                        } else {
+                            format!("Floors {first_fl}–{last_fl}")
+                        };
+                        let mut msg = format!(
+                            "Imported {} battlemap(s) onto {range_txt}.",
+                            imported.len()
+                        );
+                        if skipped_over_max > 0 {
+                            msg.push_str(&format!(
+                                " Skipped {skipped_over_max} past max ({MAX_FLOORS} floors)."
+                            ));
+                        }
+                        if !errors.is_empty() {
+                            msg.push_str(&format!(" {} failed.", errors.len()));
+                        }
+                        self.status_message = msg;
+                    } else if !errors.is_empty() {
+                        self.status_message = errors.join(" | ");
+                    } else if skipped_over_max > 0 {
+                        self.status_message = format!(
+                            "Skipped {skipped_over_max} image(s): exceeds max of {MAX_FLOORS} floors."
+                        );
                     }
                 }
                 AsyncEvent::LoadedScene(loaded) => {
@@ -899,15 +980,17 @@ impl DungeonWallsApp {
     }
 
     fn trigger_open_reference_image(&self) {
+        let start_floor = self.scene.effective_active_floor();
         let inbox = self.async_inbox.clone();
-        spawn_file_pick(
-            "Import Battlemap / Reference Image",
+        let title = format!("Import Battlemap Image(s) for Floor {}+", start_floor + 1);
+        spawn_multi_file_pick(
+            &title,
             &["png", "jpg", "jpeg", "bmp", "webp", "tga"],
-            move |name, bytes| {
+            move |files| {
                 inbox
                     .lock()
                     .unwrap()
-                    .push(AsyncEvent::LoadedReferenceImage { name, bytes });
+                    .push(AsyncEvent::LoadedReferenceImages { start_floor, files });
             },
         );
     }
@@ -1151,7 +1234,11 @@ impl DungeonWallsApp {
         let pane_rect = ui.available_rect_before_wrap();
         let mut pending_undo: Option<SceneConfig> = None;
         let mut sel = std::mem::take(&mut self.selected_ids);
-        let ref_tex = match (&self.ref_image_tex, &self.ref_image_data) {
+        let active_f = self.scene.effective_active_floor();
+        let ref_tex = match (
+            self.ref_image_texes.get(&active_f),
+            self.ref_images.get(&active_f),
+        ) {
             (Some(tex), Some(data)) => Some((tex, data.width, data.height)),
             _ => None,
         };
@@ -1332,24 +1419,49 @@ impl DungeonWallsApp {
         let ui_theme = self.ui_theme;
         let selected_ids = self.selected_ids.clone();
         let wireframe = self.wireframe;
-        let ref_data = self.ref_image_data.clone();
-        let ref_gen = self.ref_image_generation;
-        let ref_plane = if self.scene.reference_image.visible && self.scene.reference_image.show_in_3d {
-            ref_data.as_ref().map(|d| {
-                let (gmin, gmax) =
-                    self.scene
-                        .reference_image
-                        .world_bounds_grid(&self.scene.grid, d.width, d.height);
-                let sq_mm = self.scene.grid.square_size_mm();
-                RefPlaneQuad {
-                    min_mm: [gmin[0] * sq_mm, gmin[1] * sq_mm],
-                    max_mm: [gmax[0] * sq_mm, gmax[1] * sq_mm],
-                    opacity: self.scene.reference_image.opacity,
-                }
+        let mut ref_upload: Vec<(u32, Arc<ReferenceImageData>, u64)> = self
+            .ref_images
+            .iter()
+            .map(|(&fl, data)| {
+                let gen = self.ref_image_generations.get(&fl).copied().unwrap_or(0);
+                (fl, data.clone(), gen)
             })
-        } else {
-            None
-        };
+            .collect();
+        ref_upload.sort_by_key(|(fl, _, _)| *fl);
+        let sq_mm = self.scene.grid.square_size_mm();
+        let mut ref_planes: Vec<RefPlaneQuad> = Vec::new();
+        for f in 0..MAX_FLOORS {
+            let Some(data) = self.ref_images.get(&f) else {
+                continue;
+            };
+            if !self.scene.is_floor_view_visible(f) {
+                continue;
+            }
+            let Some(cfg) = self.scene.reference_image_for_floor(f) else {
+                continue;
+            };
+            if !cfg.visible || !cfg.show_in_3d {
+                continue;
+            }
+            let (gmin, gmax) = cfg.world_bounds_grid(&self.scene.grid, data.width, data.height);
+            let z_mm = if f == 0 {
+                -0.05
+            } else {
+                self.scene.floor_base_z_mm(f) + 0.02
+            };
+            let opacity = if f < active_floor {
+                (cfg.opacity * lower_opacity).clamp(0.02, 1.0)
+            } else {
+                cfg.opacity.clamp(0.0, 1.0)
+            };
+            ref_planes.push(RefPlaneQuad {
+                floor_level: f,
+                z_mm,
+                min_mm: [gmin[0] * sq_mm, gmin[1] * sq_mm],
+                max_mm: [gmax[0] * sq_mm, gmax[1] * sq_mm],
+                opacity,
+            });
+        }
         let renderer_arc = self.gl_renderer.clone();
 
         let callback = egui::PaintCallback {
@@ -1359,11 +1471,7 @@ impl DungeonWallsApp {
                     let gl = painter.gl();
                     let mut guard = renderer_arc.lock().unwrap();
                     if let Some(renderer) = guard.as_mut() {
-                        renderer.upload_reference_image_if_needed(
-                            gl,
-                            ref_data.as_deref(),
-                            ref_gen,
-                        );
+                        renderer.upload_reference_images_if_needed(gl, &ref_upload);
                         renderer.upload_grid_if_needed(
                             gl,
                             &grid,
@@ -1379,7 +1487,7 @@ impl DungeonWallsApp {
                             wall_color,
                             top_color,
                             &selected_ids,
-                            ref_plane,
+                            &ref_planes,
                             wireframe,
                             active_floor_z,
                             lower_opacity,
@@ -1871,7 +1979,13 @@ impl DungeonWallsApp {
                 self.trigger_load_layout();
                 self.mobile_drawer = MobileDrawer::None;
             }
-            if ui.button("Import Battlemap…").clicked() {
+            if ui
+                .button("Import Battlemap…")
+                .on_hover_text(
+                    "Import battlemap image(s) onto the active floor (multiple files assign sequentially upward)",
+                )
+                .clicked()
+            {
                 self.trigger_open_reference_image();
                 self.mobile_drawer = MobileDrawer::None;
             }
@@ -2774,7 +2888,7 @@ impl eframe::App for DungeonWallsApp {
                             if ui
                                 .button("Import Battlemap…")
                                 .on_hover_text(
-                                    "Import a 2D battlemap or floorplan image onto the 2D/3D grid as a drawing reference",
+                                    "Import battlemap image(s) onto the active floor (multiple files assign sequentially to upper floors)",
                                 )
                                 .clicked()
                             {
@@ -4316,7 +4430,16 @@ impl DungeonWallsApp {
                         },
                     );
 
-                    let ref_badge = self.ref_image_data.is_some().then_some(("Loaded", on_badge_col));
+                    let ref_count = self.ref_images.len();
+                    let ref_badge_str = if ref_count > 1 {
+                        Some(format!("{ref_count} Floors"))
+                    } else if ref_count == 1 {
+                        let only_f = self.ref_images.keys().next().copied().unwrap_or(0);
+                        Some(format!("Floor {}", only_f + 1))
+                    } else {
+                        None
+                    };
+                    let ref_badge = ref_badge_str.as_deref().map(|s| (s, on_badge_col));
                     submenu_card(
                         ui,
                         "global_ref_menu",
@@ -4325,84 +4448,192 @@ impl DungeonWallsApp {
                         false,
                         &left_pal,
                         |ui| {
-                            ui.horizontal(|ui| {
+                            let active_f = self.scene.effective_active_floor();
+                            let active_has_ref = self.ref_images.contains_key(&active_f);
+                            let mut clear_floor_req: Option<u32> = None;
+                            let mut clear_all_req = false;
+                            let mut jump_to_floor_req: Option<u32> = None;
+
+                            ui.horizontal_wrapped(|ui| {
                                 if ui
-                                    .button("Import Image…")
-                                    .on_hover_text("Import a 2D battlemap image centered onto the grid")
+                                    .button("Import Image(s)…")
+                                    .on_hover_text(format!(
+                                        "Import one image onto Floor {}, or select multiple images to assign sequentially to Floor {}, {}, … (sorted by filename)",
+                                        active_f + 1,
+                                        active_f + 1,
+                                        (active_f + 2).min(MAX_FLOORS)
+                                    ))
                                     .clicked()
                                 {
                                     open_ref_clicked = true;
                                 }
-                                if self.ref_image_data.is_some() && ui.button("Clear").clicked() {
-                                    self.ref_image_data = None;
-                                    self.ref_image_tex = None;
-                                    self.scene.reference_image.name = None;
-                                    self.ref_image_generation += 1;
-                                    self.status_message = "Cleared battlemap reference image.".into();
+                                if active_has_ref
+                                    && ui.button(format!("Clear F{}", active_f + 1)).clicked()
+                                {
+                                    clear_floor_req = Some(active_f);
+                                }
+                                if self.ref_images.len() > 1 && ui.button("Clear All").clicked() {
+                                    clear_all_req = true;
                                 }
                             });
 
-                            if let Some(ref_data) = &self.ref_image_data {
-                                let rw = ref_data.width;
-                                let rh = ref_data.height;
-                                let rname = self
-                                    .scene
-                                    .reference_image
-                                    .name
-                                    .as_deref()
-                                    .unwrap_or("Battlemap");
-                                ui.small(format!("{rname} ({rw}×{rh} px)"));
+                            if let Some((rw, rh)) =
+                                self.ref_images.get(&active_f).map(|d| (d.width, d.height))
+                            {
+                                let f1_align = if active_f > 0 && self.ref_images.contains_key(&0) {
+                                    Some((
+                                        self.scene.reference_image.width_squares,
+                                        self.scene.reference_image.offset_x,
+                                        self.scene.reference_image.offset_y,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                let grid_snap = self.scene.grid.clone();
+                                let cfg = self.scene.reference_image_for_floor_mut(active_f);
+                                let rname = cfg.name.as_deref().unwrap_or("Battlemap").to_string();
+                                ui.small(format!("Floor {}: {rname} ({rw}×{rh} px)", active_f + 1));
 
                                 ui.horizontal(|ui| {
-                                    ui.checkbox(&mut self.scene.reference_image.show_in_2d, "Show in 2D");
-                                    ui.checkbox(&mut self.scene.reference_image.show_in_3d, "Show in 3D");
+                                    ui.checkbox(&mut cfg.show_in_2d, "Show in 2D");
+                                    ui.checkbox(&mut cfg.show_in_3d, "Show in 3D");
                                 });
 
                                 ui.label("Opacity");
                                 ui.add(
-                                    egui::Slider::new(&mut self.scene.reference_image.opacity, 0.05..=1.0)
-                                        .step_by(0.05),
+                                    egui::Slider::new(&mut cfg.opacity, 0.05..=1.0).step_by(0.05),
                                 );
 
                                 let aspect = (rw.max(1) as f32) / (rh.max(1) as f32);
-                                let h_sq = self.scene.reference_image.width_squares / aspect;
+                                let h_sq = cfg.width_squares / aspect;
                                 ui.label(format!(
                                     "Scale Width ({:.2} × {:.2} squares)",
-                                    self.scene.reference_image.width_squares, h_sq
+                                    cfg.width_squares, h_sq
                                 ));
                                 ui.add(
-                                    egui::Slider::new(
-                                        &mut self.scene.reference_image.width_squares,
-                                        0.5..=96.0,
-                                    )
-                                    .step_by(0.05)
-                                    .suffix(" sq"),
+                                    egui::Slider::new(&mut cfg.width_squares, 0.5..=96.0)
+                                        .step_by(0.05)
+                                        .suffix(" sq"),
                                 );
 
                                 ui.label("Offset X (squares)");
                                 ui.add(
-                                    egui::Slider::new(&mut self.scene.reference_image.offset_x, -30.0..=30.0)
+                                    egui::Slider::new(&mut cfg.offset_x, -30.0..=30.0)
                                         .step_by(0.05)
                                         .suffix(" sq"),
                                 );
                                 ui.label("Offset Y (squares)");
                                 ui.add(
-                                    egui::Slider::new(&mut self.scene.reference_image.offset_y, -30.0..=30.0)
+                                    egui::Slider::new(&mut cfg.offset_y, -30.0..=30.0)
                                         .step_by(0.05)
                                         .suffix(" sq"),
                                 );
 
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if ui.button("Center").clicked() {
-                                        self.scene.reference_image.offset_x = 0.0;
-                                        self.scene.reference_image.offset_y = 0.0;
+                                        cfg.offset_x = 0.0;
+                                        cfg.offset_y = 0.0;
                                     }
                                     if ui.button("Fit to Grid").clicked() {
-                                        self.scene.reference_image.fit_to_grid(&self.scene.grid, rw, rh);
+                                        cfg.fit_to_grid(&grid_snap, rw, rh);
+                                    }
+                                    if let Some((w1, ox1, oy1)) = f1_align {
+                                        if ui
+                                            .button("Match Floor 1 Alignment")
+                                            .on_hover_text(
+                                                "Copy scale width and X/Y offset from Floor 1's reference image",
+                                            )
+                                            .clicked()
+                                        {
+                                            cfg.width_squares = w1;
+                                            cfg.offset_x = ox1;
+                                            cfg.offset_y = oy1;
+                                        }
                                     }
                                 });
                             } else {
-                                ui.small("Import a battlemap PNG/JPG to trace walls directly on the grid.");
+                                ui.small(format!(
+                                    "No battlemap on Floor {}. Import an image while on this floor to trace it.",
+                                    active_f + 1
+                                ));
+                            }
+
+                            if !self.ref_images.is_empty()
+                                && (self.ref_images.len() > 1 || !active_has_ref)
+                            {
+                                ui.separator();
+                                ui.small("Loaded Floor References:");
+                                let mut floors_sorted: Vec<u32> =
+                                    self.ref_images.keys().copied().collect();
+                                floors_sorted.sort_unstable();
+                                for f in floors_sorted {
+                                    let name = self
+                                        .scene
+                                        .reference_image_for_floor(f)
+                                        .and_then(|c| c.name.as_deref())
+                                        .unwrap_or("Battlemap")
+                                        .to_string();
+                                    let is_cur = f == active_f;
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .selectable_label(
+                                                is_cur,
+                                                format!("F{}: {name}", f + 1),
+                                            )
+                                            .on_hover_text(format!(
+                                                "Switch to Floor {} to edit or trace this image",
+                                                f + 1
+                                            ))
+                                            .clicked()
+                                        {
+                                            jump_to_floor_req = Some(f);
+                                        }
+                                        if ui
+                                            .small_button("✕")
+                                            .on_hover_text(format!(
+                                                "Clear Floor {} reference image",
+                                                f + 1
+                                            ))
+                                            .clicked()
+                                        {
+                                            clear_floor_req = Some(f);
+                                        }
+                                    });
+                                }
+                            }
+
+                            if clear_all_req {
+                                self.ref_images.clear();
+                                self.ref_image_texes.clear();
+                                self.ref_image_generations.clear();
+                                self.dirty_ref_floors.clear();
+                                self.scene.clear_all_reference_images();
+                                self.status_message =
+                                    "Cleared all battlemap reference images.".into();
+                            } else if let Some(fl) = clear_floor_req {
+                                self.ref_images.remove(&fl);
+                                self.ref_image_texes.remove(&fl);
+                                self.ref_image_generations.remove(&fl);
+                                self.dirty_ref_floors.remove(&fl);
+                                self.scene.clear_reference_image_for_floor(fl);
+                                self.status_message = format!(
+                                    "Cleared Floor {} battlemap reference image.",
+                                    fl + 1
+                                );
+                            }
+                            if let Some(target_f) = jump_to_floor_req {
+                                if target_f > 0 {
+                                    self.scene.floors.enabled = true;
+                                    if target_f >= self.scene.floors.count {
+                                        self.scene.floors.count = (target_f + 1).min(MAX_FLOORS);
+                                    }
+                                    self.scene.floors.set_floor_visible(target_f, true);
+                                } else if self.scene.floors.enabled {
+                                    self.scene.floors.set_floor_visible(0, true);
+                                }
+                                self.scene.floors.active_floor = target_f;
+                                self.dirty_mesh = true;
+                                self.grid_generation += 1;
                             }
                         },
                     );
@@ -7916,6 +8147,37 @@ fn show_floor_config_controls(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn spawn_multi_file_pick<F>(title: &str, extensions: &[&str], on_loaded: F)
+where
+    F: FnOnce(Vec<(String, Vec<u8>)>) + Send + 'static,
+{
+    let title = title.to_string();
+    let exts: Vec<String> = extensions.iter().map(|s| s.to_string()).collect();
+    std::thread::spawn(move || {
+        let ext_refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
+        if let Some(paths) = rfd::FileDialog::new()
+            .set_title(&title)
+            .add_filter("Supported files", &ext_refs)
+            .pick_files()
+        {
+            let mut files = Vec::new();
+            for path in paths {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "file".into());
+                    files.push((name, bytes));
+                }
+            }
+            if !files.is_empty() {
+                on_loaded(files);
+            }
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn spawn_file_pick<F>(title: &str, extensions: &[&str], on_loaded: F)
 where
     F: FnOnce(String, Vec<u8>) + Send + 'static,
@@ -8019,6 +8281,34 @@ fn draw_spiral_sweep_dial(
     let resp = resp.on_hover_text("Drag dial to set revolution sweep (45°–360°; Shift snaps 15°)");
     let _ = resp;
     changed
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_multi_file_pick<F>(title: &str, extensions: &[&str], on_loaded: F)
+where
+    F: FnOnce(Vec<(String, Vec<u8>)>) + 'static,
+{
+    let title = title.to_string();
+    let exts: Vec<String> = extensions.iter().map(|s| s.to_string()).collect();
+    wasm_bindgen_futures::spawn_local(async move {
+        let ext_refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
+        if let Some(handles) = rfd::AsyncFileDialog::new()
+            .set_title(&title)
+            .add_filter("Supported files", &ext_refs)
+            .pick_files()
+            .await
+        {
+            let mut files = Vec::new();
+            for file in handles {
+                let name = file.file_name();
+                let bytes = file.read().await;
+                files.push((name, bytes));
+            }
+            if !files.is_empty() {
+                on_loaded(files);
+            }
+        }
+    });
 }
 
 #[cfg(target_arch = "wasm32")]

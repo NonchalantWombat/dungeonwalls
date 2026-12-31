@@ -2386,23 +2386,28 @@ impl Canvas2DState {
         );
         painter.rect_filled(board_rect, 0.0, pal.board_fill);
 
-        // Optional 2D Battlemap Reference Image beneath grid lines & walls
-        if scene.reference_image.visible && scene.reference_image.show_in_2d {
-            if let Some((tex, iw, ih)) = ref_tex {
-                let (gmin, gmax) = scene.reference_image.world_bounds_grid(&scene.grid, iw, ih);
-                let p_min = self.grid_to_screen(Vec2::from_array(gmin), rect);
-                let p_max = self.grid_to_screen(Vec2::from_array(gmax), rect);
-                let img_rect = Rect::from_two_pos(
-                    Pos2::new(p_min.x, p_max.y),
-                    Pos2::new(p_max.x, p_min.y),
-                );
-                let alpha = (scene.reference_image.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-                painter.image(
-                    tex.id(),
-                    img_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
-                );
+        // Optional 2D Battlemap Reference Image beneath grid lines & walls (active floor)
+        let active_f = scene.effective_active_floor();
+        if scene.is_floor_view_visible(active_f) {
+            if let Some(ref_cfg) = scene.reference_image_for_floor(active_f) {
+                if ref_cfg.visible && ref_cfg.show_in_2d {
+                    if let Some((tex, iw, ih)) = ref_tex {
+                        let (gmin, gmax) = ref_cfg.world_bounds_grid(&scene.grid, iw, ih);
+                        let p_min = self.grid_to_screen(Vec2::from_array(gmin), rect);
+                        let p_max = self.grid_to_screen(Vec2::from_array(gmax), rect);
+                        let img_rect = Rect::from_two_pos(
+                            Pos2::new(p_min.x, p_max.y),
+                            Pos2::new(p_max.x, p_min.y),
+                        );
+                        let alpha = (ref_cfg.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        painter.image(
+                            tex.id(),
+                            img_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+                        );
+                    }
+                }
             }
         }
 

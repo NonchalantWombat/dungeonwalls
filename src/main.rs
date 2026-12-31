@@ -8441,4 +8441,93 @@ mod tests {
         );
         assert_watertight_2_manifold(&mob_mesh, "mobile_lod_preview");
     }
+
+    #[test]
+    fn multi_floor_reference_images_roundtrip_and_backcompat() {
+        // 1. Legacy JSON without `floor_reference_images` deserializes cleanly
+        let mut legacy = SceneConfig::empty();
+        legacy.reference_image.name = Some("ground.png".into());
+        legacy.reference_image.visible = true;
+        legacy.reference_image.width_squares = 12.0;
+        let mut legacy_val = serde_json::to_value(&legacy).expect("serialize legacy");
+        legacy_val
+            .as_object_mut()
+            .expect("json object")
+            .remove("floor_reference_images");
+        let parsed_legacy: SceneConfig =
+            serde_json::from_value(legacy_val).expect("deserialize legacy");
+        assert_eq!(
+            parsed_legacy
+                .reference_image_for_floor(0)
+                .and_then(|c| c.name.as_deref()),
+            Some("ground.png")
+        );
+        assert!(parsed_legacy.reference_image_for_floor(1).is_none());
+
+        // 2. Independent per-floor configs roundtrip via serde_json
+        let mut s = SceneConfig::empty();
+        s.floors.enabled = true;
+        s.floors.count = 3;
+        {
+            let f0 = s.reference_image_for_floor_mut(0);
+            f0.name = Some("f1.png".into());
+            f0.visible = true;
+            f0.width_squares = 10.0;
+            f0.offset_x = 0.5;
+            f0.opacity = 0.6;
+        }
+        {
+            let f1 = s.reference_image_for_floor_mut(1);
+            f1.name = Some("f2.png".into());
+            f1.visible = true;
+            f1.width_squares = 14.0;
+            f1.offset_y = -1.5;
+            f1.show_in_3d = false;
+        }
+        {
+            let f2 = s.reference_image_for_floor_mut(2);
+            f2.name = Some("f3.png".into());
+            f2.visible = true;
+            f2.width_squares = 8.0;
+            f2.opacity = 0.8;
+        }
+        let json = serde_json::to_string(&s).expect("serialize multi-floor refs");
+        let mut rt: SceneConfig =
+            serde_json::from_str(&json).expect("deserialize multi-floor refs");
+        assert_eq!(
+            rt.reference_image_for_floor(0).unwrap().name.as_deref(),
+            Some("f1.png")
+        );
+        assert!((rt.reference_image_for_floor(0).unwrap().width_squares - 10.0).abs() < 1e-4);
+        assert_eq!(
+            rt.reference_image_for_floor(1).unwrap().name.as_deref(),
+            Some("f2.png")
+        );
+        assert!(!rt.reference_image_for_floor(1).unwrap().show_in_3d);
+        assert!((rt.reference_image_for_floor(1).unwrap().offset_y + 1.5).abs() < 1e-4);
+        assert_eq!(
+            rt.reference_image_for_floor(2).unwrap().name.as_deref(),
+            Some("f3.png")
+        );
+
+        // Clearing Floor 2 leaves Floors 1 and 3 intact
+        rt.clear_reference_image_for_floor(1);
+        assert!(rt.reference_image_for_floor(1).is_none());
+        assert_eq!(
+            rt.reference_image_for_floor(0).unwrap().name.as_deref(),
+            Some("f1.png")
+        );
+        assert_eq!(
+            rt.reference_image_for_floor(2).unwrap().name.as_deref(),
+            Some("f3.png")
+        );
+
+        // 3. Floor elevations increase strictly per floor
+        let z0 = rt.floor_base_z_mm(0);
+        let z1 = rt.floor_base_z_mm(1);
+        let z2 = rt.floor_base_z_mm(2);
+        assert!((z0 - 0.0).abs() < 1e-4);
+        assert!(z1 > 0.0);
+        assert!(z2 > z1);
+    }
 }

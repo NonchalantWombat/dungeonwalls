@@ -2250,6 +2250,8 @@ pub struct SceneConfig {
     #[serde(default)]
     pub reference_image: ReferenceImageConfig,
     #[serde(default)]
+    pub floor_reference_images: std::collections::BTreeMap<u32, ReferenceImageConfig>,
+    #[serde(default)]
     pub global_overrides: GlobalOverrides,
     #[serde(default)]
     pub floors: BuildingFloorsConfig,
@@ -2273,9 +2275,44 @@ impl SceneConfig {
             wall_color: [0.55, 0.53, 0.63],
             top_color: [0.44, 0.39, 0.62],
             reference_image: ReferenceImageConfig::default(),
+            floor_reference_images: std::collections::BTreeMap::new(),
             global_overrides: GlobalOverrides::default(),
             floors: BuildingFloorsConfig::default(),
         }
+    }
+
+    pub fn reference_image_for_floor(&self, floor_level: u32) -> Option<&ReferenceImageConfig> {
+        if floor_level == 0 {
+            Some(&self.reference_image)
+        } else {
+            self.floor_reference_images.get(&floor_level)
+        }
+    }
+
+    pub fn reference_image_for_floor_mut(
+        &mut self,
+        floor_level: u32,
+    ) -> &mut ReferenceImageConfig {
+        if floor_level == 0 {
+            &mut self.reference_image
+        } else {
+            self.floor_reference_images.entry(floor_level).or_default()
+        }
+    }
+
+    pub fn clear_reference_image_for_floor(&mut self, floor_level: u32) {
+        if floor_level == 0 {
+            self.reference_image.name = None;
+            self.reference_image.visible = false;
+        } else {
+            self.floor_reference_images.remove(&floor_level);
+        }
+    }
+
+    pub fn clear_all_reference_images(&mut self) {
+        self.reference_image.name = None;
+        self.reference_image.visible = false;
+        self.floor_reference_images.clear();
     }
 
     pub fn effective_active_floor(&self) -> u32 {
